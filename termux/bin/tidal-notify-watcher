@@ -1,0 +1,35 @@
+#!/data/data/com.termux/files/usr/bin/sh
+export PREFIX="/data/data/com.termux/files/usr"
+export HOME="/data/data/com.termux/files/home"
+export PATH="$PREFIX/bin:/system/bin"
+export LD_LIBRARY_PATH="$PREFIX/lib"
+export TMPDIR="$PREFIX/tmp"
+D="$TMPDIR/tidal_media"
+ACT="am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1"
+CTL="$PREFIX/bin/tidal-ctl"
+while true; do
+  if [ -f "$D/upd" ]; then
+    rm -f "$D/upd"
+    ST=""; TITLE=""; SUB=""; ART=""
+    [ -f "$D/status" ] && IFS= read -r ST < "$D/status"
+    [ -f "$D/title" ] && IFS= read -r TITLE < "$D/title"
+    [ -f "$D/sub" ] && IFS= read -r SUB < "$D/sub"
+    [ -f "$D/art" ] && IFS= read -r ART < "$D/art"
+    if [ "$ST" = "Playing" ] && [ -n "$TITLE" ]; then
+      if [ -n "$ART" ] && [ -f "$ART" ]; then
+        termux-notification --id tidal_player --icon music_note --title "$TITLE" --content "$SUB" --image-path "$ART" --action "$ACT" --button1 "Anterior" --button1-action "$CTL previous" --button2 "Pausar" --button2-action "$CTL pause" --button3 "Siguiente" --button3-action "$CTL next" >/dev/null 2>&1
+      else
+        termux-notification --id tidal_player --icon music_note --title "$TITLE" --content "$SUB" --action "$ACT" --button1 "Anterior" --button1-action "$CTL previous" --button2 "Pausar" --button2-action "$CTL pause" --button3 "Siguiente" --button3-action "$CTL next" >/dev/null 2>&1
+      fi
+    elif [ "$ST" = "Paused" ] && [ -n "$TITLE" ]; then
+      if [ -n "$ART" ] && [ -f "$ART" ]; then
+        termux-notification --id tidal_player --icon music_note --title "$TITLE" --content "$SUB" --image-path "$ART" --action "$ACT" --button1 "Anterior" --button1-action "$CTL previous" --button2 "Reproducir" --button2-action "$CTL play" --button3 "Siguiente" --button3-action "$CTL next" >/dev/null 2>&1
+      else
+        termux-notification --id tidal_player --icon music_note --title "$TITLE" --content "$SUB" --action "$ACT" --button1 "Anterior" --button1-action "$CTL previous" --button2 "Reproducir" --button2-action "$CTL play" --button3 "Siguiente" --button3-action "$CTL next" >/dev/null 2>&1
+      fi
+    elif [ "$ST" = "Stopped" ]; then
+      termux-notification-remove tidal_player >/dev/null 2>&1
+    fi
+  fi
+  sleep 0.5
+done

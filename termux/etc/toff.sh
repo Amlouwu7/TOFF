@@ -85,7 +85,7 @@ PY
 
 chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/python3 /home/user/.config/tidal-player/lastfm.py >/dev/null 2>&1 &
 LPID=$!
-"$TP/bin/tidal-ctl" volshow >/dev/null 2>&1 &
+(sleep 1.5; "$TP/bin/tidal-ctl" volshow) >/dev/null 2>&1 &
 
 cleanup() {
   pkill -TERM -x mpd 2>/dev/null || killall -TERM mpd 2>/dev/null || true

@@ -24,8 +24,10 @@ mpd_cmd() {
 
 notify_vol() {
   VOL="$1"
-  [ -z "$VOL" ] || [ "$VOL" = "-1" ] && VOL="100"
-  CMD="$TP/bin/termux-notification --id tidal_vol --title \"FreeDSP Volumen: ${VOL}%\" --content \"Control hardware Bit-Perfect (hw:1)\" --ongoing --alert-once --button1 \"Vol -\" --button1-action \"$TP/bin/tidal-ctl voldown\" --button2 \"50%\" --button2-action \"$TP/bin/tidal-ctl vol50\" --button3 \"Vol +\" --button3-action \"$TP/bin/tidal-ctl volup\""
+  CARD="$2"
+  [ -z "$VOL" ] && VOL="100"
+  [ -z "$CARD" ] && CARD="1"
+  CMD="$TP/bin/termux-notification --id tidal_vol --title \"FreeDSP Volumen: ${VOL}%\" --content \"Control hardware Bit-Perfect (hw:${CARD})\" --ongoing --alert-once --button1 \"Vol -\" --button1-action \"$TP/bin/tidal-ctl voldown\" --button2 \"50%\" --button2-action \"$TP/bin/tidal-ctl vol50\" --button3 \"Vol +\" --button3-action \"$TP/bin/tidal-ctl volup\""
   if [ "$(id -u)" = "0" ]; then
     TUID=$(stat -c %u /data/data/com.termux/files)
     su "$TUID" -c "env PREFIX=$TP HOME=$TH TMPDIR=$TP/tmp LD_LIBRARY_PATH=$TP/lib PATH=$PATH $CMD" >/dev/null 2>&1
@@ -35,49 +37,40 @@ notify_vol() {
 }
 
 case "$ACT" in
-  voldown)  M="volume -5"; X="5%-" ;;
-  volup)    M="volume +5"; X="5%+" ;;
-  vol50)    M="setvol 50"; X="50%" ;;
-  volshow)  M="";          X="" ;;
-  previous) M="previous" ;;
-  pause)    M="pause 1" ;;
-  play)     M="pause 0" ;;
-  next)     M="next" ;;
+  previous) mpd_cmd "previous" >/dev/null 2>&1; exit 0 ;;
+  pause)    mpd_cmd "pause 1" >/dev/null 2>&1; exit 0 ;;
+  play)     mpd_cmd "pause 0" >/dev/null 2>&1; exit 0 ;;
+  next)     mpd_cmd "next" >/dev/null 2>&1; exit 0 ;;
+  voldown)  X="5%-" ;;
+  volup)    X="5%+" ;;
+  vol50)    X="50%" ;;
+  volshow)  X="" ;;
 esac
-
-if OUT=$(mpd_cmd "$M"); then
-  case "$ACT" in
-    voldown|volup|vol50|volshow)
-      VOL=$(printf '%s\n' "$OUT" | awk -F': ' '/^volume:/{print $2; exit}')
-      notify_vol "$VOL"
-      ;;
-  esac
-  exit 0
-fi
 
 SU_BIN=$(command -v su 2>/dev/null)
 [ -z "$SU_BIN" ] && for P in /system/bin/su /system/xbin/su /debug_ramdisk/su /sbin/su /data/adb/ksu/bin/su; do [ -x "$P" ] && SU_BIN="$P" && break; done
 [ -z "$SU_BIN" ] && exit 1
 
-case "$ACT" in
-  voldown|volup|vol50|volshow)
-    VOL=$("$SU_BIN" -mm -c "
-      R=/data/local/alpine-tidal
-      D=""; for u in /proc/asound/card*/usbid; do [ -e "\$u" ] && k="\${u%/usbid}" && D="\${k##*card}" && break; done; [ -z "\$D" ] && D=1
-      [ -n \"$X\" ] && chroot \"\$R\" /usr/bin/amixer -c "\$D" sset Headset \"$X\" unmute >/dev/null 2>&1
-      chroot \"\$R\" /usr/bin/amixer -c "\$D" get Headset 2>/dev/null | sed -n 's/.*\[\([0-9]*\)%\].*/\1/p' | head -n1
-    ")
-    notify_vol "$VOL"
-    ;;
-  previous|pause|play|next)
-    "$SU_BIN" -mm -c "
-      R=/data/local/alpine-tidal
-      D=""; for u in /proc/asound/card*/usbid; do [ -e "\$u" ] && k="\${u%/usbid}" && D="\${k##*card}" && break; done; [ -z "\$D" ] && D=1
-      ENVF=$TP/tmp/tidal_dbus.env
-      if [ -f \"\$ENVF\" ]; then
-        . \"\$ENVF\"
-        chroot \"\$R\" /usr/bin/env PATH=/usr/local/bin:/usr/bin:/bin DBUS_SESSION_BUS_ADDRESS=\"\$DBUS_SESSION_BUS_ADDRESS\" /usr/bin/playerctl \"$ACT\" >/dev/null 2>&1
-      fi
-    "
-    ;;
-esac
+RES=$("$SU_BIN" -mm -c "
+  R=/data/local/alpine-tidal
+  D=\"\"; for u in /proc/asound/card*/usbid; do [ -e \"\$u\" ] && k=\"\${u%/usbid}\" && D=\"\${k##*card}\" && break; done
+  [ -z \"\$D\" ] && [ -e /proc/asound/card1 ] && D=1
+  [ -z \"\$D\" ] && D=0
+  CTL=\"\"
+  for C in Headset PCM Headphone Speaker Master; do
+    if chroot \"\$R\" /usr/bin/amixer -c \"\$D\" sget \"\$C\" >/dev/null 2>&1; then
+      CTL=\"\$C\"
+      break
+    fi
+  done
+  if [ -n \"\$CTL\" ]; then
+    [ -n \"$X\" ] && chroot \"\$R\" /usr/bin/amixer -c \"\$D\" sset \"\$CTL\" \"$X\" unmute >/dev/null 2>&1
+    V=\$(chroot \"\$R\" /usr/bin/amixer -c \"\$D\" sget \"\$CTL\" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)%\].*/\1/p' | head -n1)
+  fi
+  [ -z \"\$V\" ] && V=100
+  printf '%s|%s\n' \"\$V\" \"\$D\"
+")
+
+VOL=$(printf '%s' "$RES" | cut -d'|' -f1)
+CARD=$(printf '%s' "$RES" | cut -d'|' -f2)
+notify_vol "$VOL" "$CARD"

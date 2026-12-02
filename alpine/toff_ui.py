@@ -134,6 +134,32 @@ def ensure_cover(rel_file):
     except Exception: pass
     return COVER if os.path.exists(COVER) else ""
 
+def sync_media_notif(state, st, cfile, has_art):
+    try:
+        os.makedirs(MDIR, exist_ok=True)
+        mp = {"play": "Playing", "pause": "Paused"}.get(state, "Stopped")
+        title = st.get("Title") or (os.path.basename(cfile) if cfile else "")
+        artist = st.get("Artist") or "TOFF Bit-Perfect"
+        album = st.get("Album") or ""
+        info = dac_info()
+        base = f"{artist} • {album}" if album else artist
+        sub = f"{base} | {info}"
+        art_ext = ""
+        if has_art and os.path.exists(COVER):
+            try:
+                from PIL import Image
+                Image.open(COVER).convert("RGB").resize((256, 256)).save(COVER, "JPEG", quality=85)
+            except Exception:
+                pass
+            art_ext = "/data/data/com.termux/files/usr/tmp/tidal_media/cover.jpg"
+        open(f"{MDIR}/status", "w", encoding="utf-8").write(mp)
+        open(f"{MDIR}/title", "w", encoding="utf-8").write(title)
+        open(f"{MDIR}/sub", "w", encoding="utf-8").write(sub)
+        open(f"{MDIR}/art", "w", encoding="utf-8").write(art_ext)
+        open(f"{MDIR}/upd", "w", encoding="utf-8").write("1")
+    except Exception:
+        pass
+
 def dac_info():
     for p in sorted(glob.glob("/proc/asound/card*/stream0")):
         try:
@@ -208,7 +234,7 @@ def main():
     fd = sys.stdin.fileno(); old = termios.tcgetattr(fd)
     sys.stdout.write("\033[?1049h\033[?25l\033[?1000h\033[?1006h"); sys.stdout.flush()
     sel, scroll, nsel, nscr, loff, filt = 0, 0, 0, 0, 0, ""
-    srch, view, lfile, art = False, "list", "", []
+    srch, view, lfile, art, lnotif, has_cov = False, "list", "", [], None, False
     q = get_queue()
     if not q: mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue()
     try:
@@ -219,7 +245,9 @@ def main():
             cpos, vol = int(st.get("Pos", -1)), st.get("volume", "100")
             el, dur = float(st.get("elapsed", 0) or 0), float(st.get("duration", st.get("Time", 0)) or 0)
             shuf, rep, nid = st.get("random", "0") == "1", st.get("repeat", "0") == "1", st.get("nextsongid", "")
-            if cfile != lfile: lfile, loff = cfile, 0; art = render_art(ensure_cover(cfile), 14, 7)
+            if cfile != lfile: lfile, loff = cfile, 0; cov = ensure_cover(cfile); has_cov = bool(cov); art = render_art(cov, 14, 7)
+            nk = (state, cfile, st.get("Title", ""), st.get("Artist", ""), has_cov, dac_info())
+            if nk != lnotif: lnotif = nk; sync_media_notif(state, st, cfile, has_cov)
             vis = [(i, t) for i, t in enumerate(q) if not filt or filt.lower() in (t.get("Title", "") + t.get("Artist", "") + t.get("file", "")).lower()]
             if sel >= len(vis): sel = max(0, len(vis) - 1)
             up = build_upcoming(q, cpos, shuf, rep, nid)
