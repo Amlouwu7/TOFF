@@ -59,9 +59,9 @@ su -mm -c "
 echo "[3/3] Installing TOFF files..."
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
-cp "$DIR/termux/bin/TOFF" "$DIR/termux/bin/tidal-ctl" "$DIR/termux/bin/tidal-dl" "$PREFIX/bin/"
+cp "$DIR/termux/bin/TOFF" "$DIR/termux/bin/tidal-ctl" "$DIR/termux/bin/tidal-dl" "$DIR/termux/bin/tidal-notify-watcher" "$PREFIX/bin/"
 cp "$DIR/termux/etc/toff.sh" "$PREFIX/etc/"
-chmod +x "$PREFIX/bin/TOFF" "$PREFIX/bin/tidal-ctl" "$PREFIX/bin/tidal-dl" "$PREFIX/etc/toff.sh"
+chmod +x "$PREFIX/bin/TOFF" "$PREFIX/bin/tidal-ctl" "$PREFIX/bin/tidal-dl" "$PREFIX/bin/tidal-notify-watcher" "$PREFIX/etc/toff.sh"
 
 su -mm -c "
   mkdir -p '$R/home/user/.config/tidal-player' '$R/home/user/.config/mpd/playlists' '$R/home/user/.config/ncmpcpp' '$R/usr/local/bin'
