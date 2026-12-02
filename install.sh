@@ -1,58 +1,48 @@
 #!/data/data/com.termux/files/usr/bin/sh
+set -e
 
-# --- 1. Termux & Alpine Linux Chroot Container Setup ---
-echo "[*] Checking Termux dependencies..."
-MISSING_PKGS=""
-command -v curl >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS curl"
-command -v tar >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS tar"
-command -v termux-notification >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS termux-api"
-if [ -n "$MISSING_PKGS" ]; then
-    echo "[*] Installing missing Termux packages:$MISSING_PKGS"
-    DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confold" $MISSING_PKGS
+echo "[1/3] Checking Termux dependencies..."
+MISSING=""
+for c in curl tar; do command -v $c >/dev/null 2>&1 || MISSING="$MISSING $c"; done
+command -v termux-notification >/dev/null 2>&1 || MISSING="$MISSING termux-api"
+if [ -n "$MISSING" ]; then
+    DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confold" $MISSING
 fi
 [ -d "$HOME/storage" ] || termux-setup-storage || true
 
-CHROOT="/data/local/alpine-tidal"
-su -c "mkdir -p /sdcard/Music/Tidal"
+R="/data/local/alpine-tidal"
+su -mm -c "mkdir -p /sdcard/Music/Tidal '$R'"
 
-if ! su -c "[ -f $CHROOT/etc/alpine-release ]"; then
-    echo "[*] Building Alpine Linux chroot container at $CHROOT..."
+if ! su -mm -c "[ -f '$R/etc/alpine-release' ]"; then
+    echo "[2/3] Building Alpine Linux chroot container at $R..."
     ARCH=$(uname -m)
     case "$ARCH" in
         aarch64|arm64) ALP_ARCH="aarch64" ;;
         armv7*|armhf)  ALP_ARCH="armv7" ;;
         *)             ALP_ARCH="aarch64" ;;
     esac
-    ALP_VER="3.21.3"
-    ALP_TAR="alpine-minirootfs-${ALP_VER}-${ALP_ARCH}.tar.gz"
-    ALP_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/${ALP_ARCH}/${ALP_TAR}"
-
-    curl -fL "$ALP_URL" -o "$TMPDIR/$ALP_TAR"
-    su -c "mkdir -p $CHROOT && tar -xzf '$TMPDIR/$ALP_TAR' -C$CHROOT"
+    ALP_TAR="alpine-minirootfs-3.21.3-${ALP_ARCH}.tar.gz"
+    curl -fL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/${ALP_ARCH}/${ALP_TAR}" -o "$TMPDIR/$ALP_TAR"
+    su -mm -c "tar -xzf '$TMPDIR/$ALP_TAR' -C '$R'"
     rm -f "$TMPDIR/$ALP_TAR"
-    su -c "printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > $CHROOT/etc/resolv.conf"
+    su -mm -c "printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > '$R/etc/resolv.conf'"
 fi
 
-echo "[*] Installing/verifying Alpine packages & tiddl inside chroot..."
-su -c "
-  mountpoint -q $CHROOT/proc \vert{}\vert{} mount -t proc proc$CHROOT/proc
-  mountpoint -q $CHROOT/sys  \vert{}\vert{} mount -t sysfs sysfs$CHROOT/sys
-  mountpoint -q $CHROOT/dev  \vert{}\vert{} mount --bind /dev$CHROOT/dev
-  mkdir -p $CHROOT/dev/pts$CHROOT/var/lib/mpd/playlists $CHROOT/var/run/mpd$CHROOT/var/log/mpd
-  mountpoint -q $CHROOT/dev/pts \vert{}\vert{} mount --bind /dev/pts$CHROOT/dev/pts
-  chroot $CHROOT /bin/sh -c '
+echo "[2/3] Installing Alpine packages & tiddl..."
+su -mm -c "
+  mount --bind /dev '$R/dev' 2>/dev/null || true
+  mount --bind /proc '$R/proc' 2>/dev/null || true
+  mount --bind /sys '$R/sys' 2>/dev/null || true
+  mkdir -p '$R/dev/pts' '$R/var/lib/mpd/playlists' '$R/var/run/mpd' '$R/var/log/mpd'
+  mount --bind /dev/pts '$R/dev/pts' 2>/dev/null || true
+  chroot '$R' /usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c '
+    id -u user >/dev/null 2>&1 || adduser -D user
     apk update &&
-    apk add --no-cache mpd ncmpcpp python3 py3-pillow py3-pip alsa-utils netcat-openbsd curl ca-certificates &&
+    apk add --no-cache mpd ncmpcpp python3 py3-pillow py3-pip py3-mutagen alsa-utils netcat-openbsd curl ca-certificates &&
     pip3 install --no-cache-dir --break-system-packages tiddl
   '
-  umount $CHROOT/dev/pts 2>/dev/null || true
-  umount $CHROOT/dev 2>/dev/null || true
-  umount $CHROOT/sys 2>/dev/null || true
-  umount $CHROOT/proc 2>/dev/null || true
 "
-# --- End Alpine Container Setup ---
-
-set -e
+echo "[3/3] Installing TOFF files..."
 DIR="$(cd "$(dirname "$0")" && pwd)"
 R="/data/local/alpine-tidal"
 
