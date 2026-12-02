@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+import base64, json, os, re, subprocess, sys, urllib.parse, urllib.request
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[mK]")
+ERR_RE = re.compile(
+    r"API Error:\s*Album\s*\[(\d+)\]\s*not found,\s*404/\d+\s*\(Track:\s*(.+?)\s*\(ID:\s*(\d+)\),\s*Album ID:\s*(\d+)\)"
+)
+
+def http_json(url, headers=None, timeout=12):
+    req = urllib.request.Request(url, headers=headers or {"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", errors="ignore"))
+
+def load_tidal_auth():
+    base = "/home/user/.tiddl"
+    token, cc = None, "MX"
+    if not os.path.isdir(base):
+        return token, cc
+    for root, _, files in os.walk(base):
+        for fn in files:
+            p = os.path.join(root, fn)
+            try:
+                txt = open(p, encoding="utf-8", errors="ignore").read()
+            except Exception:
+                continue
+            m_tok = re.search(r'"?(?:access_token|token)"?\s*[:=]\s*"([A-Za-z0-9._\-]{40,})"', txt)
+            if m_tok and not token:
+                token = m_tok.group(1)
+            m_cc = re.search(r'"?(?:country_code|countryCode)"?\s*[:=]\s*"([A-Z]{2})"', txt)
+            if m_cc:
+                cc = m_cc.group(1)
+    return token, cc
+
+def resolve_artist(track_name, old_tid, token, cc):
+    if token:
+        try:
+            d = http_json(
+                f"https://api.tidal.com/v1/tracks/{old_tid}?countryCode={cc}",
+                headers={"Authorization": f"Bearer {token}", "User-Agent": "Mozilla/5.0"},
+            )
+            art = (d.get("artist") or {}).get("name")
+            if art:
+                return art
+        except Exception:
+            pass
+    try:
+        req = urllib.request.Request(
+            f"https://tidal.com/browse/track/{old_tid}",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        html = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", errors="ignore")
+        m = re.search(r"<title>([^<]+)</title>", html)
+        if m and " - " in m.group(1):
+            parts = m.group(1).split(" - ")
+            if len(parts) >= 2 and "TIDAL" not in parts[0]:
+                return parts[0].strip()
+    except Exception:
+        pass
+    try:
+        dz = http_json(f"https://api.deezer.com/search/track?q={urllib.parse.quote(track_name)}&limit=3")
+        for item in dz.get("data", []):
+            if item.get("title", "").lower() == track_name.lower():
+                return item["artist"]["name"]
+        if dz.get("data"):
+            return dz["data"][0]["artist"]["name"]
+    except Exception:
+        pass
+    return ""
+
+def measure_stream_size(url):
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            cl = r.headers.get("Content-Length")
+            if cl and cl.isdigit():
+                return int(cl)
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-0", "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            cr = r.headers.get("Content-Range", "")
+            m = re.search(r"/(\d+)$", cr)
+            if m:
+                return int(m.group(1))
+    except Exception:
+        pass
+    return 0
+
+def inspect_tidal_quality(tid, token, cc):
+    for q in ("HI_RES_LOSSLESS", "LOSSLESS"):
+        try:
+            u = (
+                f"https://api.tidal.com/v1/tracks/{tid}/playbackinfopostpaywall"
+                f"?audioquality={q}&playbackmode=STREAM&assetpresentation=FULL&countryCode={cc}"
+            )
+            info = http_json(u, headers={"Authorization": f"Bearer {token}", "User-Agent": "Mozilla/5.0"})
+            bits = info.get("bitDepth") or (24 if q == "HI_RES_LOSSLESS" else 16)
+            sr = info.get("sampleRate") or 44100
+            khz = f"{sr / 1000:g} kHz"
+            raw_manifest = base64.b64decode(info.get("manifest", "")).decode("utf-8", errors="ignore")
+            stream_url = None
+            if raw_manifest.strip().startswith("{"):
+                mj = json.loads(raw_manifest)
+                urls = mj.get("urls") or []
+                if urls:
+                    stream_url = urls[0]
+            else:
+                m = re.search(r"<BaseURL>([^<]+)</BaseURL>", raw_manifest)
+                if m:
+                    stream_url = m.group(1).replace("&amp;", "&")
+            size_bytes = measure_stream_size(stream_url) if stream_url else 0
+            return f"{bits}-bit / {khz}", size_bytes
+        except Exception:
+            continue
+    return "16-bit / 44.1 kHz", 0
+
+def search_tidal_alt(track_name, artist, old_aid, token, cc):
+    if not token:
+        return None
+    q = f"{artist} {track_name}".strip()
+    try:
+        res = http_json(
+            f"https://api.tidal.com/v1/search/tracks?query={urllib.parse.quote(q)}&limit=10&countryCode={cc}",
+            headers={"Authorization": f"Bearer {token}", "User-Agent": "Mozilla/5.0"},
+        )
+    except Exception:
+        return None
+    target = track_name.lower().strip()
+    for it in res.get("items", []):
+        aid = str((it.get("album") or {}).get("id", ""))
+        if not aid or aid == str(old_aid):
+            continue
+        title = it.get("title", "").lower().strip()
+        cand_art = (it.get("artist") or {}).get("name", "")
+        if target in title or title in target:
+            if artist and cand_art and artist.lower() not in cand_art.lower() and cand_art.lower() not in artist.lower():
+                continue
+            qual, size_b = inspect_tidal_quality(it["id"], token, cc)
+            return {
+                "source": f"TIDAL (Catálogo activo - Álbum: {(it.get('album') or {}).get('title', 'N/A')})",
+                "artist": cand_art or artist or "Desconocido",
+                "title": it.get("title", track_name),
+                "album": (it.get("album") or {}).get("title", "Singles"),
+                "quality": qual,
+                "size_mb": size_b / (1024 * 1024) if size_b else 0.0,
+                "type": "tidal",
+                "id": it["id"],
+            }
+    return None
+
+def search_archive_flac(track_name, artist):
+    q_parts = [f'title:"{track_name}"', '(format:"Flac" OR format:"24bit Flac")']
+    if artist:
+        q_parts.append(f'creator:"{artist}"')
+    q = " AND ".join(q_parts)
+    url = (
+        "https://archive.org/advancedsearch.php?q="
+        + urllib.parse.quote(q)
+        + "&fl[]=identifier,title,creator&rows=5&page=1&output=json"
+    )
+    try:
+        docs = http_json(url).get("response", {}).get("docs", [])
+    except Exception:
+        return None
+    for doc in docs:
+        ident = doc.get("identifier")
+        if not ident:
+            continue
+        try:
+            meta = http_json(f"https://archive.org/metadata/{ident}")
+            for f in meta.get("files", []):
+                fn = f.get("name", "")
+                if fn.lower().endswith(".flac") and track_name.lower() in fn.lower():
+                    sz = int(f.get("size", 0))
+                    bits = "24-bit" if "24" in f.get("format", "") else "16-bit"
+                    return {
+                        "source": f"Internet Archive ({ident})",
+                        "artist": artist or str(doc.get("creator", "Archive")),
+                        "title": track_name,
+                        "album": str(doc.get("title", "Archive FLAC")),
+                        "quality": f"{bits} / 44.1 kHz (FLAC)",
+                        "size_mb": sz / (1024 * 1024) if sz else 0.0,
+                        "type": "archive",
+                        "url": f"https://archive.org/download/{ident}/{urllib.parse.quote(fn)}",
+                    }
+        except Exception:
+            continue
+    return None
+
+def safe_name(s):
+    return re.sub(r'[\\/*?:"<>|]', "_", s).strip() or "Unknown"
+
+def main():
+    args = sys.argv[1:]
+    proc = subprocess.Popen(
+        ["/usr/bin/tiddl"] + args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    missing = {}
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        clean = ANSI_RE.sub("", line)
+        m = ERR_RE.search(clean)
+        if m:
+            _, t_name, t_id, a_id = m.groups()
+            missing[(t_name.strip(), t_id)] = a_id
+    rc = proc.wait()
+
+    if not missing:
+        sys.exit(rc)
+
+    print(f"\n[!] Se detectaron {len(missing)} canciones no disponibles en el enlace original (Error 404).")
+    print("[*] Buscando en repositorios alternativos...\n")
+    token, cc = load_tidal_auth()
+
+    for (t_name, old_tid), old_aid in missing.items():
+        artist = resolve_artist(t_name, old_tid, token, cc)
+        found = search_tidal_alt(t_name, artist, old_aid, token, cc) or search_archive_flac(t_name, artist)
+        label = f"{t_name} — {artist}" if artist else t_name
+        if not found:
+            print(f"[-] Sin coincidencias FLAC en repositorios alternativos para: {label}")
+            continue
+
+        size_str = f"{found['size_mb']:.2f} MB" if found["size_mb"] > 0 else "Tamaño variable (stream)"
+        print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        print(f"Canción faltante : {label}")
+        print(f"Repositorio      : {found['source']}")
+        print(f"Calidad          : {found['quality']}")
+        print(f"Peso del paquete : {size_str}")
+        try:
+            ans = input("¿Deseas descargar esta canción? [s/N]: ").strip().lower()
+        except EOFError:
+            ans = "n"
+
+        if ans in ("s", "si", "sí", "y", "yes"):
+            if found["type"] == "tidal":
+                subprocess.run([
+                    "/usr/bin/tiddl", "download", "-q", "max", "-da", "allow",
+                    "-p", "/music", "url", f"https://tidal.com/browse/track/{found['id']}"
+                ])
+            else:
+                out_dir = os.path.join("/music", safe_name(found["artist"]), safe_name(found["album"]))
+                os.makedirs(out_dir, exist_ok=True)
+                out_file = os.path.join(out_dir, f"{safe_name(found['title'])}.flac")
+                print(f"[*] Descargando en {out_file}...")
+                urllib.request.urlretrieve(found["url"], out_file)
+                print("[OK] Descarga completada.")
+        else:
+            print("[*] Omitida por el usuario.")
+
+if __name__ == "__main__":
+    main()

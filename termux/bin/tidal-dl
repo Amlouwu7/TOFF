@@ -5,10 +5,10 @@ R="/data/local/alpine-tidal"
 mkdir -p "$R/proc" "$R/sys" "$R/dev" "$R/music"
 for M in proc sys dev; do mountpoint -q "$R/$M" || mount -o bind "/$M" "$R/$M"; done
 mountpoint -q "$R/music" || mount -o bind /sdcard/Music/Tidal "$R/music"
-run() { chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/tiddl "$@"; }
+run() { chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user python3 /usr/local/bin/tidal-dl-runner.py "$@"; }
 case "$A1" in
   "") echo "Uso: tidal-dl login | tidal-dl <enlace_tidal> | tidal-dl fav" ;;
-  login) run auth login ;;
+  login) chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/tiddl auth login ;;
   fav) run download -q max -da allow -p /music fav $A2 ;;
   http*) run download -q max -da allow -p /music url "$A1" ;;
   *) run $A1 $A2 $A3 ;;
