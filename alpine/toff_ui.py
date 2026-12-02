@@ -13,7 +13,7 @@ lyrics_cache = {}
 
 def mpd_cmd(*cmds):
     try:
-        with socket.create_connection(("127.0.0.1", 6600), 0.5) as s:
+        with socket.create_connection(("127.0.0.1", 6600), 3.0) as s:
             s.recv(128)
             body = ("command_list_begin\n" + "\n".join(cmds) + "\ncommand_list_end\n" if len(cmds) > 1 else cmds[0] + "\n") + "close\n"
             s.sendall(body.encode())
@@ -159,7 +159,12 @@ def get_status():
         if ": " in ln: k, v = ln.split(": ", 1); d[k] = v
     return d
 
-def get_queue():
+_q_cache = (None, [])
+
+def get_queue(pl_ver=None):
+    global _q_cache
+    if pl_ver is not None and _q_cache[0] == pl_ver and _q_cache[1]:
+        return _q_cache[1]
     items, cur = [], {}
     for ln in mpd_cmd("playlistinfo"):
         if ln.startswith("file: "):
@@ -167,6 +172,8 @@ def get_queue():
             cur = {"file": ln[6:]}
         elif ": " in ln: k, v = ln.split(": ", 1); cur[k] = v
     if cur: items.append(cur)
+    if pl_ver is not None and items:
+        _q_cache = (pl_ver, items)
     return items
 
 def build_upcoming(queue, cur_pos, shuf, rep, next_id):
@@ -194,7 +201,7 @@ def main():
     sel, scroll, nsel, nscr, loff, filt = 0, 0, 0, 0, 0, ""
     srch, view, lfile, art = False, "list", "", []
     q = get_queue()
-    if not q: mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue()
+    if not q: mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue(st.get("playlist"))
     try:
         tty.setraw(fd)
         while True:
@@ -360,7 +367,7 @@ def main():
             elif ch in (b"\x1b", b"\x1b\x1b"):
                 if filt: filt = ""
                 elif view != "list": view = "list"
-            elif ch in (b"u", b"U"): mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue()
+            elif ch in (b"u", b"U"): mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue(st.get("playlist"))
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[?1049l"); sys.stdout.flush()

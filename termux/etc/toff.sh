@@ -37,21 +37,21 @@ sed -i -E "s/device \"hw:[0-9]+,0\"/device \"hw:${DAC},0\"/; s/mixer_device \"hw
 chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/mpd /home/user/.config/mpd/mpd.conf
 
 chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/python3 -c '
-import socket, time
+import sys, socket, time
 
 def mpd(*cmds):
-    with socket.create_connection(("127.0.0.1", 6600), 2.0) as s:
+    with socket.create_connection(("127.0.0.1", 6600), 3.0) as s:
         s.recv(256)
         s.sendall(("\n".join(cmds) + "\nclose\n").encode())
         out = b""
         while True:
-            chunk = s.recv(4096)
+            chunk = s.recv(8192)
             if not chunk:
                 break
             out += chunk
         return out.decode("utf-8", errors="ignore")
 
-for _ in range(20):
+for _ in range(30):
     try:
         mpd("ping")
         break
@@ -59,17 +59,28 @@ for _ in range(20):
         time.sleep(0.15)
 
 mpd("update")
-for _ in range(80):
-    time.sleep(0.25)
-    if "updating_db:" not in mpd("status"):
+time.sleep(0.3)
+printed = False
+for _ in range(450):
+    raw = mpd("status", "stats")
+    st = dict(line.split(": ", 1) for line in raw.splitlines() if ": " in line)
+    if "updating_db" not in st:
         break
+    sys.stdout.write(f"\rIndexando biblioteca: {st.get(\"songs\", \"0\")} pistas...")
+    sys.stdout.flush()
+    printed = True
+    time.sleep(0.4)
+
+if printed:
+    sys.stdout.write("\r\033[K")
+    sys.stdout.flush()
 
 st = dict(line.split(": ", 1) for line in mpd("status", "stats").splitlines() if ": " in line)
 qlen = int(st.get("playlistlength", 0))
 songs = int(st.get("songs", 0))
-if songs > 0 and (qlen == 0 or qlen < songs):
+if songs > 0 and qlen != songs:
     mpd("clear", "add \"\"")
-' >/dev/null 2>&1
+'
 
 chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/python3 /home/user/.config/tidal-player/lastfm.py >/dev/null 2>&1 &
 LPID=$!
@@ -77,6 +88,19 @@ LPID=$!
 
 cleanup() {
   chroot "$R" /usr/bin/mpd --kill /home/user/.config/mpd/mpd.conf 2>/dev/null || true
+  for p in /proc/[0-9]*; do
+    [ -r "$p/comm" ] && [ "$(cat "$p/comm" 2>/dev/null)" = "mpd" ] && kill -TERM "${p##*/}" 2>/dev/null || true
+  done
+  w=0
+  while [ "$w" -lt 20 ]; do
+    alive=0
+    for p in /proc/[0-9]*; do
+      [ -r "$p/comm" ] && [ "$(cat "$p/comm" 2>/dev/null)" = "mpd" ] && alive=1 && break
+    done
+    [ "$alive" -eq 0 ] && break
+    sleep 0.2
+    w=$((w + 1))
+  done
   kill_mpd
   kill "$LPID" "$WPID" 2>/dev/null || true
   pkill -f "lastfm.py|tidal-notify-watcher" 2>/dev/null || true
