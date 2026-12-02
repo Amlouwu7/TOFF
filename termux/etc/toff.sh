@@ -1,5 +1,6 @@
 #!/system/bin/sh
 R="/data/local/alpine-tidal"
+DAC=""; for u in /proc/asound/card*/usbid; do [ -e "$u" ] && c="${u%/usbid}" && DAC="${c##*card}" && break; done; [ -z "$DAC" ] && DAC=1
 TP="/data/data/com.termux/files/usr"
 TT="$TP/tmp"
 TUID=$(stat -c %u /data/data/com.termux/files)
@@ -9,10 +10,11 @@ chmod 777 "$TT" "$TT/tidal_media"
 for M in proc sys dev dev/pts; do mountpoint -q "$R/$M" || mount -o bind "/$M" "$R/$M"; done
 mountpoint -q "$R/tmp/termux_tmp" || mount -o bind "$TT" "$R/tmp/termux_tmp"
 mountpoint -q "$R/music" || mount -o bind /sdcard/Music/Tidal "$R/music"
-stop audioserver 2>/dev/null; (sleep 3; start audioserver 2>/dev/null; sleep 1; chroot "$R" /usr/bin/amixer -c 1 sset Headset 148,148 unmute >/dev/null 2>&1) &
+stop audioserver 2>/dev/null; (sleep 3; start audioserver 2>/dev/null; sleep 1; chroot "$R" /usr/bin/amixer -c "$DAC" sset Headset 148,148 unmute >/dev/null 2>&1) &
 pkill -f tidal-notify-watcher 2>/dev/null
 su "$TUID" -c "$TP/bin/tidal-notify-watcher" >/dev/null 2>&1 &
 WPID=$!
+sed -i -E "s/device \"hw:[0-9]+,0\"/device \"hw:${DAC},0\"/; s/mixer_device \"hw:[0-9]+\"/mixer_device \"hw:${DAC}\"/" "$R/home/user/.config/mpd/mpd.conf" 2>/dev/null
 chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/mpd /home/user/.config/mpd/mpd.conf
 chroot "$R" /bin/sh -c 'printf "update\nclose\n" | nc 127.0.0.1 6600; sleep 1; printf "add \"\"\nclose\n" | nc 127.0.0.1 6600' >/dev/null 2>&1
 chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/python3 /home/user/.config/tidal-player/lastfm.py >/dev/null 2>&1 &

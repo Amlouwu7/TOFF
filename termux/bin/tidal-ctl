@@ -63,14 +63,16 @@ case "$ACT" in
   voldown|volup|vol50|volshow)
     VOL=$("$SU_BIN" -mm -c "
       R=/data/local/alpine-tidal
-      [ -n \"$X\" ] && chroot \"\$R\" /usr/bin/amixer -c 1 sset Headset \"$X\" unmute >/dev/null 2>&1
-      chroot \"\$R\" /usr/bin/amixer -c 1 get Headset 2>/dev/null | sed -n 's/.*\[\([0-9]*\)%\].*/\1/p' | head -n1
+      D=""; for u in /proc/asound/card*/usbid; do [ -e "\$u" ] && k="\${u%/usbid}" && D="\${k##*card}" && break; done; [ -z "\$D" ] && D=1
+      [ -n \"$X\" ] && chroot \"\$R\" /usr/bin/amixer -c "\$D" sset Headset \"$X\" unmute >/dev/null 2>&1
+      chroot \"\$R\" /usr/bin/amixer -c "\$D" get Headset 2>/dev/null | sed -n 's/.*\[\([0-9]*\)%\].*/\1/p' | head -n1
     ")
     notify_vol "$VOL"
     ;;
   previous|pause|play|next)
     "$SU_BIN" -mm -c "
       R=/data/local/alpine-tidal
+      D=""; for u in /proc/asound/card*/usbid; do [ -e "\$u" ] && k="\${u%/usbid}" && D="\${k##*card}" && break; done; [ -z "\$D" ] && D=1
       ENVF=$TP/tmp/tidal_dbus.env
       if [ -f \"\$ENVF\" ]; then
         . \"\$ENVF\"
