@@ -2,8 +2,14 @@
 
 # --- 1. Termux & Alpine Linux Chroot Container Setup ---
 echo "[*] Checking Termux dependencies..."
-pkg update -y >/dev/null 2>&1 || true
-pkg install -y curl tar coreutils termux-api >/dev/null 2>&1 || true
+MISSING_PKGS=""
+command -v curl >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS curl"
+command -v tar >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS tar"
+command -v termux-notification >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS termux-api"
+if [ -n "$MISSING_PKGS" ]; then
+    echo "[*] Installing missing Termux packages:$MISSING_PKGS"
+    DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confold" $MISSING_PKGS
+fi
 [ -d "$HOME/storage" ] || termux-setup-storage || true
 
 CHROOT="/data/local/alpine-tidal"
