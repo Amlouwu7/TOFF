@@ -291,16 +291,30 @@ def main():
                             hb.append((14 + idx, 1, cols, ("ntr", vi, qi)))
                         else: buf.append(f"{BG}\033[K\r\n")
             else:
+                uh = max(2, lh - 1)
                 if sel < scroll: scroll = sel
-                if sel >= scroll + lh: scroll = sel - lh + 1
-                for idx in range(lh):
+                if sel >= scroll + uh: scroll = sel - uh + 1
+                nw = max(3, len(str(max(1, len(q)))))
+                if vis:
+                    v_ini, v_fin = scroll + 1, min(len(vis), scroll + uh)
+                    extra = f" de {len(q)}" if filt else ""
+                    hdr_r = f"Rango {v_ini}-{v_fin}"
+                    hdr_l = f" LISTA {sel + 1:0{nw}d}/{len(vis):0{nw}d}{extra}"
+                    buf.append(f"{BG_SEL} {RED}{BOLD}{hdr_l.strip()}{GRAY} | {hdr_r}\033[K\r\n")
+                else:
+                    buf.append(f"{BG_SEL} {RED}{BOLD}LISTA 0/{len(q)} {GRAY}| Sin coincidencias\033[K\r\n")
+                for idx in range(uh):
                     vi = scroll + idx
                     if vi < len(vis):
                         qi, tr = vis[vi]; isp, iss = (qi == cpos), (vi == sel)
+                        num_s = f"{qi + 1:0{nw}d}. "
                         tt, ar, du = tr.get("Title") or os.path.basename(tr.get("file", "")), tr.get("Artist", ""), fmt_t(tr.get("Time", 0))
-                        lt = trunc(f"{tt} - {ar}" if ar else tt, max(8, cols - len(du) - 6))
-                        buf.append(f"{BG_SEL if iss else BG}{RED + '▶ ' if isp else '  '}{RED + BOLD if isp else (WHITE + BOLD if iss else WHITE)}{lt}{BG_SEL if iss else BG}{' '*max(1, cols - len(lt) - len(du) - 4)}{GRAY}{du} \033[K\r\n")
-                        hb.append((13 + idx, 1, cols, ("tr", vi, qi)))
+                        lt = trunc(f"{tt} - {ar}" if ar else tt, max(8, cols - len(num_s) - len(du) - 4))
+                        pad = " " * max(1, cols - len(num_s) - len(lt) - len(du) - 3)
+                        ncol = RED if isp else GRAY
+                        tcol = (RED + BOLD) if isp else ((WHITE + BOLD) if iss else WHITE)
+                        buf.append(f"{BG_SEL if iss else BG}{RED + '▶ ' if isp else '  '}{ncol}{num_s}{tcol}{lt}{BG_SEL if iss else BG}{pad}{GRAY}{du} \033[K\r\n")
+                        hb.append((14 + idx, 1, cols, ("tr", vi, qi)))
                     else: buf.append(f"{BG}\033[K\r\n")
             sys.stdout.write("".join(buf)); sys.stdout.flush()
             if not select.select([fd], [], [], 0.3)[0]: continue
