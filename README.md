@@ -53,3 +53,8 @@ git clone https://github.com/Amlouwu7/TOFF.git && cd TOFF && ./install.sh
 | `/` / `u` / `q` | Buscar / Actualizar biblioteca / Salir |
 
 ## Screenshots / Capturas
+
+| | | |
+|:---:|:---:|:---:|
+| ![toff 1](assets/toff_1.png) | ![toff 2](assets/toff_2.png) | ![toff 3](assets/toff_3.png) |
+| ![toff 4](assets/toff_4.png) |  |  |
