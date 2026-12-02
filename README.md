@@ -126,3 +126,11 @@ By default, Android resamples and mixes all audio through `audioserver` before r
    > Launching `TOFF` hands exclusive USB DAC control to ALSA, indexes your FLAC library, and opens the TUI. Pressing `q` cleanly stops the daemon and restores normal Android audio.
 
 ## Screenshots / Capturas
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Amlouwu7/TOFF/main/assets/toff_1.png" width="31%" alt="toff_1.png" /> <img src="https://raw.githubusercontent.com/Amlouwu7/TOFF/main/assets/toff_2.png" width="31%" alt="toff_2.png" /> <img src="https://raw.githubusercontent.com/Amlouwu7/TOFF/main/assets/toff_3.png" width="31%" alt="toff_3.png" />
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Amlouwu7/TOFF/main/assets/toff_4.png" width="31%" alt="toff_4.png" />
+</p>
