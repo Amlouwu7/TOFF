@@ -11,7 +11,7 @@ fi
 [ -d "$HOME/storage" ] || termux-setup-storage || true
 
 R="/data/local/alpine-tidal"
-su -mm -c "mkdir -p /sdcard/Music/Tidal '$R'"
+su -mm -c "mkdir -p /data/media/0/Music/Tidal '$R'"
 
 if ! su -mm -c "[ -f '$R/etc/alpine-release' ]"; then
     echo "[2/3] Building Alpine Linux chroot container at $R..."

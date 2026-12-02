@@ -1,10 +1,9 @@
 #!/data/data/com.termux/files/usr/bin/sh
-mkdir -p /sdcard/Music/Tidal
 A1="$1" A2="$2" A3="$3" su -mm -c '
 R="/data/local/alpine-tidal"
-mkdir -p "$R/proc" "$R/sys" "$R/dev" "$R/dev/pts" "$R/music"
+mkdir -p /data/media/0/Music/Tidal "$R/proc" "$R/sys" "$R/dev" "$R/dev/pts" "$R/music"
 for M in proc sys dev dev/pts; do mountpoint -q "$R/$M" || mount -o bind "/$M" "$R/$M"; done
-mountpoint -q "$R/music" || mount -o bind /sdcard/Music/Tidal "$R/music"
+mountpoint -q "$R/music" || mount -o bind /data/media/0/Music/Tidal "$R/music"
 run() { chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user python3 /usr/local/bin/tidal-dl-runner.py "$@"; }
 case "$A1" in
   "") echo "Uso: tidal-dl login | tidal-dl <enlace_tidal> | tidal-dl fav" ;;

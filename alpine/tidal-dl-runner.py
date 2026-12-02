@@ -5,6 +5,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 ERR_RE = re.compile(
     r"API Error:\s*Album\s*\[(\d+)\]\s*not found,\s*404/\d+\s*\(Track:\s*(.+?)\s*\(ID:\s*(\d+)\),\s*Album ID:\s*(\d+)\)"
 )
+PL_RE = re.compile(r"tidal\.com/(?:browse/)?playlist/([0-9a-fA-F-]{36})")
 
 def http_json(url, headers=None, timeout=12):
     req = urllib.request.Request(url, headers=headers or {"User-Agent": "Mozilla/5.0"})
@@ -31,6 +32,20 @@ def load_tidal_auth():
             if m_cc:
                 cc = m_cc.group(1)
     return token, cc
+
+def fetch_playlist_items(pl_uuid, token, cc):
+    items = []
+    offset = 0
+    while True:
+        u = f"https://api.tidal.com/v1/playlists/{pl_uuid}/items?countryCode={cc}&limit=100&offset={offset}"
+        data = http_json(u, headers={"Authorization": f"Bearer {token}", "User-Agent": "Mozilla/5.0"})
+        batch = data.get("items") or []
+        items.extend(batch)
+        total = data.get("totalNumberOfItems", len(items))
+        offset += len(batch)
+        if not batch or offset >= total:
+            break
+    return items
 
 def resolve_artist(track_name, old_tid, token, cc):
     if token:
@@ -133,6 +148,8 @@ def search_tidal_alt(track_name, artist, old_aid, token, cc):
         return None
     target = track_name.lower().strip()
     for it in res.get("items", []):
+        if not it.get("allowStreaming"):
+            continue
         aid = str((it.get("album") or {}).get("id", ""))
         if not aid or aid == str(old_aid):
             continue
@@ -232,22 +249,63 @@ def run_with_pty(cmd):
                 m = ERR_RE.search(clean)
                 if m:
                     _, t_name, t_id, a_id = m.groups()
-                    missing[(t_name.strip(), t_id)] = a_id
+                    missing[(t_name.strip(), t_id)] = (a_id, "")
 
     os.close(master_fd)
     return proc.wait(), missing
 
 def main():
-    rc, missing = run_with_pty(["/usr/bin/tiddl"] + sys.argv[1:])
+    args = sys.argv[1:]
+    token, cc = load_tidal_auth()
+    missing = {}
+    rc = 0
+
+    pl_match = next((PL_RE.search(a) for a in args if PL_RE.search(a)), None)
+    if pl_match and token and "url" in args:
+        pl_uuid = pl_match.group(1)
+        print(f"[*] Analizando playlist ({pl_uuid}) en lotes de 20 canciones...")
+        try:
+            items = fetch_playlist_items(pl_uuid, token, cc)
+            active_urls = []
+            for entry in items:
+                it = entry.get("item") or {}
+                tid = str(it.get("id", ""))
+                if not tid:
+                    continue
+                t_name = it.get("title", "").strip()
+                art = (it.get("artist") or {}).get("name", "").strip()
+                aid = str((it.get("album") or {}).get("id", ""))
+                if not it.get("allowStreaming"):
+                    missing[(t_name, tid)] = (aid, art)
+                else:
+                    active_urls.append(f"https://tidal.com/browse/track/{tid}")
+
+            print(f"[*] Pistas activas: {len(active_urls)} | No disponibles en enlace original: {len(missing)}\n")
+            url_idx = args.index("url")
+            base_args = args[:url_idx + 1]
+            batch_size = 20
+            total_batches = (len(active_urls) + batch_size - 1) // batch_size
+            for b in range(total_batches):
+                chunk = active_urls[b * batch_size : (b + 1) * batch_size]
+                print(f"\n=== Lote {b + 1}/{total_batches} ({len(chunk)} canciones) ===")
+                b_rc, b_miss = run_with_pty(["/usr/bin/tiddl"] + base_args + chunk)
+                if b_rc != 0:
+                    rc = b_rc
+                missing.update(b_miss)
+        except Exception as e:
+            print(f"[!] Aviso al paginar playlist ({e}), usando modo directo...")
+            rc, missing = run_with_pty(["/usr/bin/tiddl"] + args)
+    else:
+        rc, missing = run_with_pty(["/usr/bin/tiddl"] + args)
+
     if not missing:
         sys.exit(rc)
 
-    print(f"\n[!] Se detectaron {len(missing)} canciones no disponibles en el enlace original (Error 404).")
+    print(f"\n[!] Se detectaron {len(missing)} canciones no disponibles en el enlace original.")
     print("[*] Buscando en repositorios alternativos...\n")
-    token, cc = load_tidal_auth()
 
-    for (t_name, old_tid), old_aid in missing.items():
-        artist = resolve_artist(t_name, old_tid, token, cc)
+    for (t_name, old_tid), (old_aid, known_art) in missing.items():
+        artist = known_art or resolve_artist(t_name, old_tid, token, cc)
         found = search_tidal_alt(t_name, artist, old_aid, token, cc) or search_archive_flac(t_name, artist)
         label = f"{t_name} — {artist}" if artist else t_name
         if not found:
