@@ -210,7 +210,7 @@ def main():
     sel, scroll, nsel, nscr, loff, filt = 0, 0, 0, 0, 0, ""
     srch, view, lfile, art = False, "list", "", []
     q = get_queue()
-    if not q: mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue(st.get("playlist"))
+    if not q: mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue()
     try:
         tty.setraw(fd)
         while True:
@@ -390,7 +390,7 @@ def main():
             elif ch in (b"\x1b", b"\x1b\x1b"):
                 if filt: filt = ""
                 elif view != "list": view = "list"
-            elif ch in (b"u", b"U"): mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue(st.get("playlist"))
+            elif ch in (b"u", b"U"): mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[?1049l"); sys.stdout.flush()

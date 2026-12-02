@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/sh
-termux-wake-lock 2>/dev/null
+termux-wake-lock >/dev/null 2>&1 &
 unset LD_PRELOAD PULSE_SERVER
 su -mm -c "/system/bin/sh $PREFIX/etc/toff.sh"
-termux-wake-unlock 2>/dev/null
+termux-wake-unlock >/dev/null 2>&1 &
