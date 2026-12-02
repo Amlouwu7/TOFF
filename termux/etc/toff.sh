@@ -7,7 +7,7 @@ TUID=$(stat -c %u /data/data/com.termux/files)
 mkdir -p "$R/proc" "$R/sys" "$R/dev" "$R/dev/pts" "$R/tmp/termux_tmp" "$R/music" "$TT/tidal_media" "$R/run/dbus"
 chown -R "$TUID:$TUID" "$TT/tidal_media"
 chmod 777 "$TT" "$TT/tidal_media"
-for M in proc sys dev dev/pts; do mountpoint -q "$R/$M" || mount -o bind "/$M" "$R/$M"; done
+for M in proc sys dev dev/pts; do mountpoint -q "$R/$M" || { mount -o bind "/$M" "$R/$M" && (mount --make-rslave "$R/$M" 2>/dev/null || mount --make-private "$R/$M" 2>/dev/null || true); }; done
 mountpoint -q "$R/tmp/termux_tmp" || mount -o bind "$TT" "$R/tmp/termux_tmp"
 mountpoint -q "$R/music" || mount -o bind /sdcard/Music/Tidal "$R/music"
 stop audioserver 2>/dev/null; (sleep 3; start audioserver 2>/dev/null; sleep 1; chroot "$R" /usr/bin/amixer -c "$DAC" sset Headset 148,148 unmute >/dev/null 2>&1) &

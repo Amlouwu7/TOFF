@@ -1,6 +1,11 @@
 #!/data/data/com.termux/files/usr/bin/sh
 set -e
 
+if ! su -c "id" >/dev/null 2>&1; then
+    echo "[ERROR] Se requiere acceso Root (KernelSU, Magisk o APatch)."
+    exit 1
+fi
+
 echo "[1/3] Checking Termux dependencies..."
 MISSING=""
 for c in curl tar; do command -v $c >/dev/null 2>&1 || MISSING="$MISSING $c"; done
@@ -30,31 +35,43 @@ fi
 
 echo "[2/3] Installing Alpine packages & tiddl..."
 su -mm -c "
-  mount --bind /dev '$R/dev' 2>/dev/null || true
-  mount --bind /proc '$R/proc' 2>/dev/null || true
-  mount --bind /sys '$R/sys' 2>/dev/null || true
-  mkdir -p '$R/dev/pts' '$R/var/lib/mpd/playlists' '$R/var/run/mpd' '$R/var/log/mpd'
-  mount --bind /dev/pts '$R/dev/pts' 2>/dev/null || true
-  chroot '$R' /usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c '
+  mkdir -p '$R/dev' '$R/proc' '$R/var/lib/mpd/playlists' '$R/var/run/mpd' '$R/var/log/mpd' '$R/usr/local/bin'
+  mountpoint -q '$R/proc' || mount -t proc proc '$R/proc'
+  if ! mountpoint -q '$R/dev'; then
+    mount -t tmpfs -o mode=755 tmpfs '$R/dev'
+    mknod -m 666 '$R/dev/null' c 1 3
+    mknod -m 666 '$R/dev/zero' c 1 5
+    mknod -m 666 '$R/dev/full' c 1 7
+    mknod -m 666 '$R/dev/random' c 1 8
+    mknod -m 666 '$R/dev/urandom' c 1 9
+    mknod -m 666 '$R/dev/tty' c 5 0
+  fi
+  chroot '$R' /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c '
     id -u user >/dev/null 2>&1 || adduser -D user
     apk update &&
     apk add --no-cache mpd ncmpcpp python3 py3-pillow py3-pip py3-mutagen alsa-utils netcat-openbsd curl ca-certificates &&
     pip3 install --no-cache-dir --break-system-packages tiddl
   '
+  umount '$R/dev' 2>/dev/null || true
+  umount '$R/proc' 2>/dev/null || true
 "
+
 echo "[3/3] Installing TOFF files..."
 DIR="$(cd "$(dirname "$0")" && pwd)"
-R="/data/local/alpine-tidal"
 
 cp "$DIR/termux/bin/TOFF" "$DIR/termux/bin/tidal-ctl" "$DIR/termux/bin/tidal-dl" "$PREFIX/bin/"
 cp "$DIR/termux/etc/toff.sh" "$PREFIX/etc/"
 chmod +x "$PREFIX/bin/TOFF" "$PREFIX/bin/tidal-ctl" "$PREFIX/bin/tidal-dl" "$PREFIX/etc/toff.sh"
 
 su -mm -c "
-mkdir -p '$R/home/user/.config/tidal-player' '$R/home/user/.config/mpd/playlists' '$R/home/user/.config/ncmpcpp'
-cp '$DIR/alpine/toff_ui.py' '$R/home/user/.config/tidal-player/'
-cp '$DIR/alpine/mpd.conf' '$R/home/user/.config/mpd/'
-cp '$DIR/alpine/ncmpcpp/config' '$DIR/alpine/ncmpcpp/bindings' '$R/home/user/.config/ncmpcpp/'
-chmod +x '$R/home/user/.config/tidal-player/toff_ui.py'
+  mkdir -p '$R/home/user/.config/tidal-player' '$R/home/user/.config/mpd/playlists' '$R/home/user/.config/ncmpcpp' '$R/usr/local/bin'
+  cp '$DIR/alpine/toff_ui.py' '$R/home/user/.config/tidal-player/'
+  cp '$DIR/alpine/mpd.conf' '$R/home/user/.config/mpd/'
+  cp '$DIR/alpine/ncmpcpp/config' '$DIR/alpine/ncmpcpp/bindings' '$R/home/user/.config/ncmpcpp/'
+  chmod +x '$R/home/user/.config/tidal-player/toff_ui.py'
+  if [ -f '$DIR/alpine/tidal-dl-runner.py' ]; then
+    cp '$DIR/alpine/tidal-dl-runner.py' '$R/usr/local/bin/tidal-dl-runner.py'
+    chmod +x '$R/usr/local/bin/tidal-dl-runner.py'
+  fi
 "
 echo "TOFF instalado. Ejecuta 'TOFF' para iniciar."
