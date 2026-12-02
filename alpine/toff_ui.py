@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+import os, sys, tty, termios, select, socket, shutil, subprocess, time, re, glob
+import json, threading, textwrap, urllib.request, urllib.parse
+
+BG, BG_SEL = "\033[48;2;0;0;0m", "\033[48;2;32;8;12m"
+RED, RED_DIM = "\033[38;2;235;35;55m", "\033[38;2;140;22;35m"
+WHITE, GRAY = "\033[38;2;245;245;245m", "\033[38;2;135;135;140m"
+BOLD, RST = "\033[1m", "\033[0m"
+HLN, HBAR = "\u2500", "\u2501"
+MDIR = "/tmp/termux_tmp/tidal_media"
+COVER = f"{MDIR}/cover.jpg"
+lyrics_cache = {}
+
+def mpd_cmd(*cmds):
+    try:
+        with socket.create_connection(("127.0.0.1", 6600), 0.5) as s:
+            s.recv(128)
+            body = ("command_list_begin\n" + "\n".join(cmds) + "\ncommand_list_end\n" if len(cmds) > 1 else cmds[0] + "\n") + "close\n"
+            s.sendall(body.encode())
+            out = []
+            for ln in s.makefile(errors="ignore"):
+                if ln.startswith(("OK", "ACK")): break
+                out.append(ln.rstrip("\n"))
+            return out
+    except Exception:
+        return []
+
+def read_flac_lyrics(path):
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"fLaC": return ""
+            while True:
+                hdr = f.read(4)
+                if len(hdr) < 4: break
+                last, btype = (hdr[0] & 0x80) != 0, hdr[0] & 0x7F
+                blen = int.from_bytes(hdr[1:4], "big")
+                if btype == 4:
+                    data = f.read(blen)
+                    pos = 4 + int.from_bytes(data[:4], "little")
+                    cnt = int.from_bytes(data[pos:pos+4], "little"); pos += 4
+                    for _ in range(cnt):
+                        clen = int.from_bytes(data[pos:pos+4], "little"); pos += 4
+                        c = data[pos:pos+clen].decode("utf-8", "ignore"); pos += clen
+                        if "=" in c:
+                            k, v = c.split("=", 1)
+                            if k.upper() in ("LYRICS", "UNSYNCEDLYRICS", "SYNCEDLYRICS") and v.strip():
+                                return v.strip()
+                else:
+                    f.seek(blen, 1)
+                if last: break
+    except Exception:
+        pass
+    return ""
+
+def parse_lrc(raw):
+    synced = []
+    for ln in raw.splitlines():
+        ts = list(re.finditer(r"\[(\d+):(\d+(?:\.\d+)?)\]", ln))
+        if ts:
+            txt = re.sub(r"\[[^\]]+\]", "", ln).strip()
+            for m in ts:
+                synced.append((int(m.group(1)) * 60.0 + float(m.group(2)), txt or "♪"))
+    if synced:
+        synced.sort(key=lambda x: x[0])
+        return "synced", synced
+    plain = [(0.0, ln.strip()) for ln in raw.splitlines()]
+    return "plain", plain
+
+def _fetch_worker(rel, title, artist, album, dur):
+    try:
+        if not title or not artist:
+            lyrics_cache[rel] = {"status": "none"}; return
+        q = urllib.parse.urlencode({"artist_name": artist, "track_name": title, "album_name": album, "duration": int(dur)})
+        req = urllib.request.Request(f"https://lrclib.net/api/get?{q}", headers={"User-Agent": "TOFF/1.0"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+        raw = data.get("syncedLyrics") or data.get("plainLyrics") or ""
+        if raw.strip():
+            lrc_p = os.path.splitext("/music/" + rel)[0] + ".lrc"
+            try: open(lrc_p, "w", encoding="utf-8").write(raw)
+            except Exception: pass
+            mode, lines = parse_lrc(raw)
+            lyrics_cache[rel] = {"status": "ready", "mode": mode, "lines": lines}
+            return
+    except Exception:
+        pass
+    lyrics_cache[rel] = {"status": "none"}
+
+def get_lyrics(rel, st):
+    if not rel: return {"status": "none"}
+    if rel in lyrics_cache: return lyrics_cache[rel]
+    base = os.path.splitext("/music/" + rel)[0]
+    for ext in (".lrc", ".txt"):
+        if os.path.exists(base + ext):
+            try:
+                mode, lines = parse_lrc(open(base + ext, encoding="utf-8", errors="ignore").read())
+                lyrics_cache[rel] = {"status": "ready", "mode": mode, "lines": lines}
+                return lyrics_cache[rel]
+            except Exception: pass
+    emb = read_flac_lyrics("/music/" + rel)
+    if emb:
+        mode, lines = parse_lrc(emb)
+        lyrics_cache[rel] = {"status": "ready", "mode": mode, "lines": lines}
+        return lyrics_cache[rel]
+    lyrics_cache[rel] = {"status": "loading"}
+    threading.Thread(target=_fetch_worker, args=(rel, st.get("Title", ""), st.get("Artist", ""), st.get("Album", ""), float(st.get("duration", st.get("Time", 0)) or 0)), daemon=True).start()
+    return lyrics_cache[rel]
+
+def ensure_cover(rel_file):
+    if not rel_file: return ""
+    try:
+        os.makedirs(MDIR, exist_ok=True); off, buf = 0, bytearray()
+        with socket.create_connection(("127.0.0.1", 6600), 0.8) as s:
+            s.recv(128)
+            while True:
+                s.sendall(f'readpicture "{rel_file}" {off}\n'.encode()); f = s.makefile("rb"); n = 0
+                while True:
+                    ln = f.readline()
+                    if not ln or ln[:2] in (b"OK", b"AC"): break
+                    if ln.startswith(b"binary:"): n = int(ln.split(b":")[1]); break
+                if not n: break
+                buf += f.read(n); f.readline(); f.readline(); off += n
+        if buf:
+            open(COVER, "wb").write(buf); os.chmod(COVER, 0o644); return COVER
+    except Exception: pass
+    return COVER if os.path.exists(COVER) else ""
+
+def dac_info():
+    for p in sorted(glob.glob("/proc/asound/card*/stream0")):
+        try:
+            txt = open(p).read()
+            if "Status: Running" in txt:
+                fmt = re.search(r"Format:\s*S(\d+)", txt)
+                rate = re.search(r"(?:Momentary freq\s*=\s*|Rates?:\s*)(\d+)", txt)
+                return f"FLAC • {fmt.group(1)+'-bit' if fmt else 'FLAC'} / {int(rate.group(1))/1000:g} kHz • Bit-Perfect" if rate else "FLAC • Bit-Perfect"
+        except Exception: pass
+    return "FLAC • FreeDSP Bit-Perfect"
+
+def render_art(path, w, h):
+    if path and os.path.exists(path):
+        try:
+            from PIL import Image
+            im = Image.open(path).convert("RGB").resize((w, h * 2), Image.Resampling.LANCZOS); px = im.load()
+            return ["".join(f"\033[38;2;{px[x,y][0]};{px[x,y][1]};{px[x,y][2]}m\033[48;2;{px[x,y+1][0]};{px[x,y+1][1]};{px[x,y+1][2]}m\u2580" for x in range(w)) + RST + BG for y in range(0, h * 2, 2)]
+        except Exception: pass
+    hln = HLN * (w - 2)
+    return [f"{RED}\u256d{hln}\u256e{BG}", f"{RED}\u2502{WHITE}{BOLD}{'TIDAL'.center(w-2)}{RED}\u2502{BG}", f"{RED}\u2502{RED}{'OFFLINE'.center(w-2)}{RED}\u2502{BG}", f"{RED}\u2502{GRAY}{'FLAC'.center(w-2)}{RED}\u2502{BG}", f"{RED}\u2502{RED}{'● ● ●'.center(w-2)}{RED}\u2502{BG}", f"{RED}\u2502{WHITE}{'HI-RES'.center(w-2)}{RED}\u2502{BG}", f"{RED}\u2570{hln}\u256f{BG}"][:h]
+
+def fmt_t(sec):
+    try: s = max(0, int(float(sec))); return f"{s//60:02d}:{s%60:02d}"
+    except Exception: return "00:00"
+
+def trunc(s, n):
+    return "" if n <= 0 else (s if len(s) <= n else s[:max(1, n - 1)] + "…")
+
+def get_status():
+    d = {}
+    for ln in mpd_cmd("status", "currentsong"):
+        if ": " in ln: k, v = ln.split(": ", 1); d[k] = v
+    return d
+
+def get_queue():
+    items, cur = [], {}
+    for ln in mpd_cmd("playlistinfo"):
+        if ln.startswith("file: "):
+            if cur: items.append(cur)
+            cur = {"file": ln[6:]}
+        elif ": " in ln: k, v = ln.split(": ", 1); cur[k] = v
+    if cur: items.append(cur)
+    return items
+
+def build_upcoming(queue, cur_pos, shuf, rep, next_id):
+    up = []
+    if not queue: return up
+    if shuf:
+        for i, tr in enumerate(queue):
+            if next_id and tr.get("Id") == next_id:
+                up.append((i, tr, "SIG.")); break
+        for i, tr in enumerate(queue):
+            if i != cur_pos and (not next_id or tr.get("Id") != next_id):
+                up.append((i, tr, "RND"))
+    else:
+        start = (cur_pos + 1) if cur_pos >= 0 else 0
+        for k, i in enumerate(range(start, len(queue))):
+            up.append((i, queue[i], f"+{k+1}"))
+        if rep and cur_pos >= 0:
+            for i in range(0, cur_pos + 1):
+                up.append((i, queue[i], "LOOP"))
+    return up
+
+def main():
+    fd = sys.stdin.fileno(); old = termios.tcgetattr(fd)
+    sys.stdout.write("\033[?1049h\033[?25l\033[?1000h\033[?1006h"); sys.stdout.flush()
+    sel, scroll, nsel, nscr, loff, filt = 0, 0, 0, 0, 0, ""
+    srch, view, lfile, art = False, "list", "", []
+    q = get_queue()
+    if not q: mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue()
+    try:
+        tty.setraw(fd)
+        while True:
+            cols, rows = shutil.get_terminal_size((60, 30))
+            st = get_status(); state, cfile = st.get("state", "stop"), st.get("file", "")
+            cpos, vol = int(st.get("Pos", -1)), st.get("volume", "100")
+            el, dur = float(st.get("elapsed", 0) or 0), float(st.get("duration", st.get("Time", 0)) or 0)
+            shuf, rep, nid = st.get("random", "0") == "1", st.get("repeat", "0") == "1", st.get("nextsongid", "")
+            if cfile != lfile: lfile, loff = cfile, 0; art = render_art(ensure_cover(cfile), 14, 7)
+            vis = [(i, t) for i, t in enumerate(q) if not filt or filt.lower() in (t.get("Title", "") + t.get("Artist", "") + t.get("file", "")).lower()]
+            if sel >= len(vis): sel = max(0, len(vis) - 1)
+            up = build_upcoming(q, cpos, shuf, rep, nid)
+            if nsel >= len(up): nsel = max(0, len(up) - 1)
+            hb, wi = [], max(20, cols - 2)
+            buf = [f"\033[H{BG}{RED}\u256d{HLN*wi}\u256e\033[K\r\n"]
+            ttl = st.get("Title") or (os.path.basename(cfile) if cfile else "Sin reproduccion")
+            sl = f"{RED}▶ PLAY" if state == "play" else (f"{GRAY}❚❚ PAUSA" if state == "pause" else f"{GRAY}■ STOP")
+            meta = [f"{sl}  {GRAY}Vol: {WHITE}{BOLD}{vol}%", f"{WHITE}{BOLD}{ttl}", f"{RED}{st.get('Artist', 'FreeDSP Bit-Perfect')}", f"{GRAY}{st.get('Album', '/sdcard/Music/Tidal')}", f"{RED_DIM}{dac_info()}", f"{GRAY}Pistas:{WHITE}{len(q)} {GRAY}| Rnd(r):{'ON' if shuf else 'OFF'} Loop(A):{'ON' if rep else 'OFF'}", f"{GRAY}Enter p r:Rnd A:Loop z:Sig l:Let / q"]
+            tw = max(10, wi - 17)
+            for i in range(7):
+                al = art[i] if i < len(art) else " " * 14
+                pl = re.sub(r"\033\[[0-9;]*m", "", meta[i])
+                rm = meta[i] if len(pl) <= tw else f"{WHITE}{trunc(pl, tw)}"
+                buf.append(f"{BG}{RED}\u2502 {al}  {rm}{BG}{' '*max(0, tw - len(re.sub(r'\033\[[0-9;]*m', '', rm)))}{RED}\u2502\033[K\r\n")
+            buf.append(f"{BG}{RED}\u2570{HLN*wi}\u256f\033[K\r\n")
+            tl, tr = fmt_t(el), fmt_t(dur); bw = max(10, cols - len(tl) - len(tr) - 4)
+            fl = int(bw * min(1.0, el / dur)) if dur > 0 else 0
+            buf.append(f"{BG} {WHITE}{tl} {RED}{HBAR*fl}{GRAY}{HLN*(bw-fl)} {GRAY}{tr} \033[K\r\n")
+            btns = [("⏮", "prev"), ("⏯", "pause"), ("⏭", "next"), ("V-", "vdown"), ("V+", "vup"), ("Rnd", "shuf"), ("Lop", "rep"), ("Let", "lyrics"), ("Sig", "nextq"), ("/", "find")]
+            cx, bl = 2, f"{BG} "
+            for lb, ac in btns:
+                av = (ac == "shuf" and shuf) or (ac == "rep" and rep) or (ac == "lyrics" and view == "lyrics") or (ac == "nextq" and view == "next") or (ac == "find" and (srch or filt))
+                bl += f"{BG_SEL + RED + BOLD if av else BG + WHITE}[{lb}]{BG} "
+                hb.append((11, cx, cx + len(lb) + 1, ("btn", ac))); cx += len(lb) + 3
+            buf.append(bl + "\033[K\r\n")
+            if srch or filt:
+                buf.append(f"{BG} {RED}Filtro:{WHITE} {filt}{'\u2588' if srch else ''} {RED}[X] {GRAY}(Borrar vacio sale)\033[K\r\n")
+                hb.append((12, 1, cols, ("cfind",)))
+            else: buf.append(f"{BG}{RED_DIM}{HLN*cols}\033[K\r\n")
+            lh = max(3, rows - 13)
+            if view == "lyrics":
+                ld = get_lyrics(cfile, st); stl = ld.get("status", "none")
+                if stl != "ready":
+                    msg = "Buscando letra..." if stl == "loading" else "Sin letra disponible (pulsa l)"
+                    for idx in range(lh): buf.append(f"{BG}{GRAY + msg.center(cols) if idx == lh // 2 else ''}\033[K\r\n")
+                else:
+                    md, rl = ld["mode"], ld["lines"]; ai = 0
+                    if md == "synced":
+                        for i, (ts, _) in enumerate(rl):
+                            if ts <= el + 0.25: ai = i
+                            else: break
+                    wl = [(i, ts, p) for i, (ts, tx) in enumerate(rl) for p in (textwrap.wrap(tx, max(12, cols - 6)) or [""])]
+                    arw = next((k for k, (i, _, _) in enumerate(wl) if i == ai), 0)
+                    top = max(0, arw - lh // 2) if md == "synced" else max(0, min(loff, max(0, len(wl) - lh)))
+                    for idx in range(lh):
+                        wi2 = top + idx
+                        if wi2 < len(wl):
+                            oi, ts, tx = wl[wi2]; isa = (md == "synced" and oi == ai)
+                            buf.append(f"{BG_SEL if isa else BG}{RED + ' ▶ ' if isa else '   '}{WHITE + BOLD if isa else (GRAY if md == 'synced' and oi < ai else WHITE)}{tx}\033[K\r\n")
+                            if md == "synced": hb.append((13 + idx, 1, cols, ("seek", ts)))
+                        else: buf.append(f"{BG}\033[K\r\n")
+            elif view == "next":
+                mt = "Aleatorio (r)" if shuf else ("Bucle (A)" if rep else "Orden normal")
+                buf.append(f"{BG_SEL} {RED}{BOLD}SIGUIENTES ({len(up)}) {GRAY}| {mt} (z volver)\033[K\r\n")
+                uh = max(2, lh - 1)
+                if not up:
+                    for idx in range(uh): buf.append(f"{BG}{GRAY + 'Fin de playlist (pulsa A para bucle)'.center(cols) if idx == uh // 2 else ''}\033[K\r\n")
+                else:
+                    if nsel < nscr: nscr = nsel
+                    if nsel >= nscr + uh: nscr = nsel - uh + 1
+                    for idx in range(uh):
+                        vi = nscr + idx
+                        if vi < len(up):
+                            qi, tr, bg2 = up[vi]; iss = (vi == nsel)
+                            tt, ar, du = tr.get("Title") or os.path.basename(tr.get("file", "")), tr.get("Artist", ""), fmt_t(tr.get("Time", 0))
+                            lt = trunc(f"{tt} - {ar}" if ar else tt, max(8, cols - len(du) - len(bg2) - 8))
+                            buf.append(f"{BG_SEL if iss else BG} {RED + BOLD if vi == 0 else GRAY}[{bg2}] {WHITE + BOLD if iss else WHITE}{lt}{BG_SEL if iss else BG}{' '*max(1, cols - len(lt) - len(du) - len(bg2) - 6)}{GRAY}{du} \033[K\r\n")
+                            hb.append((14 + idx, 1, cols, ("ntr", vi, qi)))
+                        else: buf.append(f"{BG}\033[K\r\n")
+            else:
+                if sel < scroll: scroll = sel
+                if sel >= scroll + lh: scroll = sel - lh + 1
+                for idx in range(lh):
+                    vi = scroll + idx
+                    if vi < len(vis):
+                        qi, tr = vis[vi]; isp, iss = (qi == cpos), (vi == sel)
+                        tt, ar, du = tr.get("Title") or os.path.basename(tr.get("file", "")), tr.get("Artist", ""), fmt_t(tr.get("Time", 0))
+                        lt = trunc(f"{tt} - {ar}" if ar else tt, max(8, cols - len(du) - 6))
+                        buf.append(f"{BG_SEL if iss else BG}{RED + '▶ ' if isp else '  '}{RED + BOLD if isp else (WHITE + BOLD if iss else WHITE)}{lt}{BG_SEL if iss else BG}{' '*max(1, cols - len(lt) - len(du) - 4)}{GRAY}{du} \033[K\r\n")
+                        hb.append((13 + idx, 1, cols, ("tr", vi, qi)))
+                    else: buf.append(f"{BG}\033[K\r\n")
+            sys.stdout.write("".join(buf)); sys.stdout.flush()
+            if not select.select([fd], [], [], 0.3)[0]: continue
+            ch = os.read(fd, 32)
+            if ch.startswith(b"\033[<"):
+                m = re.match(rb"\033\[<(\d+);(\d+);(\d+)([Mm])", ch)
+                if m:
+                    bc, mx, my, mt = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+                    if bc in (64, 65):
+                        d = -3 if bc == 64 else 3
+                        if view == "lyrics": loff = max(0, loff + d)
+                        elif view == "next": nsel = max(0, min(max(0, len(up) - 1), nsel + d))
+                        else: sel = max(0, min(max(0, len(vis) - 1), sel + d))
+                    elif bc == 0 and mt == b"M":
+                        for hr, x1, x2, pl in hb:
+                            if my == hr and x1 <= mx <= x2:
+                                if pl[0] == "btn":
+                                    a = pl[1]
+                                    if a == "prev": mpd_cmd("previous")
+                                    elif a == "pause": mpd_cmd("pause")
+                                    elif a == "next": mpd_cmd("next")
+                                    elif a == "vdown": mpd_cmd("volume -5")
+                                    elif a == "vup": mpd_cmd("volume +5")
+                                    elif a == "shuf": ns = 0 if shuf else 1; mpd_cmd(f"random {ns}"); (mpd_cmd("play") if ns and state != "play" and q else None)
+                                    elif a == "rep": nr = 0 if rep else 1; mpd_cmd(f"repeat {nr}", "single 0"); (mpd_cmd("play") if nr and state == "stop" and q else None)
+                                    elif a == "lyrics": view = "lyrics" if view != "lyrics" else "list"
+                                    elif a == "nextq": view = "next" if view != "next" else "list"; nsel = nscr = 0
+                                    elif a == "find":
+                                        if srch or filt: srch, filt = False, ""
+                                        else: view, srch = "list", True
+                                elif pl[0] == "cfind": srch, filt = False, ""
+                                elif pl[0] == "seek": mpd_cmd(f"seekcur {pl[1]:.2f}")
+                                elif pl[0] == "ntr":
+                                    if nsel == pl[1]: mpd_cmd(f"play {pl[2]}"); view = "list"
+                                    else: nsel = pl[1]
+                                elif pl[0] == "tr":
+                                    if sel == pl[1]: mpd_cmd(f"play {pl[2]}")
+                                    else: sel = pl[1]
+                                break
+                continue
+            if srch:
+                if ch in (b"\r", b"\n"): srch = False
+                elif ch in (b"\x1b", b"\x1b\x1b"): filt, srch = "", False
+                elif ch in (b"\x7f", b"\x08", b"\x1b[3~"):
+                    if filt: filt = filt[:-1]
+                    else: srch = False
+                elif ch == b"/" and not filt: srch = False
+                elif len(ch) == 1 and 32 <= ch[0] <= 126: filt += ch.decode()
+                continue
+            if ch in (b"q", b"Q"): break
+            elif ch in (b"r", b"R"): ns = 0 if shuf else 1; mpd_cmd(f"random {ns}"); (mpd_cmd("play") if ns and state != "play" and q else None)
+            elif ch in (b"a", b"A"): nr = 0 if rep else 1; mpd_cmd(f"repeat {nr}", "single 0"); (mpd_cmd("play") if nr and state == "stop" and q else None)
+            elif ch in (b"z", b"Z"): view = "next" if view != "next" else "list"; nsel = nscr = 0
+            elif ch in (b"l", b"L"): view = "lyrics" if view != "lyrics" else "list"
+            elif ch in (b"\033[A", b"k"):
+                if view == "lyrics": loff = max(0, loff - 1)
+                elif view == "next": nsel = max(0, nsel - 1)
+                else: sel = max(0, sel - 1)
+            elif ch in (b"\033[B", b"j"):
+                if view == "lyrics": loff += 1
+                elif view == "next": nsel = min(max(0, len(up) - 1), nsel + 1)
+                else: sel = min(max(0, len(vis) - 1), sel + 1)
+            elif ch in (b"\r", b"\n"):
+                if view == "list" and vis: mpd_cmd(f"play {vis[sel][0]}")
+                elif view == "next" and up: mpd_cmd(f"play {up[nsel][0]}"); view = "list"
+            elif ch in (b" ", b"p", b"P"): mpd_cmd("pause")
+            elif ch in (b"n", b"N", b">"): mpd_cmd("next")
+            elif ch in (b"b", b"B", b"<"): mpd_cmd("previous")
+            elif ch in (b"9", b"-"): mpd_cmd("volume -5")
+            elif ch in (b"0", b"+", b"="): mpd_cmd("volume +5")
+            elif ch == b"/": view, srch = "list", True
+            elif ch in (b"\x7f", b"\x08") and filt: filt = filt[:-1]; srch = True
+            elif ch in (b"\x1b", b"\x1b\x1b"):
+                if filt: filt = ""
+                elif view != "list": view = "list"
+            elif ch in (b"u", b"U"): mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[?1049l"); sys.stdout.flush()
+
+if __name__ == "__main__":
+    main()

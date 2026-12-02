@@ -1,0 +1,81 @@
+#!/data/data/com.termux/files/usr/bin/bash
+TP="/data/data/com.termux/files/usr"
+TH="/data/data/com.termux/files/home"
+export PREFIX="$TP" HOME="$TH" TMPDIR="$TP/tmp" LD_LIBRARY_PATH="$TP/lib"
+export PATH="$TP/bin:/system/bin:/system/xbin:/debug_ramdisk:/sbin:/data/adb/ksu/bin:$PATH"
+
+ACT="$1"
+case "$ACT" in
+  previous|pause|play|next|voldown|volup|vol50|volshow) ;;
+  *) exit 0 ;;
+esac
+
+mpd_cmd() {
+  exec 3<>/dev/tcp/127.0.0.1/6600 2>/dev/null || return 1
+  IFS= read -r -t 1 _ <&3
+  if [ -n "$1" ]; then
+    printf '%s\nstatus\nclose\n' "$1" >&3
+  else
+    printf 'status\nclose\n' >&3
+  fi
+  cat <&3
+  exec 3>&-
+}
+
+notify_vol() {
+  VOL="$1"
+  [ -z "$VOL" ] || [ "$VOL" = "-1" ] && VOL="100"
+  CMD="$TP/bin/termux-notification --id tidal_vol --title \"FreeDSP Volumen: ${VOL}%\" --content \"Control hardware Bit-Perfect (hw:1)\" --ongoing --alert-once --button1 \"Vol -\" --button1-action \"$TP/bin/tidal-ctl voldown\" --button2 \"50%\" --button2-action \"$TP/bin/tidal-ctl vol50\" --button3 \"Vol +\" --button3-action \"$TP/bin/tidal-ctl volup\""
+  if [ "$(id -u)" = "0" ]; then
+    TUID=$(stat -c %u /data/data/com.termux/files)
+    su "$TUID" -c "env PREFIX=$TP HOME=$TH TMPDIR=$TP/tmp LD_LIBRARY_PATH=$TP/lib PATH=$PATH $CMD" >/dev/null 2>&1
+  else
+    eval "$CMD" >/dev/null 2>&1
+  fi
+}
+
+case "$ACT" in
+  voldown)  M="volume -5"; X="5%-" ;;
+  volup)    M="volume +5"; X="5%+" ;;
+  vol50)    M="setvol 50"; X="50%" ;;
+  volshow)  M="";          X="" ;;
+  previous) M="previous" ;;
+  pause)    M="pause 1" ;;
+  play)     M="pause 0" ;;
+  next)     M="next" ;;
+esac
+
+if OUT=$(mpd_cmd "$M"); then
+  case "$ACT" in
+    voldown|volup|vol50|volshow)
+      VOL=$(printf '%s\n' "$OUT" | awk -F': ' '/^volume:/{print $2; exit}')
+      notify_vol "$VOL"
+      ;;
+  esac
+  exit 0
+fi
+
+SU_BIN=$(command -v su 2>/dev/null)
+[ -z "$SU_BIN" ] && for P in /system/bin/su /system/xbin/su /debug_ramdisk/su /sbin/su /data/adb/ksu/bin/su; do [ -x "$P" ] && SU_BIN="$P" && break; done
+[ -z "$SU_BIN" ] && exit 1
+
+case "$ACT" in
+  voldown|volup|vol50|volshow)
+    VOL=$("$SU_BIN" -mm -c "
+      R=/data/local/alpine-tidal
+      [ -n \"$X\" ] && chroot \"\$R\" /usr/bin/amixer -c 1 sset Headset \"$X\" unmute >/dev/null 2>&1
+      chroot \"\$R\" /usr/bin/amixer -c 1 get Headset 2>/dev/null | sed -n 's/.*\[\([0-9]*\)%\].*/\1/p' | head -n1
+    ")
+    notify_vol "$VOL"
+    ;;
+  previous|pause|play|next)
+    "$SU_BIN" -mm -c "
+      R=/data/local/alpine-tidal
+      ENVF=$TP/tmp/tidal_dbus.env
+      if [ -f \"\$ENVF\" ]; then
+        . \"\$ENVF\"
+        chroot \"\$R\" /usr/bin/env PATH=/usr/local/bin:/usr/bin:/bin DBUS_SESSION_BUS_ADDRESS=\"\$DBUS_SESSION_BUS_ADDRESS\" /usr/bin/playerctl \"$ACT\" >/dev/null 2>&1
+      fi
+    "
+    ;;
+esac

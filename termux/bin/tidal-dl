@@ -1,0 +1,16 @@
+#!/data/data/com.termux/files/usr/bin/sh
+mkdir -p /sdcard/Music/Tidal
+A1="$1" A2="$2" A3="$3" su -mm -c '
+R="/data/local/alpine-tidal"
+mkdir -p "$R/proc" "$R/sys" "$R/dev" "$R/music"
+for M in proc sys dev; do mountpoint -q "$R/$M" || mount -o bind "/$M" "$R/$M"; done
+mountpoint -q "$R/music" || mount -o bind /sdcard/Music/Tidal "$R/music"
+run() { chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/tiddl "$@"; }
+case "$A1" in
+  "") echo "Uso: tidal-dl login | tidal-dl <enlace_tidal> | tidal-dl fav" ;;
+  login) run auth login ;;
+  fav) run download -q max -p /music fav $A2 ;;
+  http*) run download -q max -p /music url "$A1" ;;
+  *) run $A1 $A2 $A3 ;;
+esac
+'

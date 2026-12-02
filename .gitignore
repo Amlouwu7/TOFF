@@ -1,0 +1,8 @@
+*.flac
+*.lrc
+*.jpg
+*.png
+__pycache__/
+.env
+*token*
+*session*

@@ -1,0 +1,32 @@
+#!/system/bin/sh
+R="/data/local/alpine-tidal"
+TP="/data/data/com.termux/files/usr"
+TT="$TP/tmp"
+TUID=$(stat -c %u /data/data/com.termux/files)
+mkdir -p "$R/proc" "$R/sys" "$R/dev" "$R/dev/pts" "$R/tmp/termux_tmp" "$R/music" "$TT/tidal_media" "$R/run/dbus"
+chown -R "$TUID:$TUID" "$TT/tidal_media"
+chmod 777 "$TT" "$TT/tidal_media"
+for M in proc sys dev dev/pts; do mountpoint -q "$R/$M" || mount -o bind "/$M" "$R/$M"; done
+mountpoint -q "$R/tmp/termux_tmp" || mount -o bind "$TT" "$R/tmp/termux_tmp"
+mountpoint -q "$R/music" || mount -o bind /sdcard/Music/Tidal "$R/music"
+stop audioserver 2>/dev/null; (sleep 3; start audioserver 2>/dev/null; sleep 1; chroot "$R" /usr/bin/amixer -c 1 sset Headset 148,148 unmute >/dev/null 2>&1) &
+pkill -f tidal-notify-watcher 2>/dev/null
+su "$TUID" -c "$TP/bin/tidal-notify-watcher" >/dev/null 2>&1 &
+WPID=$!
+chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/mpd /home/user/.config/mpd/mpd.conf
+chroot "$R" /bin/sh -c 'printf "update\nclose\n" | nc 127.0.0.1 6600; sleep 1; printf "add \"\"\nclose\n" | nc 127.0.0.1 6600' >/dev/null 2>&1
+chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/python3 /home/user/.config/tidal-player/lastfm.py >/dev/null 2>&1 &
+LPID=$!
+"$TP/bin/tidal-ctl" volshow >/dev/null 2>&1 &
+cleanup() {
+  chroot "$R" /usr/bin/mpd --kill /home/user/.config/mpd/mpd.conf 2>/dev/null
+  kill "$LPID" "$WPID" 2>/dev/null
+  pkill -f "lastfm.py|tidal-notify-watcher" 2>/dev/null
+  su "$TUID" -c "env PREFIX=$TP PATH=$TP/bin:/system/bin LD_LIBRARY_PATH=$TP/lib $TP/bin/termux-notification-remove tidal_player tidal_vol" >/dev/null 2>&1 >/dev/null 2>&1
+  umount -l "$R/music" "$R/tmp/termux_tmp" "$R/dev/pts" "$R/dev" "$R/sys" "$R/proc" 2>/dev/null
+  start audioserver 2>/dev/null
+  echo "Audio de Android restaurado."
+}
+trap cleanup EXIT INT TERM
+renice -n -10 $$ >/dev/null 2>&1
+chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin TERM="${TERM:-xterm-256color}" HOME=/home/user /usr/bin/python3 /home/user/.config/tidal-player/toff_ui.py
