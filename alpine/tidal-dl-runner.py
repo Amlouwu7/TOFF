@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-import base64, json, os, re, subprocess, sys, urllib.parse, urllib.request
+import base64, errno, fcntl, json, os, pty, re, subprocess, sys, termios, urllib.parse, urllib.request
 
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*[mK]")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 ERR_RE = re.compile(
     r"API Error:\s*Album\s*\[(\d+)\]\s*not found,\s*404/\d+\s*\(Track:\s*(.+?)\s*\(ID:\s*(\d+)\),\s*Album ID:\s*(\d+)\)"
 )
@@ -12,11 +12,12 @@ def http_json(url, headers=None, timeout=12):
         return json.loads(r.read().decode("utf-8", errors="ignore"))
 
 def load_tidal_auth():
-    base = "/home/user/.tiddl"
     token, cc = None, "MX"
-    if not os.path.isdir(base):
+    home = "/home/user"
+    if not os.path.isdir(home):
         return token, cc
-    for root, _, files in os.walk(base):
+    for root, dirs, files in os.walk(home):
+        dirs[:] = [d for d in dirs if d in (".tiddl", ".config", ".local", ".cache", "tiddl")]
         for fn in files:
             p = os.path.join(root, fn)
             try:
@@ -87,7 +88,7 @@ def measure_stream_size(url):
         pass
     return 0
 
-def inspect_tidal_quality(tid, token, cc):
+def inspect_tidal_quality(tid, duration_s, token, cc):
     for q in ("HI_RES_LOSSLESS", "LOSSLESS"):
         try:
             u = (
@@ -110,10 +111,14 @@ def inspect_tidal_quality(tid, token, cc):
                 if m:
                     stream_url = m.group(1).replace("&amp;", "&")
             size_bytes = measure_stream_size(stream_url) if stream_url else 0
+            if not size_bytes and duration_s:
+                kbps = 2600 if int(bits) >= 24 else 900
+                size_bytes = int((duration_s * kbps * 1000) / 8)
             return f"{bits}-bit / {khz}", size_bytes
         except Exception:
             continue
-    return "16-bit / 44.1 kHz", 0
+    est = int((duration_s * 900 * 1000) / 8) if duration_s else 0
+    return "16-bit / 44.1 kHz", est
 
 def search_tidal_alt(track_name, artist, old_aid, token, cc):
     if not token:
@@ -136,7 +141,7 @@ def search_tidal_alt(track_name, artist, old_aid, token, cc):
         if target in title or title in target:
             if artist and cand_art and artist.lower() not in cand_art.lower() and cand_art.lower() not in artist.lower():
                 continue
-            qual, size_b = inspect_tidal_quality(it["id"], token, cc)
+            qual, size_b = inspect_tidal_quality(it["id"], it.get("duration", 0), token, cc)
             return {
                 "source": f"TIDAL (Catálogo activo - Álbum: {(it.get('album') or {}).get('title', 'N/A')})",
                 "artist": cand_art or artist or "Desconocido",
@@ -191,26 +196,46 @@ def search_archive_flac(track_name, artist):
 def safe_name(s):
     return re.sub(r'[\\/*?:"<>|]', "_", s).strip() or "Unknown"
 
-def main():
-    args = sys.argv[1:]
-    proc = subprocess.Popen(
-        ["/usr/bin/tiddl"] + args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    missing = {}
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        clean = ANSI_RE.sub("", line)
-        m = ERR_RE.search(clean)
-        if m:
-            _, t_name, t_id, a_id = m.groups()
-            missing[(t_name.strip(), t_id)] = a_id
-    rc = proc.wait()
+def run_with_pty(cmd):
+    master_fd, slave_fd = pty.openpty()
+    try:
+        winsz = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\x00" * 8)
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsz)
+    except Exception:
+        pass
 
+    proc = subprocess.Popen(cmd, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, close_fds=True)
+    os.close(slave_fd)
+
+    text_buf = ""
+    missing = {}
+    while True:
+        try:
+            data = os.read(master_fd, 4096)
+        except OSError as e:
+            if e.errno == errno.EIO:
+                break
+            raise
+        if not data:
+            break
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+        text_buf += data.decode("utf-8", errors="ignore")
+        if "\n" in text_buf or "\r" in text_buf:
+            lines = re.split(r"[\r\n]+", text_buf)
+            text_buf = lines.pop()
+            for ln in lines:
+                clean = ANSI_RE.sub("", ln)
+                m = ERR_RE.search(clean)
+                if m:
+                    _, t_name, t_id, a_id = m.groups()
+                    missing[(t_name.strip(), t_id)] = a_id
+
+    os.close(master_fd)
+    return proc.wait(), missing
+
+def main():
+    rc, missing = run_with_pty(["/usr/bin/tiddl"] + sys.argv[1:])
     if not missing:
         sys.exit(rc)
 
@@ -239,7 +264,7 @@ def main():
 
         if ans in ("s", "si", "sí", "y", "yes"):
             if found["type"] == "tidal":
-                subprocess.run([
+                run_with_pty([
                     "/usr/bin/tiddl", "download", "-q", "max", "-da", "allow",
                     "-p", "/music", "url", f"https://tidal.com/browse/track/{found['id']}"
                 ])
