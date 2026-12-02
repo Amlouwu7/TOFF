@@ -36,20 +36,22 @@ WPID=$!
 sed -i -E "s/device \"hw:[0-9]+,0\"/device \"hw:${DAC},0\"/; s/mixer_device \"hw:[0-9]+\"/mixer_device \"hw:${DAC}\"/" "$R/home/user/.config/mpd/mpd.conf" 2>/dev/null
 chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/mpd /home/user/.config/mpd/mpd.conf
 
-chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/python3 -c '
+chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/python3 - << 'PY'
 import sys, socket, time
 
 def mpd(*cmds):
-    with socket.create_connection(("127.0.0.1", 6600), 3.0) as s:
+    with socket.create_connection(("127.0.0.1", 6600), 5.0) as s:
         s.recv(256)
-        s.sendall(("\n".join(cmds) + "\nclose\n").encode())
-        out = b""
+        s.sendall(("\n".join(cmds) + "\n").encode())
+        buf = bytearray()
         while True:
-            chunk = s.recv(8192)
+            chunk = s.recv(16384)
             if not chunk:
                 break
-            out += chunk
-        return out.decode("utf-8", errors="ignore")
+            buf.extend(chunk)
+            if buf.endswith(b"OK\n") or b"\nOK\n" in buf or b"\nACK " in buf or buf.startswith(b"ACK "):
+                break
+        return buf.decode("utf-8", errors="ignore")
 
 for _ in range(30):
     try:
@@ -66,7 +68,8 @@ for _ in range(450):
     st = dict(line.split(": ", 1) for line in raw.splitlines() if ": " in line)
     if "updating_db" not in st:
         break
-    sys.stdout.write(f"\rIndexando biblioteca: {st.get(\"songs\", \"0\")} pistas...")
+    cnt = st.get("songs", "0")
+    sys.stdout.write(f"\rIndexando biblioteca: {cnt} pistas...")
     sys.stdout.flush()
     printed = True
     time.sleep(0.4)
@@ -79,8 +82,8 @@ st = dict(line.split(": ", 1) for line in mpd("status", "stats").splitlines() if
 qlen = int(st.get("playlistlength", 0))
 songs = int(st.get("songs", 0))
 if songs > 0 and qlen != songs:
-    mpd("clear", "add \"\"")
-'
+    mpd("clear", 'add ""')
+PY
 
 chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/python3 /home/user/.config/tidal-player/lastfm.py >/dev/null 2>&1 &
 LPID=$!

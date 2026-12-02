@@ -13,14 +13,23 @@ lyrics_cache = {}
 
 def mpd_cmd(*cmds):
     try:
-        with socket.create_connection(("127.0.0.1", 6600), 3.0) as s:
-            s.recv(128)
-            body = ("command_list_begin\n" + "\n".join(cmds) + "\ncommand_list_end\n" if len(cmds) > 1 else cmds[0] + "\n") + "close\n"
+        with socket.create_connection(("127.0.0.1", 6600), 5.0) as s:
+            s.recv(256)
+            body = ("command_list_begin\n" + "\n".join(cmds) + "\ncommand_list_end\n") if len(cmds) > 1 else (cmds[0] + "\n")
             s.sendall(body.encode())
+            buf = bytearray()
+            while True:
+                chunk = s.recv(16384)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if buf.endswith(b"OK\n") or b"\nOK\n" in buf or b"\nACK " in buf or buf.startswith(b"ACK "):
+                    break
             out = []
-            for ln in s.makefile(errors="ignore"):
-                if ln.startswith(("OK", "ACK")): break
-                out.append(ln.rstrip("\n"))
+            for ln in buf.decode("utf-8", errors="ignore").splitlines():
+                if ln.startswith(("OK", "ACK")):
+                    break
+                out.append(ln)
             return out
     except Exception:
         return []
