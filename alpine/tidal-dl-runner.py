@@ -197,7 +197,10 @@ def safe_name(s):
     return re.sub(r'[\\/*?:"<>|]', "_", s).strip() or "Unknown"
 
 def run_with_pty(cmd):
-    master_fd, slave_fd = pty.openpty()
+    try:
+        master_fd, slave_fd = pty.openpty()
+    except OSError:
+        return subprocess.run(cmd).returncode, {}
     try:
         winsz = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\x00" * 8)
         fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsz)
