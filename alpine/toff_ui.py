@@ -11,6 +11,9 @@ MDIR = "/tmp/termux_tmp/tidal_media"
 COVER = f"{MDIR}/cover.jpg"
 lyrics_cache = {}
 batch_state = {"running": False, "cancel": False, "done": 0, "total": 0, "ok": 0, "skip": 0, "msg": "", "msg_until": 0.0}
+cov_state = {"running": False, "cancel": False, "done": 0, "total": 0, "ok": 0, "skip": 0, "msg": "", "msg_until": 0.0}
+cover_jobs = set()
+cover_ready_for = ""
 
 def mpd_cmd(*cmds):
     try:
@@ -119,6 +122,170 @@ def _fetch_worker(rel, title, artist, album, dur):
         return
     lyrics_cache[rel] = {"status": "none"}
 
+def _cover_target_path(rel_file):
+    full = "/music/" + rel_file
+    folder = os.path.dirname(full)
+    if os.path.abspath(folder) == "/music":
+        return os.path.splitext(full)[0] + ".jpg"
+    return os.path.join(folder, "cover.jpg")
+
+def _find_local_cover(rel_file):
+    full = "/music/" + rel_file
+    base_jpg = os.path.splitext(full)[0] + ".jpg"
+    if os.path.isfile(base_jpg):
+        return base_jpg
+    folder = os.path.dirname(full)
+    if os.path.isdir(folder) and os.path.abspath(folder) != "/music":
+        for name in ("cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png", "album.jpg"):
+            cand = os.path.join(folder, name)
+            if os.path.isfile(cand):
+                return cand
+        for fn in sorted(os.listdir(folder)):
+            if fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                return os.path.join(folder, fn)
+    return ""
+
+def _download_img_bytes(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "TOFF/1.2"})
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        raw = resp.read()
+    if raw[:3] == b"\xff\xd8\xff" or raw[:4] == b"\x89PNG":
+        return raw
+    return b""
+
+def _fetch_cover_bytes(artist, album, title):
+    queries = []
+    if artist and album:
+        queries.append(("album", f"{artist} {album}".strip()))
+    if artist and title:
+        queries.append(("track", f"{artist} {title}".strip()))
+    elif title:
+        queries.append(("track", title.strip()))
+    if not queries:
+        return b""
+    # 1. Deezer API (álbum y luego canción)
+    for ep, q_term in queries:
+        try:
+            q = urllib.parse.urlencode({"q": q_term, "limit": 3})
+            req = urllib.request.Request(f"https://api.deezer.com/search/{ep}?{q}", headers={"User-Agent": "TOFF/1.2"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+            for item in data.get("data", []):
+                src_obj = item if ep == "album" else (item.get("album") or {})
+                img_url = src_obj.get("cover_big") or src_obj.get("cover_xl") or src_obj.get("cover_medium") or ""
+                if img_url:
+                    raw = _download_img_bytes(img_url)
+                    if raw:
+                        return raw
+        except Exception:
+            pass
+    # 2. iTunes Search API (respaldo álbum y canción)
+    for ep, q_term in queries:
+        try:
+            ent = "album" if ep == "album" else "song"
+            q2 = urllib.parse.urlencode({"term": q_term, "entity": ent, "limit": 3})
+            req2 = urllib.request.Request(f"https://itunes.apple.com/search?{q2}", headers={"User-Agent": "TOFF/1.2"})
+            with urllib.request.urlopen(req2, timeout=5) as resp2:
+                data2 = json.loads(resp2.read().decode("utf-8", "ignore"))
+            for item in data2.get("results", []):
+                art100 = item.get("artworkUrl100", "")
+                if art100:
+                    raw = _download_img_bytes(art100.replace("100x100bb", "600x600bb"))
+                    if raw:
+                        return raw
+        except Exception:
+            pass
+    return b""
+
+def _ensure_album_cover_file(rel_file, artist, album, title):
+    existing = _find_local_cover(rel_file)
+    if existing:
+        return existing, False
+    target = _cover_target_path(rel_file)
+    raw = _fetch_cover_bytes(artist, album, title)
+    if raw:
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as f:
+                f.write(raw)
+            return target, True
+        except Exception:
+            pass
+    return "", False
+
+def _cover_bg_worker(rel_file, artist, album, title):
+    global cover_ready_for
+    try:
+        path, _ = _ensure_album_cover_file(rel_file, artist, album, title)
+        if path and os.path.isfile(path):
+            os.makedirs(MDIR, exist_ok=True)
+            shutil.copyfile(path, COVER)
+            os.chmod(COVER, 0o644)
+            cover_ready_for = rel_file
+    except Exception:
+        pass
+    finally:
+        cover_jobs.discard(rel_file)
+
+def _batch_covers_worker(tracks):
+    global cover_ready_for
+    unique_albums = []
+    seen = set()
+    for tr in tracks:
+        rel = tr.get("file", "")
+        if not rel:
+            continue
+        tgt = _cover_target_path(rel)
+        if tgt not in seen:
+            seen.add(tgt)
+            unique_albums.append((tgt, tr))
+    total = len(unique_albums)
+    cov_state.update({"running": True, "cancel": False, "done": 0, "total": total, "ok": 0, "skip": 0, "msg": "", "msg_until": 0.0})
+    for idx, (tgt, tr) in enumerate(unique_albums):
+        if cov_state["cancel"]:
+            break
+        rel = tr.get("file", "")
+        if _find_local_cover(rel):
+            cov_state["skip"] += 1
+            cov_state["done"] = idx + 1
+            continue
+        path, created = _ensure_album_cover_file(
+            rel,
+            tr.get("Artist", ""),
+            tr.get("Album", ""),
+            tr.get("Title", ""),
+        )
+        if created and path:
+            cov_state["ok"] += 1
+            cur_now = get_status().get("file", "")
+            if cur_now and _cover_target_path(cur_now) == tgt:
+                try:
+                    os.makedirs(MDIR, exist_ok=True)
+                    shutil.copyfile(path, COVER)
+                    os.chmod(COVER, 0o644)
+                    cover_ready_for = cur_now
+                except Exception:
+                    pass
+        cov_state["done"] = idx + 1
+        time.sleep(0.15)
+    was_canceled = cov_state["cancel"]
+    ok, skip, done = cov_state["ok"], cov_state["skip"], cov_state["done"]
+    prefix = "Cancelado" if was_canceled else "Listo"
+    cov_state["msg"] = f"{prefix}: {ok} carátulas nuevas, {skip} ya locales ({done}/{total})"
+    cov_state["msg_until"] = time.time() + 6.0
+    cov_state["running"] = False
+    cov_state["cancel"] = False
+
+def toggle_batch_covers(queue):
+    if cov_state["running"]:
+        cov_state["cancel"] = True
+        return
+    if not queue:
+        cov_state["msg"] = "Sin canciones en la playlist"
+        cov_state["msg_until"] = time.time() + 4.0
+        return
+    threading.Thread(target=_batch_covers_worker, args=(list(queue),), daemon=True).start()
+
 def _batch_lyrics_worker(tracks):
     total = len(tracks)
     batch_state.update({"running": True, "cancel": False, "done": 0, "total": total, "ok": 0, "skip": 0, "msg": "", "msg_until": 0.0})
@@ -154,7 +321,7 @@ def _batch_lyrics_worker(tracks):
     was_canceled = batch_state["cancel"]
     ok, skip, done = batch_state["ok"], batch_state["skip"], batch_state["done"]
     prefix = "Cancelado" if was_canceled else "Listo"
-    batch_state["msg"] = f"{prefix}: {ok} descargadas, {skip} ya locales ({done}/{total})"
+    batch_state["msg"] = f"{prefix}: {ok} letras descargadas, {skip} ya locales ({done}/{total})"
     batch_state["msg_until"] = time.time() + 6.0
     batch_state["running"] = False
     batch_state["cancel"] = False
@@ -212,10 +379,18 @@ def _mpd_fetch_art(cmd, rel_file):
             off += n
     return bytes(buf)
 
-def ensure_cover(rel_file):
+def ensure_cover(rel_file, st=None):
     os.makedirs(MDIR, exist_ok=True)
     if not rel_file:
         return ""
+    local_cov = _find_local_cover(rel_file)
+    if local_cov:
+        try:
+            shutil.copyfile(local_cov, COVER)
+            os.chmod(COVER, 0o644)
+            return COVER
+        except Exception:
+            pass
     for cmd in ("readpicture", "albumart"):
         try:
             data = _mpd_fetch_art(cmd, rel_file)
@@ -226,30 +401,18 @@ def ensure_cover(rel_file):
                 return COVER
         except Exception:
             pass
-    folder = os.path.dirname("/music/" + rel_file)
-    if os.path.isdir(folder):
-        for name in ("cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png", "album.jpg"):
-            cand = os.path.join(folder, name)
-            if os.path.isfile(cand):
-                try:
-                    shutil.copyfile(cand, COVER)
-                    os.chmod(COVER, 0o644)
-                    return COVER
-                except Exception:
-                    pass
-        for fn in sorted(os.listdir(folder)):
-            if fn.lower().endswith((".jpg", ".jpeg", ".png")):
-                try:
-                    shutil.copyfile(os.path.join(folder, fn), COVER)
-                    os.chmod(COVER, 0o644)
-                    return COVER
-                except Exception:
-                    pass
     try:
         if os.path.exists(COVER):
             os.remove(COVER)
     except Exception:
         pass
+    if st and rel_file not in cover_jobs:
+        cover_jobs.add(rel_file)
+        threading.Thread(
+            target=_cover_bg_worker,
+            args=(rel_file, st.get("Artist", ""), st.get("Album", ""), st.get("Title", "")),
+            daemon=True,
+        ).start()
     return ""
 
 def dac_info(st=None):
@@ -405,7 +568,16 @@ def main():
             cpos, vol = int(st.get("Pos", -1)), st.get("volume", "100")
             el, dur = float(st.get("elapsed", 0) or 0), float(st.get("duration", st.get("Time", 0)) or 0)
             shuf, rep, nid = st.get("random", "0") == "1", st.get("repeat", "0") == "1", st.get("nextsongid", "")
-            if cfile != lfile: lfile, loff = cfile, 0; cov = ensure_cover(cfile); has_cov = bool(cov); art = render_art(cov, 14, 7)
+            global cover_ready_for
+            if cfile != lfile:
+                lfile, loff, cover_ready_for = cfile, 0, ""
+                cov = ensure_cover(cfile, st)
+                has_cov = bool(cov)
+                art = render_art(cov, 14, 7)
+            elif cover_ready_for and cover_ready_for == cfile and os.path.exists(COVER):
+                cover_ready_for = ""
+                has_cov = True
+                art = render_art(COVER, 14, 7)
             nk = (state, cfile, st.get("Title", ""), st.get("Artist", ""), has_cov, dac_info(st))
             if nk != lnotif: lnotif = nk; sync_media_notif(state, st, cfile, has_cov)
             vis = [(i, t) for i, t in enumerate(q) if not filt or filt.lower() in (t.get("Title", "") + t.get("Artist", "") + t.get("file", "")).lower()]
@@ -413,7 +585,12 @@ def main():
             up = build_upcoming(q, cpos, shuf, rep, nid)
             if nsel >= len(up): nsel = max(0, len(up) - 1)
             hb, wi = [], max(20, cols - 2)
-            buf = [f"\033[H{BG}{RED}\u256d{HLN*wi}\u256e\033[K\r\n"]
+            cov_lbl = f"↓ {cov_state['done']}/{cov_state['total']}" if cov_state["running"] else "↓ Carátulas"
+            cov_plain = f"[{cov_lbl}]"
+            cov_styled = f"{BG_SEL + RED + BOLD if cov_state['running'] else BG + WHITE}{cov_plain}{BG}{RED}"
+            rem_top = max(0, wi - 1 - len(cov_plain))
+            buf = [f"\033[H{BG}{RED}\u256d{HLN}{cov_styled}{HLN*rem_top}\u256e\033[K\r\n"]
+            hb.append((1, 3, 2 + len(cov_plain), ("btn", "dlcovers")))
             ttl = st.get("Title") or (os.path.basename(cfile) if cfile else "Sin reproduccion")
             sl = f"{RED}▶ PLAY" if state == "play" else (f"{GRAY}❚❚ PAUSA" if state == "pause" else f"{GRAY}■ STOP")
             meta = [f"{sl}  {GRAY}Vol: {WHITE}{BOLD}{vol}%", f"{WHITE}{BOLD}{ttl}", f"{RED}{st.get('Artist', 'FreeDSP Bit-Perfect')}", f"{GRAY}{st.get('Album', '/sdcard/Music/Tidal')}", f"{RED_DIM}{dac_info(st)}", f"{GRAY}Pistas:{WHITE}{len(q)} {GRAY}| Rnd(r):{'ON' if shuf else 'OFF'} Loop(A):{'ON' if rep else 'OFF'}", f"{GRAY}Enter p r:Rnd A:Loop z:Sig l:Let / q"]
@@ -437,9 +614,14 @@ def main():
             if srch or filt:
                 buf.append(f"{BG} {RED}Filtro:{WHITE} {filt}{'\u2588' if srch else ''} {RED}[X] {GRAY}(Borrar vacio sale)\033[K\r\n")
                 hb.append((12, 1, cols, ("cfind",)))
+            elif cov_state["running"]:
+                prog = f"Descargando carátulas: {cov_state['done']}/{cov_state['total']} ({cov_state['ok']} nuevas) · [↓ Carátulas] cancelar"
+                buf.append(f"{BG} {RED}{BOLD}{trunc(prog, max(10, cols - 2))}\033[K\r\n")
             elif batch_state["running"]:
                 prog = f"Descargando letras: {batch_state['done']}/{batch_state['total']} ({batch_state['ok']} ok) · [↓L] cancelar"
                 buf.append(f"{BG} {RED}{BOLD}{trunc(prog, max(10, cols - 2))}\033[K\r\n")
+            elif time.time() < cov_state["msg_until"] and cov_state["msg"]:
+                buf.append(f"{BG} {WHITE}{trunc(cov_state['msg'], max(10, cols - 2))}\033[K\r\n")
             elif time.time() < batch_state["msg_until"] and batch_state["msg"]:
                 buf.append(f"{BG} {WHITE}{trunc(batch_state['msg'], max(10, cols - 2))}\033[K\r\n")
             else: buf.append(f"{BG}{RED_DIM}{HLN*cols}\033[K\r\n")
@@ -535,6 +717,7 @@ def main():
                                     elif a == "rep": nr = 0 if rep else 1; mpd_cmd(f"repeat {nr}", "single 0"); (mpd_cmd("play") if nr and state == "stop" and q else None)
                                     elif a == "lyrics": view = "lyrics" if view != "lyrics" else "list"
                                     elif a == "dllyrics": toggle_batch_lyrics(q)
+                                    elif a == "dlcovers": toggle_batch_covers(q)
                                     elif a == "nextq": view = "next" if view != "next" else "list"; nsel = nscr = 0
                                     elif a == "find":
                                         if srch or filt: srch, filt = False, ""
@@ -564,6 +747,7 @@ def main():
             elif ch in (b"z", b"Z"): view = "next" if view != "next" else "list"; nsel = nscr = 0
             elif ch in (b"l", b"L"): view = "lyrics" if view != "lyrics" else "list"
             elif ch in (b"d", b"D"): toggle_batch_lyrics(q)
+            elif ch in (b"c", b"C"): toggle_batch_covers(q)
             elif ch in (b"\033[A", b"k"):
                 if view == "lyrics": loff = max(0, loff - 1)
                 elif view == "next": nsel = max(0, nsel - 1)
