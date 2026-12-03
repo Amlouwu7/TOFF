@@ -17,9 +17,25 @@ mkdir -p /data/media/0/Music/Tidal "$R/proc" "$R/sys" "$R/dev" "$R/dev/pts" "$R/
 chown -R "$TUID:$TUID" "$TT/tidal_media"
 chmod 777 "$TT" "$TT/tidal_media"
 
-for M in proc sys dev dev/pts; do
-  mountpoint -q "$R/$M" || { mount -o bind "/$M" "$R/$M" && (mount --make-rslave "$R/$M" 2>/dev/null || mount --make-private "$R/$M" 2>/dev/null || true); }
-done
+mountpoint -q "$R/proc" || mount -t proc proc "$R/proc"
+mountpoint -q "$R/sys" || mount -t sysfs sysfs "$R/sys"
+if ! mountpoint -q "$R/dev"; then
+  mount -t tmpfs -o mode=755 tmpfs "$R/dev"
+  mknod -m 666 "$R/dev/null" c 1 3
+  mknod -m 666 "$R/dev/zero" c 1 5
+  mknod -m 666 "$R/dev/full" c 1 7
+  mknod -m 666 "$R/dev/random" c 1 8
+  mknod -m 666 "$R/dev/urandom" c 1 9
+  mknod -m 666 "$R/dev/tty" c 5 0
+  ln -sf /proc/self/fd "$R/dev/fd"
+  ln -sf /proc/self/fd/0 "$R/dev/stdin"
+  ln -sf /proc/self/fd/1 "$R/dev/stdout"
+  ln -sf /proc/self/fd/2 "$R/dev/stderr"
+fi
+mkdir -p "$R/dev/pts" "$R/dev/snd"
+mountpoint -q "$R/dev/pts" || { mount -o bind /dev/pts "$R/dev/pts" && mount --make-private "$R/dev/pts" 2>/dev/null || true; }
+[ -e "$R/dev/ptmx" ] || ln -sf pts/ptmx "$R/dev/ptmx"
+mountpoint -q "$R/dev/snd" || { mount -o bind /dev/snd "$R/dev/snd" && mount --make-private "$R/dev/snd" 2>/dev/null || true; }
 mountpoint -q "$R/tmp/termux_tmp" || mount -o bind "$TT" "$R/tmp/termux_tmp"
 umount -l "$R/music" 2>/dev/null || true
 mount -o bind /data/media/0/Music/Tidal "$R/music"
@@ -95,11 +111,13 @@ cleanup() {
     w=$((w + 1))
   done
   kill_mpd
-  setprop ctl.restart audioserver 2>/dev/null || { stop audioserver 2>/dev/null; start audioserver 2>/dev/null; }
+  start audioserver 2>/dev/null || true
   kill "$LPID" "$WPID" 2>/dev/null || true
   pkill -f "lastfm.py|tidal-notify-watcher" 2>/dev/null || true
   su "$TUID" -c "env PREFIX=$TP PATH=$TP/bin:/system/bin LD_LIBRARY_PATH=$TP/lib $TP/bin/termux-notification-remove tidal_player tidal_vol" >/dev/null 2>&1 &
-  umount -l "$R/music" "$R/tmp/termux_tmp" "$R/dev/pts" "$R/dev" "$R/sys" "$R/proc" 2>/dev/null || true
+  for U in "$R/music" "$R/tmp/termux_tmp" "$R/dev/snd" "$R/dev/pts" "$R/dev" "$R/sys" "$R/proc"; do
+    umount "$U" 2>/dev/null || umount -l "$U" 2>/dev/null || true
+  done
   echo "Audio de Android restaurado."
 }
 trap cleanup EXIT INT TERM
