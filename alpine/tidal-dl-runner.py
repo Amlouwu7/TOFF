@@ -281,14 +281,17 @@ def main():
                     active_urls.append(f"https://tidal.com/browse/track/{tid}")
 
             print(f"[*] Pistas activas: {len(active_urls)} | No disponibles en enlace original: {len(missing)}\n")
-            url_idx = args.index("url")
-            base_args = args[:url_idx + 1]
+            dl_idx = args.index("download") if "download" in args else len(args)
+            dl_opts = args[dl_idx:] if dl_idx < len(args) else ["download", "-q", "master", "-p", "/music"]
             batch_size = 20
             total_batches = (len(active_urls) + batch_size - 1) // batch_size
+            batch_file = "/tmp/tiddl_batch.txt"
             for b in range(total_batches):
                 chunk = active_urls[b * batch_size : (b + 1) * batch_size]
                 print(f"\n=== Lote {b + 1}/{total_batches} ({len(chunk)} canciones) ===")
-                b_rc, b_miss = run_with_pty(["/usr/bin/tiddl"] + base_args + chunk)
+                with open(batch_file, "w", encoding="utf-8") as bf:
+                    bf.write("\n".join(chunk) + "\n")
+                b_rc, b_miss = run_with_pty(["/usr/bin/tiddl", "file", batch_file] + dl_opts)
                 if b_rc != 0:
                     rc = b_rc
                 missing.update(b_miss)
@@ -326,8 +329,8 @@ def main():
         if ans in ("s", "si", "sí", "y", "yes"):
             if found["type"] == "tidal":
                 run_with_pty([
-                    "/usr/bin/tiddl", "download", "-q", "max", "-da", "allow",
-                    "-p", "/music", "url", f"https://tidal.com/browse/track/{found['id']}"
+                    "/usr/bin/tiddl", "url", f"https://tidal.com/browse/track/{found['id']}",
+                    "download", "-q", "master", "-p", "/music"
                 ])
             else:
                 out_dir = os.path.join("/music", safe_name(found["artist"]), safe_name(found["album"]))

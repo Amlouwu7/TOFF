@@ -8,8 +8,8 @@ run() { chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home
 case "$A1" in
   "") echo "Uso: tidal-dl login | tidal-dl <enlace_tidal> | tidal-dl fav" ;;
   login) chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/user /usr/bin/tiddl auth login ;;
-  fav) run download -q max -da allow -p /music fav $A2 ;;
-  http*) run download -q max -da allow -p /music url "$A1" ;;
+  fav) run fav ${A2:+-r "$A2"} download -q master -p /music ;;
+  http*) run url "$A1" download -q master -p /music ;;
   *) run $A1 $A2 $A3 ;;
 esac
 '

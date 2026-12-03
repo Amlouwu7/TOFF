@@ -52,6 +52,9 @@ su -mm -c "
     apk add --no-cache ffmpeg mpd ncmpcpp python3 py3-pillow py3-pip py3-mutagen alsa-utils netcat-openbsd curl ca-certificates &&
     pip3 install --no-cache-dir --break-system-packages tiddl
   '
+  for f in '$R'/usr/lib/python*/site-packages/tiddl/models/auth.py '$R'/usr/lib/python*/site-packages/tiddl/core/auth/models.py; do
+    [ -f $f ] && sed -i -E 's/facebookUid: int$/facebookUid: Optional[int] = None/; s/(appleUid|googleUid): Optional\[str\]$/\1: Optional[str] = None/' $f
+  done
   umount '$R/dev' 2>/dev/null || true
   umount '$R/proc' 2>/dev/null || true
 "
