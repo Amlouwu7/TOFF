@@ -16,7 +16,7 @@ mpd_cmd() {
   if [ -n "$1" ]; then
     printf '%s\nstatus\nclose\n' "$1" >&3
   else
-    printf 'status\nclose\n' >&3
+    printf 'status\nclose\n' "$1" >&3
   fi
   cat <&3
   exec 3>&-
@@ -24,10 +24,10 @@ mpd_cmd() {
 
 notify_vol() {
   VOL="$1"
-  CARD="$2"
+  DEV="$2"
   [ -z "$VOL" ] && VOL="100"
-  [ -z "$CARD" ] && CARD="1"
-  CMD="$TP/bin/termux-notification --id tidal_vol --title \"FreeDSP Volumen: ${VOL}%\" --content \"Control hardware Bit-Perfect (hw:${CARD})\" --ongoing --alert-once --button1 \"Vol -\" --button1-action \"$TP/bin/tidal-ctl voldown\" --button2 \"50%\" --button2-action \"$TP/bin/tidal-ctl vol50\" --button3 \"Vol +\" --button3-action \"$TP/bin/tidal-ctl volup\""
+  [ -z "$DEV" ] && DEV="DAC Hardware"
+  CMD="$TP/bin/termux-notification --id tidal_vol --ongoing --alert-once --icon volume_up --title \"Volumen Música: ${VOL}%\" --content \"Control Bit-Perfect (${DEV})\" --button1 \"Vol -\" --button1-action \"$TP/bin/tidal-ctl voldown\" --button2 \"50%\" --button2-action \"$TP/bin/tidal-ctl vol50\" --button3 \"Vol +\" --button3-action \"$TP/bin/tidal-ctl volup\""
   if [ "$(id -u)" = "0" ]; then
     TUID=$(stat -c %u /data/data/com.termux/files)
     su "$TUID" -c "env PREFIX=$TP HOME=$TH TMPDIR=$TP/tmp LD_LIBRARY_PATH=$TP/lib PATH=$PATH $CMD" >/dev/null 2>&1
@@ -41,36 +41,50 @@ case "$ACT" in
   pause)    mpd_cmd "pause 1" >/dev/null 2>&1; exit 0 ;;
   play)     mpd_cmd "pause 0" >/dev/null 2>&1; exit 0 ;;
   next)     mpd_cmd "next" >/dev/null 2>&1; exit 0 ;;
-  voldown)  X="5%-" ;;
-  volup)    X="5%+" ;;
-  vol50)    X="50%" ;;
-  volshow)  X="" ;;
+  voldown)  X="5%-"; MPD_X="-5" ;;
+  volup)    X="5%+"; MPD_X="+5" ;;
+  vol50)    X="50%"; MPD_X="50" ;;
+  volshow)  X="";    MPD_X="" ;;
 esac
 
 SU_BIN=$(command -v su 2>/dev/null)
 [ -z "$SU_BIN" ] && for P in /system/bin/su /system/xbin/su /debug_ramdisk/su /sbin/su /data/adb/ksu/bin/su; do [ -x "$P" ] && SU_BIN="$P" && break; done
-[ -z "$SU_BIN" ] && exit 1
 
-RES=$("$SU_BIN" -mm -c "
-  R=/data/local/alpine-tidal
-  D=\"\"; for u in /proc/asound/card*/usbid; do [ -e \"\$u\" ] && k=\"\${u%/usbid}\" && D=\"\${k##*card}\" && break; done
-  [ -z \"\$D\" ] && [ -e /proc/asound/card1 ] && D=1
-  [ -z \"\$D\" ] && D=0
-  CTL=\"\"
-  for C in Headset PCM Headphone Speaker Master; do
-    if chroot \"\$R\" /usr/bin/amixer -c \"\$D\" sget \"\$C\" >/dev/null 2>&1; then
-      CTL=\"\$C\"
-      break
+RES=""
+if [ -n "$SU_BIN" ]; then
+  RES=$("$SU_BIN" -mm -c "
+    R=/data/local/alpine-tidal
+    D=\"\"; for u in /proc/asound/card*/usbid; do [ -e \"\$u\" ] && k=\"\${u%/usbid}\" && D=\"\${k##*card}\" && break; done
+    [ -z \"\$D\" ] && [ -e /proc/asound/card1 ] && D=1
+    [ -z \"\$D\" ] && D=0
+    NAME=\$(head -n1 /proc/asound/card\${D}/stream0 2>/dev/null | cut -d' ' -f1-2)
+    [ -z \"\$NAME\" ] && NAME=\"hw:\${D}\"
+    CTL=\"\"
+    for C in Headset PCM Headphone Speaker Master; do
+      if chroot \"\$R\" /usr/bin/amixer -c \"\$D\" sget \"\$C\" >/dev/null 2>&1; then
+        CTL=\"\$C\"
+        break
+      fi
+    done
+    if [ -n \"\$CTL\" ]; then
+      [ -n \"$X\" ] && chroot \"\$R\" /usr/bin/amixer -c \"\$D\" sset \"\$CTL\" \"$X\" unmute >/dev/null 2>&1
+      V=\$(chroot \"\$R\" /usr/bin/amixer -c \"\$D\" sget \"\$CTL\" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)%\].*/\1/p' | head -n1)
+      printf '%s|%s (hw:%s)\n' \"\$V\" \"\$NAME\" \"\$D\"
     fi
-  done
-  if [ -n \"\$CTL\" ]; then
-    [ -n \"$X\" ] && chroot \"\$R\" /usr/bin/amixer -c \"\$D\" sset \"\$CTL\" \"$X\" unmute >/dev/null 2>&1
-    V=\$(chroot \"\$R\" /usr/bin/amixer -c \"\$D\" sget \"\$CTL\" 2>/dev/null | sed -n 's/.*\[\([0-9]*\)%\].*/\1/p' | head -n1)
-  fi
-  [ -z \"\$V\" ] && V=100
-  printf '%s|%s\n' \"\$V\" \"\$D\"
-")
+  ")
+fi
 
 VOL=$(printf '%s' "$RES" | cut -d'|' -f1)
-CARD=$(printf '%s' "$RES" | cut -d'|' -f2)
-notify_vol "$VOL" "$CARD"
+DEV=$(printf '%s' "$RES" | cut -d'|' -f2)
+
+if [ -z "$VOL" ]; then
+  if [ "$MPD_X" = "50" ]; then
+    mpd_cmd "setvol 50" >/dev/null 2>&1
+  elif [ -n "$MPD_X" ]; then
+    mpd_cmd "volume $MPD_X" >/dev/null 2>&1
+  fi
+  VOL=$(mpd_cmd | sed -n 's/^volume: \([0-9]*\)/\1/p' | head -n1)
+  DEV="MPD Software"
+fi
+
+notify_vol "$VOL" "$DEV"

@@ -189,33 +189,126 @@ def get_lyrics(rel, st):
     threading.Thread(target=_fetch_worker, args=(rel, st.get("Title", ""), st.get("Artist", ""), st.get("Album", ""), float(st.get("duration", st.get("Time", 0)) or 0)), daemon=True).start()
     return lyrics_cache[rel]
 
-def ensure_cover(rel_file):
-    if not rel_file: return ""
-    try:
-        os.makedirs(MDIR, exist_ok=True); off, buf = 0, bytearray()
-        with socket.create_connection(("127.0.0.1", 6600), 0.8) as s:
-            s.recv(128)
+def _mpd_fetch_art(cmd, rel_file):
+    off, buf = 0, bytearray()
+    with socket.create_connection(("127.0.0.1", 6600), 0.8) as s:
+        s.recv(128)
+        while True:
+            s.sendall(f'{cmd} "{rel_file}" {off}\n'.encode())
+            f = s.makefile("rb")
+            n = 0
             while True:
-                s.sendall(f'readpicture "{rel_file}" {off}\n'.encode()); f = s.makefile("rb"); n = 0
-                while True:
-                    ln = f.readline()
-                    if not ln or ln[:2] in (b"OK", b"AC"): break
-                    if ln.startswith(b"binary:"): n = int(ln.split(b":")[1]); break
-                if not n: break
-                buf += f.read(n); f.readline(); f.readline(); off += n
-        if buf:
-            open(COVER, "wb").write(buf); os.chmod(COVER, 0o644); return COVER
-    except Exception: pass
-    return COVER if os.path.exists(COVER) else ""
+                ln = f.readline()
+                if not ln or ln[:2] in (b"OK", b"AC"):
+                    break
+                if ln.startswith(b"binary:"):
+                    n = int(ln.split(b":")[1])
+                    break
+            if not n:
+                break
+            buf += f.read(n)
+            f.readline()
+            f.readline()
+            off += n
+    return bytes(buf)
+
+def ensure_cover(rel_file):
+    os.makedirs(MDIR, exist_ok=True)
+    if not rel_file:
+        return ""
+    for cmd in ("readpicture", "albumart"):
+        try:
+            data = _mpd_fetch_art(cmd, rel_file)
+            if data:
+                with open(COVER, "wb") as out:
+                    out.write(data)
+                os.chmod(COVER, 0o644)
+                return COVER
+        except Exception:
+            pass
+    folder = os.path.dirname("/music/" + rel_file)
+    if os.path.isdir(folder):
+        for name in ("cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png", "album.jpg"):
+            cand = os.path.join(folder, name)
+            if os.path.isfile(cand):
+                try:
+                    shutil.copyfile(cand, COVER)
+                    os.chmod(COVER, 0o644)
+                    return COVER
+                except Exception:
+                    pass
+        for fn in sorted(os.listdir(folder)):
+            if fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                try:
+                    shutil.copyfile(os.path.join(folder, fn), COVER)
+                    os.chmod(COVER, 0o644)
+                    return COVER
+                except Exception:
+                    pass
+    try:
+        if os.path.exists(COVER):
+            os.remove(COVER)
+    except Exception:
+        pass
+    return ""
+
+def dac_info(st=None):
+    st = st or {}
+    mpd_audio = st.get("audio", "")
+    mpd_rate, mpd_bits = 0, 0
+    if ":" in mpd_audio:
+        parts = mpd_audio.split(":")
+        try:
+            mpd_rate = int(parts[0])
+            mpd_bits = int(parts[1])
+        except Exception:
+            pass
+    for p in sorted(glob.glob("/proc/asound/card*/stream0")):
+        try:
+            txt = open(p, encoding="utf-8", errors="ignore").read()
+            pb = txt.split("Capture:")[0]
+            if "Status: Running" in pb:
+                card_dir = os.path.dirname(p)
+                is_usb = os.path.exists(os.path.join(card_dir, "usbid")) or ("USB Audio" in pb)
+                m_alt = re.search(r"Status:\s*Running[\s\S]*?Altset\s*=\s*(\d+)", pb)
+                bits = ""
+                if m_alt:
+                    alt = m_alt.group(1)
+                    m_blk = re.search(rf"Altset\s+{alt}\b([\s\S]*?)(?:Altset\s+\d+\b|$)", pb)
+                    if m_blk:
+                        mb = re.search(r"Bits:\s*(\d+)", m_blk.group(1)) or re.search(r"Format:\s*S(\d+)", m_blk.group(1))
+                        if mb:
+                            bits = mb.group(1)
+                if not bits:
+                    mb = re.search(r"Bits:\s*(\d+)", pb) or re.search(r"Format:\s*S(\d+)", pb)
+                    if mb:
+                        bits = mb.group(1)
+                m_rate = re.search(r"Momentary freq\s*=\s*(\d+)", pb) or re.search(r"Rates?:\s*(\d+)", pb)
+                rate = int(m_rate.group(1)) if m_rate else mpd_rate
+                b_str = f"{bits}-bit" if bits else (f"{mpd_bits}-bit" if mpd_bits else "FLAC")
+                r_str = f"{rate/1000:g} kHz" if rate else ""
+                same_rate = (not mpd_rate or not rate or abs(mpd_rate - rate) <= 100)
+                bp = "ACTIVO" if (is_usb and same_rate) else "INACTIVO"
+                mid = f"{b_str} • {r_str}" if r_str else b_str
+                return f"{mid} • Bit-Perfect: {bp}"
+        except Exception:
+            pass
+    if mpd_rate or mpd_bits:
+        b_str = f"{mpd_bits}-bit" if mpd_bits else "FLAC"
+        r_str = f"{mpd_rate/1000:g} kHz" if mpd_rate else ""
+        mid = f"{b_str} • {r_str}" if r_str else b_str
+        return f"{mid} • Bit-Perfect: INACTIVO"
+    return "FLAC • Bit-Perfect: INACTIVO"
 
 def sync_media_notif(state, st, cfile, has_art):
     try:
         os.makedirs(MDIR, exist_ok=True)
+        os.chmod(MDIR, 0o777)
         mp = {"play": "Playing", "pause": "Paused"}.get(state, "Stopped")
         title = st.get("Title") or (os.path.basename(cfile) if cfile else "")
-        artist = st.get("Artist") or "TOFF Bit-Perfect"
+        artist = st.get("Artist") or "TOFF"
         album = st.get("Album") or ""
-        info = dac_info()
+        info = dac_info(st)
         base = f"{artist} • {album}" if album else artist
         sub = f"{base} | {info}"
         art_ext = ""
@@ -223,6 +316,10 @@ def sync_media_notif(state, st, cfile, has_art):
             try:
                 from PIL import Image
                 Image.open(COVER).convert("RGB").resize((256, 256)).save(COVER, "JPEG", quality=85)
+            except Exception:
+                pass
+            try:
+                os.chmod(COVER, 0o644)
             except Exception:
                 pass
             art_ext = "/data/data/com.termux/files/usr/tmp/tidal_media/cover.jpg"
@@ -233,17 +330,6 @@ def sync_media_notif(state, st, cfile, has_art):
         open(f"{MDIR}/upd", "w", encoding="utf-8").write("1")
     except Exception:
         pass
-
-def dac_info():
-    for p in sorted(glob.glob("/proc/asound/card*/stream0")):
-        try:
-            txt = open(p).read()
-            if "Status: Running" in txt:
-                fmt = re.search(r"Format:\s*S(\d+)", txt)
-                rate = re.search(r"(?:Momentary freq\s*=\s*|Rates?:\s*)(\d+)", txt)
-                return f"FLAC • {fmt.group(1)+'-bit' if fmt else 'FLAC'} / {int(rate.group(1))/1000:g} kHz • Bit-Perfect" if rate else "FLAC • Bit-Perfect"
-        except Exception: pass
-    return "FLAC • FreeDSP Bit-Perfect"
 
 def render_art(path, w, h):
     if path and os.path.exists(path):
@@ -320,7 +406,7 @@ def main():
             el, dur = float(st.get("elapsed", 0) or 0), float(st.get("duration", st.get("Time", 0)) or 0)
             shuf, rep, nid = st.get("random", "0") == "1", st.get("repeat", "0") == "1", st.get("nextsongid", "")
             if cfile != lfile: lfile, loff = cfile, 0; cov = ensure_cover(cfile); has_cov = bool(cov); art = render_art(cov, 14, 7)
-            nk = (state, cfile, st.get("Title", ""), st.get("Artist", ""), has_cov, dac_info())
+            nk = (state, cfile, st.get("Title", ""), st.get("Artist", ""), has_cov, dac_info(st))
             if nk != lnotif: lnotif = nk; sync_media_notif(state, st, cfile, has_cov)
             vis = [(i, t) for i, t in enumerate(q) if not filt or filt.lower() in (t.get("Title", "") + t.get("Artist", "") + t.get("file", "")).lower()]
             if sel >= len(vis): sel = max(0, len(vis) - 1)
@@ -330,7 +416,7 @@ def main():
             buf = [f"\033[H{BG}{RED}\u256d{HLN*wi}\u256e\033[K\r\n"]
             ttl = st.get("Title") or (os.path.basename(cfile) if cfile else "Sin reproduccion")
             sl = f"{RED}▶ PLAY" if state == "play" else (f"{GRAY}❚❚ PAUSA" if state == "pause" else f"{GRAY}■ STOP")
-            meta = [f"{sl}  {GRAY}Vol: {WHITE}{BOLD}{vol}%", f"{WHITE}{BOLD}{ttl}", f"{RED}{st.get('Artist', 'FreeDSP Bit-Perfect')}", f"{GRAY}{st.get('Album', '/sdcard/Music/Tidal')}", f"{RED_DIM}{dac_info()}", f"{GRAY}Pistas:{WHITE}{len(q)} {GRAY}| Rnd(r):{'ON' if shuf else 'OFF'} Loop(A):{'ON' if rep else 'OFF'}", f"{GRAY}Enter p r:Rnd A:Loop z:Sig l:Let / q"]
+            meta = [f"{sl}  {GRAY}Vol: {WHITE}{BOLD}{vol}%", f"{WHITE}{BOLD}{ttl}", f"{RED}{st.get('Artist', 'FreeDSP Bit-Perfect')}", f"{GRAY}{st.get('Album', '/sdcard/Music/Tidal')}", f"{RED_DIM}{dac_info(st)}", f"{GRAY}Pistas:{WHITE}{len(q)} {GRAY}| Rnd(r):{'ON' if shuf else 'OFF'} Loop(A):{'ON' if rep else 'OFF'}", f"{GRAY}Enter p r:Rnd A:Loop z:Sig l:Let / q"]
             tw = max(10, wi - 17)
             for i in range(7):
                 al = art[i] if i < len(art) else " " * 14
