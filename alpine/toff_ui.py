@@ -10,6 +10,7 @@ HLN, HBAR = "\u2500", "\u2501"
 MDIR = "/tmp/termux_tmp/tidal_media"
 COVER = f"{MDIR}/cover.jpg"
 lyrics_cache = {}
+batch_state = {"running": False, "cancel": False, "done": 0, "total": 0, "ok": 0, "skip": 0, "msg": "", "msg_until": 0.0}
 
 def mpd_cmd(*cmds):
     try:
@@ -75,25 +76,98 @@ def parse_lrc(raw):
     plain = [(0.0, ln.strip()) for ln in raw.splitlines()]
     return "plain", plain
 
-def _fetch_worker(rel, title, artist, album, dur):
+def _fetch_lrclib_raw(title, artist, album, dur):
+    if not title or not artist:
+        return ""
+    params = {"artist_name": artist, "track_name": title}
+    if album:
+        params["album_name"] = album
+    if dur and int(dur) > 0:
+        params["duration"] = int(dur)
     try:
-        if not title or not artist:
-            lyrics_cache[rel] = {"status": "none"}; return
-        q = urllib.parse.urlencode({"artist_name": artist, "track_name": title, "album_name": album, "duration": int(dur)})
+        q = urllib.parse.urlencode(params)
         req = urllib.request.Request(f"https://lrclib.net/api/get?{q}", headers={"User-Agent": "TOFF/1.0"})
-        with urllib.request.urlopen(req, timeout=4) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8", "ignore"))
-        raw = data.get("syncedLyrics") or data.get("plainLyrics") or ""
-        if raw.strip():
-            lrc_p = os.path.splitext("/music/" + rel)[0] + ".lrc"
-            try: open(lrc_p, "w", encoding="utf-8").write(raw)
+        raw = (data.get("syncedLyrics") or data.get("plainLyrics") or "").strip()
+        if raw:
+            return raw
+    except Exception:
+        pass
+    try:
+        q2 = urllib.parse.urlencode({"artist_name": artist, "track_name": title})
+        req2 = urllib.request.Request(f"https://lrclib.net/api/search?{q2}", headers={"User-Agent": "TOFF/1.0"})
+        with urllib.request.urlopen(req2, timeout=5) as resp2:
+            arr = json.loads(resp2.read().decode("utf-8", "ignore"))
+        if isinstance(arr, list):
+            for item in arr:
+                raw = (item.get("syncedLyrics") or item.get("plainLyrics") or "").strip()
+                if raw:
+                    return raw
+    except Exception:
+        pass
+    return ""
+
+def _fetch_worker(rel, title, artist, album, dur):
+    raw = _fetch_lrclib_raw(title, artist, album, dur)
+    if raw:
+        lrc_p = os.path.splitext("/music/" + rel)[0] + ".lrc"
+        try: open(lrc_p, "w", encoding="utf-8").write(raw)
+        except Exception: pass
+        mode, lines = parse_lrc(raw)
+        lyrics_cache[rel] = {"status": "ready", "mode": mode, "lines": lines}
+        return
+    lyrics_cache[rel] = {"status": "none"}
+
+def _batch_lyrics_worker(tracks):
+    total = len(tracks)
+    batch_state.update({"running": True, "cancel": False, "done": 0, "total": total, "ok": 0, "skip": 0, "msg": "", "msg_until": 0.0})
+    for idx, tr in enumerate(tracks):
+        if batch_state["cancel"]:
+            break
+        rel = tr.get("file", "")
+        if not rel:
+            batch_state["done"] = idx + 1
+            continue
+        base = os.path.splitext("/music/" + rel)[0]
+        has_local = any(os.path.exists(base + ext) for ext in (".lrc", ".txt")) or bool(read_flac_lyrics("/music/" + rel))
+        if has_local:
+            batch_state["skip"] += 1
+            batch_state["done"] = idx + 1
+            continue
+        raw = _fetch_lrclib_raw(
+            tr.get("Title", ""),
+            tr.get("Artist", ""),
+            tr.get("Album", ""),
+            float(tr.get("duration", tr.get("Time", 0)) or 0),
+        )
+        if raw:
+            try: open(base + ".lrc", "w", encoding="utf-8").write(raw)
             except Exception: pass
             mode, lines = parse_lrc(raw)
             lyrics_cache[rel] = {"status": "ready", "mode": mode, "lines": lines}
-            return
-    except Exception:
-        pass
-    lyrics_cache[rel] = {"status": "none"}
+            batch_state["ok"] += 1
+        else:
+            lyrics_cache[rel] = {"status": "none"}
+        batch_state["done"] = idx + 1
+        time.sleep(0.15)
+    was_canceled = batch_state["cancel"]
+    ok, skip, done = batch_state["ok"], batch_state["skip"], batch_state["done"]
+    prefix = "Cancelado" if was_canceled else "Listo"
+    batch_state["msg"] = f"{prefix}: {ok} descargadas, {skip} ya locales ({done}/{total})"
+    batch_state["msg_until"] = time.time() + 6.0
+    batch_state["running"] = False
+    batch_state["cancel"] = False
+
+def toggle_batch_lyrics(queue):
+    if batch_state["running"]:
+        batch_state["cancel"] = True
+        return
+    if not queue:
+        batch_state["msg"] = "Sin canciones en la playlist"
+        batch_state["msg_until"] = time.time() + 4.0
+        return
+    threading.Thread(target=_batch_lyrics_worker, args=(list(queue),), daemon=True).start()
 
 def get_lyrics(rel, st):
     if not rel: return {"status": "none"}
@@ -267,16 +341,21 @@ def main():
             tl, tr = fmt_t(el), fmt_t(dur); bw = max(10, cols - len(tl) - len(tr) - 4)
             fl = int(bw * min(1.0, el / dur)) if dur > 0 else 0
             buf.append(f"{BG} {WHITE}{tl} {RED}{HBAR*fl}{GRAY}{HLN*(bw-fl)} {GRAY}{tr} \033[K\r\n")
-            btns = [("⏮", "prev"), ("⏯", "pause"), ("⏭", "next"), ("V-", "vdown"), ("V+", "vup"), ("Rnd", "shuf"), ("Lop", "rep"), ("Let", "lyrics"), ("Sig", "nextq"), ("/", "find")]
+            btns = [("⏮", "prev"), ("⏯", "pause"), ("⏭", "next"), ("V-", "vdown"), ("V+", "vup"), ("Rnd", "shuf"), ("Lop", "rep"), ("Let", "lyrics"), ("↓L", "dllyrics"), ("Sig", "nextq"), ("/", "find")]
             cx, bl = 2, f"{BG} "
             for lb, ac in btns:
-                av = (ac == "shuf" and shuf) or (ac == "rep" and rep) or (ac == "lyrics" and view == "lyrics") or (ac == "nextq" and view == "next") or (ac == "find" and (srch or filt))
+                av = (ac == "shuf" and shuf) or (ac == "rep" and rep) or (ac == "lyrics" and view == "lyrics") or (ac == "dllyrics" and batch_state["running"]) or (ac == "nextq" and view == "next") or (ac == "find" and (srch or filt))
                 bl += f"{BG_SEL + RED + BOLD if av else BG + WHITE}[{lb}]{BG} "
                 hb.append((11, cx, cx + len(lb) + 1, ("btn", ac))); cx += len(lb) + 3
             buf.append(bl + "\033[K\r\n")
             if srch or filt:
                 buf.append(f"{BG} {RED}Filtro:{WHITE} {filt}{'\u2588' if srch else ''} {RED}[X] {GRAY}(Borrar vacio sale)\033[K\r\n")
                 hb.append((12, 1, cols, ("cfind",)))
+            elif batch_state["running"]:
+                prog = f"Descargando letras: {batch_state['done']}/{batch_state['total']} ({batch_state['ok']} ok) · [↓L] cancelar"
+                buf.append(f"{BG} {RED}{BOLD}{trunc(prog, max(10, cols - 2))}\033[K\r\n")
+            elif time.time() < batch_state["msg_until"] and batch_state["msg"]:
+                buf.append(f"{BG} {WHITE}{trunc(batch_state['msg'], max(10, cols - 2))}\033[K\r\n")
             else: buf.append(f"{BG}{RED_DIM}{HLN*cols}\033[K\r\n")
             lh = max(3, rows - 13)
             if view == "lyrics":
@@ -369,6 +448,7 @@ def main():
                                     elif a == "shuf": ns = 0 if shuf else 1; mpd_cmd(f"random {ns}"); (mpd_cmd("play") if ns and state != "play" and q else None)
                                     elif a == "rep": nr = 0 if rep else 1; mpd_cmd(f"repeat {nr}", "single 0"); (mpd_cmd("play") if nr and state == "stop" and q else None)
                                     elif a == "lyrics": view = "lyrics" if view != "lyrics" else "list"
+                                    elif a == "dllyrics": toggle_batch_lyrics(q)
                                     elif a == "nextq": view = "next" if view != "next" else "list"; nsel = nscr = 0
                                     elif a == "find":
                                         if srch or filt: srch, filt = False, ""
@@ -397,6 +477,7 @@ def main():
             elif ch in (b"a", b"A"): nr = 0 if rep else 1; mpd_cmd(f"repeat {nr}", "single 0"); (mpd_cmd("play") if nr and state == "stop" and q else None)
             elif ch in (b"z", b"Z"): view = "next" if view != "next" else "list"; nsel = nscr = 0
             elif ch in (b"l", b"L"): view = "lyrics" if view != "lyrics" else "list"
+            elif ch in (b"d", b"D"): toggle_batch_lyrics(q)
             elif ch in (b"\033[A", b"k"):
                 if view == "lyrics": loff = max(0, loff - 1)
                 elif view == "next": nsel = max(0, nsel - 1)
