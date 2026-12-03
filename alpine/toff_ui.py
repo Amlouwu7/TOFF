@@ -9,6 +9,7 @@ BOLD, RST = "\033[1m", "\033[0m"
 HLN, HBAR = "\u2500", "\u2501"
 MDIR = "/tmp/termux_tmp/tidal_media"
 COVER = f"{MDIR}/cover.jpg"
+STATS_FILE = "/music/.toff_stats.json"
 lyrics_cache = {}
 batch_state = {"running": False, "cancel": False, "done": 0, "total": 0, "ok": 0, "skip": 0, "msg": "", "msg_until": 0.0}
 cov_state = {"running": False, "cancel": False, "done": 0, "total": 0, "ok": 0, "skip": 0, "msg": "", "msg_until": 0.0}
@@ -504,6 +505,29 @@ def render_art(path, w, h):
     hln = HLN * (w - 2)
     return [f"{RED}\u256d{hln}\u256e{BG}", f"{RED}\u2502{WHITE}{BOLD}{'TIDAL'.center(w-2)}{RED}\u2502{BG}", f"{RED}\u2502{RED}{'OFFLINE'.center(w-2)}{RED}\u2502{BG}", f"{RED}\u2502{GRAY}{'FLAC'.center(w-2)}{RED}\u2502{BG}", f"{RED}\u2502{RED}{'● ● ●'.center(w-2)}{RED}\u2502{BG}", f"{RED}\u2502{WHITE}{'HI-RES'.center(w-2)}{RED}\u2502{BG}", f"{RED}\u2570{hln}\u256f{BG}"][:h]
 
+def _flush_recap_seconds(sec):
+    if sec <= 0:
+        return
+    try:
+        data = {}
+        if os.path.exists(STATS_FILE):
+            with open(STATS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        data["recap_seconds"] = float(data.get("recap_seconds", 0.0)) + float(sec)
+        if "last_recap" not in data:
+            data["last_recap"] = ""
+        os.makedirs(os.path.dirname(STATS_FILE), exist_ok=True)
+        tmp_p = STATS_FILE + ".tmp"
+        with open(tmp_p, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp_p, STATS_FILE)
+        try:
+            os.chmod(STATS_FILE, 0o666)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
 def fmt_t(sec):
     try: s = max(0, int(float(sec))); return f"{s//60:02d}:{s%60:02d}"
     except Exception: return "00:00"
@@ -558,6 +582,10 @@ def main():
     sys.stdout.write("\033[?1049h\033[?25l\033[?1000h\033[?1006h"); sys.stdout.flush()
     sel, scroll, nsel, nscr, loff, filt = 0, 0, 0, 0, 0, ""
     srch, view, lfile, art, lnotif, has_cov = False, "list", "", [], None, False
+    session_songs, quit_by_q = 0, False
+    track_play_sec, track_counted = 0.0, False
+    last_tick, last_state, last_track, last_el = time.monotonic(), "", "", 0.0
+    pending_recap_sec, last_flush = 0.0, time.monotonic()
     q = get_queue()
     if not q: mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue()
     try:
@@ -568,6 +596,33 @@ def main():
             cpos, vol = int(st.get("Pos", -1)), st.get("volume", "100")
             el, dur = float(st.get("elapsed", 0) or 0), float(st.get("duration", st.get("Time", 0)) or 0)
             shuf, rep, nid = st.get("random", "0") == "1", st.get("repeat", "0") == "1", st.get("nextsongid", "")
+            now_t = time.monotonic()
+            dt = max(0.0, now_t - last_tick)
+            last_tick = now_t
+            if cfile != last_track:
+                if last_state == "play" and last_track and not track_counted and track_play_sec >= 5.0:
+                    session_songs += 1
+                track_play_sec, track_counted = 0.0, False
+                last_track, last_el = cfile, el
+            if state == "play" and cfile:
+                if last_state == "play":
+                    d_el = el - last_el
+                    step = d_el if (0.0 < d_el < 5.0) else (dt if dt < 5.0 else 0.0)
+                else:
+                    step = dt if dt < 5.0 else 0.0
+                pending_recap_sec += step
+                track_play_sec += step
+                thresh = min(30.0, dur * 0.5) if dur > 0 else 15.0
+                if not track_counted and track_play_sec >= thresh:
+                    session_songs += 1
+                    track_counted = True
+            elif last_state == "play" and state == "stop" and last_track and not track_counted and track_play_sec >= 5.0:
+                session_songs += 1
+                track_counted = True
+            last_state, last_el = state, el
+            if pending_recap_sec >= 5.0 and (now_t - last_flush) >= 5.0:
+                _flush_recap_seconds(pending_recap_sec)
+                pending_recap_sec, last_flush = 0.0, now_t
             global cover_ready_for
             if cfile != lfile:
                 lfile, loff, cover_ready_for = cfile, 0, ""
@@ -741,7 +796,7 @@ def main():
                 elif ch == b"/" and not filt: srch = False
                 elif len(ch) == 1 and 32 <= ch[0] <= 126: filt += ch.decode()
                 continue
-            if ch in (b"q", b"Q"): break
+            if ch in (b"q", b"Q"): quit_by_q = True; break
             elif ch in (b"r", b"R"): ns = 0 if shuf else 1; mpd_cmd(f"random {ns}"); (mpd_cmd("play") if ns and state != "play" and q else None)
             elif ch in (b"a", b"A"): nr = 0 if rep else 1; mpd_cmd(f"repeat {nr}", "single 0"); (mpd_cmd("play") if nr and state == "stop" and q else None)
             elif ch in (b"z", b"Z"): view = "next" if view != "next" else "list"; nsel = nscr = 0
@@ -771,8 +826,11 @@ def main():
                 elif view != "list": view = "list"
             elif ch in (b"u", b"U"): mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue()
     finally:
+        _flush_recap_seconds(pending_recap_sec)
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[?1049l"); sys.stdout.flush()
+        if quit_by_q:
+            print(f"Canciones escuchadas: {session_songs}")
 
 if __name__ == "__main__":
     main()

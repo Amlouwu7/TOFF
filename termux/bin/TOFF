@@ -1,4 +1,48 @@
 #!/data/data/com.termux/files/usr/bin/sh
+ARG=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+if [ "$ARG" = "RECAP" ]; then
+  python3 - << 'PY'
+import json, os
+from datetime import datetime
+
+p = "/sdcard/Music/Tidal/.toff_stats.json"
+data = {}
+if os.path.exists(p):
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+
+sec = float(data.get("recap_seconds", 0.0))
+mins = round(sec / 60.0, 1)
+mins_str = f"{int(mins)}" if mins.is_integer() else f"{mins}"
+last_recap = data.get("last_recap", "").strip()
+desde = (
+    f"desde la última vez que se usó el comando TOFF RECAP ({last_recap})"
+    if last_recap
+    else "desde la última vez que se usó el comando TOFF RECAP (inicio del registro)"
+)
+
+print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+print("            TOFF RECAP            ")
+print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+print(f"Minutos escuchados: {mins_str} min")
+print(f"Contados {desde}")
+print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+data["recap_seconds"] = 0.0
+data["last_recap"] = datetime.now().strftime("%d/%m/%Y %H:%M")
+try:
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+except Exception:
+    pass
+PY
+  exit 0
+fi
+
 termux-wake-lock >/dev/null 2>&1 &
 unset LD_PRELOAD PULSE_SERVER
 su -mm -c "/system/bin/sh $PREFIX/etc/toff.sh"
