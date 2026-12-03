@@ -49,7 +49,7 @@ su -mm -c "
   chroot '$R' /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c '
     id -u user >/dev/null 2>&1 || adduser -D user
     apk update &&
-    apk add --no-cache mpd ncmpcpp python3 py3-pillow py3-pip py3-mutagen alsa-utils netcat-openbsd curl ca-certificates &&
+    apk add --no-cache ffmpeg mpd ncmpcpp python3 py3-pillow py3-pip py3-mutagen alsa-utils netcat-openbsd curl ca-certificates &&
     pip3 install --no-cache-dir --break-system-packages tiddl
   '
   umount '$R/dev' 2>/dev/null || true
