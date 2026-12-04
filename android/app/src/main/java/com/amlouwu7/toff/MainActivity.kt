@@ -211,7 +211,7 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
     override fun onBell(session: TerminalSession) {}
     override fun onColorsChanged(session: TerminalSession) = terminalView.onScreenUpdated()
     override fun onTerminalCursorStateChange(state: Boolean) {}
-    override fun getTerminalCursorStyle(): Int = 0
+    override fun getTerminalCursorStyle(): Int? = 0
     override fun onScale(scale: Float): Float = scale
     override fun onSingleTapUp(e: MotionEvent) {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
