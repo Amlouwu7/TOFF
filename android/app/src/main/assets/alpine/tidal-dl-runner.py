@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import base64, errno, fcntl, json, os, pty, re, subprocess, sys, termios, urllib.parse, urllib.request
+import base64, errno, fcntl, hashlib, json, os, pty, re, secrets, subprocess, sys, termios, time, urllib.error, urllib.parse, urllib.request
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 ERR_RE = re.compile(
@@ -12,25 +12,91 @@ def http_json(url, headers=None, timeout=12):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", errors="ignore"))
 
+def is_tiddl_v3():
+    try:
+        out = subprocess.check_output(["/usr/bin/tiddl", "--help"], stderr=subprocess.STDOUT, text=True)
+        cmds = re.findall(r"^\s+([a-zA-Z0-9_-]+)\s+", out, re.M)
+        return "download" not in cmds
+    except Exception:
+        return False
+
+def sync_and_ensure_config():
+    cfg_dir = "/home/user/.config/tiddl"
+    cfg_file = os.path.join(cfg_dir, "config.toml")
+    try:
+        os.makedirs(cfg_dir, exist_ok=True)
+        if os.path.exists(cfg_file):
+            txt = open(cfg_file, encoding="utf-8", errors="ignore").read()
+            if "atmos_filter" in txt:
+                txt = re.sub(r'atmos_filter\s*=\s*"[^"]*"', 'atmos_filter = "allow"', txt)
+            else:
+                txt += '\n[download]\natmos_filter = "allow"\n'
+            open(cfg_file, "w", encoding="utf-8").write(txt)
+        else:
+            open(cfg_file, "w", encoding="utf-8").write('[download]\natmos_filter = "allow"\n')
+    except Exception:
+        pass
+
+    v2_auth_p = "/home/user/.tiddl/auth.json"
+    v3_json_p = "/home/user/tiddl.json"
+    try:
+        v2_data = json.load(open(v2_auth_p, encoding="utf-8")) if os.path.exists(v2_auth_p) else {}
+    except Exception:
+        v2_data = {}
+    try:
+        v3_data = json.load(open(v3_json_p, encoding="utf-8")) if os.path.exists(v3_json_p) else {}
+    except Exception:
+        v3_data = {}
+
+    v3_auth = v3_data.get("auth") if isinstance(v3_data.get("auth"), dict) else {}
+    v2_exp = int(v2_data.get("expires_at") or v2_data.get("expires") or 0)
+    v3_exp = int(v3_auth.get("expires") or v3_auth.get("expires_at") or 0)
+
+    if v2_data.get("token") and v2_exp >= v3_exp:
+        v3_data.setdefault("download", {})
+        v3_data["download"]["quality"] = "master"
+        v3_data["download"]["path"] = "/music"
+        v3_data["download"]["scan_path"] = "/music"
+        v3_data["auth"] = {
+            "token": v2_data["token"],
+            "refresh_token": v2_data.get("refresh_token"),
+            "expires": v2_exp,
+            "user_id": str(v2_data.get("user_id") or ""),
+            "country_code": v2_data.get("country_code") or "MX",
+        }
+        try:
+            with open(v3_json_p, "w", encoding="utf-8") as f:
+                json.dump(v3_data, f, indent=2)
+        except Exception:
+            pass
+    elif v3_auth.get("token") and v3_exp > v2_exp:
+        os.makedirs("/home/user/.tiddl", exist_ok=True)
+        try:
+            with open(v2_auth_p, "w", encoding="utf-8") as f:
+                json.dump({
+                    "token": v3_auth["token"],
+                    "refresh_token": v3_auth.get("refresh_token"),
+                    "expires_at": v3_exp,
+                    "user_id": str(v3_auth.get("user_id") or ""),
+                    "country_code": v3_auth.get("country_code") or "MX",
+                }, f, indent=2)
+        except Exception:
+            pass
+
 def load_tidal_auth():
     token, cc = None, "MX"
-    home = "/home/user"
-    if not os.path.isdir(home):
-        return token, cc
-    for root, dirs, files in os.walk(home):
-        dirs[:] = [d for d in dirs if d in (".tiddl", ".config", ".local", ".cache", "tiddl")]
-        for fn in files:
-            p = os.path.join(root, fn)
-            try:
-                txt = open(p, encoding="utf-8", errors="ignore").read()
-            except Exception:
-                continue
-            m_tok = re.search(r'"?(?:access_token|token)"?\s*[:=]\s*"([A-Za-z0-9._\-]{40,})"', txt)
-            if m_tok and not token:
-                token = m_tok.group(1)
-            m_cc = re.search(r'"?(?:country_code|countryCode)"?\s*[:=]\s*"([A-Z]{2})"', txt)
-            if m_cc:
-                cc = m_cc.group(1)
+    for p in ("/home/user/tiddl.json", "/home/user/.tiddl/auth.json"):
+        if not os.path.exists(p):
+            continue
+        try:
+            d = json.load(open(p, encoding="utf-8"))
+            src = d.get("auth") if isinstance(d.get("auth"), dict) else d
+            if src.get("token"):
+                token = src["token"]
+                cc = src.get("country_code") or cc
+                return token, cc
+        except Exception:
+            pass
     return token, cc
 
 def fetch_playlist_items(pl_uuid, token, cc):
@@ -60,19 +126,6 @@ def resolve_artist(track_name, old_tid, token, cc):
         except Exception:
             pass
     try:
-        req = urllib.request.Request(
-            f"https://tidal.com/browse/track/{old_tid}",
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        html = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", errors="ignore")
-        m = re.search(r"<title>([^<]+)</title>", html)
-        if m and " - " in m.group(1):
-            parts = m.group(1).split(" - ")
-            if len(parts) >= 2 and "TIDAL" not in parts[0]:
-                return parts[0].strip()
-    except Exception:
-        pass
-    try:
         dz = http_json(f"https://api.deezer.com/search/track?q={urllib.parse.quote(track_name)}&limit=3")
         for item in dz.get("data", []):
             if item.get("title", "").lower() == track_name.lower():
@@ -92,15 +145,6 @@ def measure_stream_size(url):
                 return int(cl)
     except Exception:
         pass
-    try:
-        req = urllib.request.Request(url, headers={"Range": "bytes=0-0", "User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            cr = r.headers.get("Content-Range", "")
-            m = re.search(r"/(\d+)$", cr)
-            if m:
-                return int(m.group(1))
-    except Exception:
-        pass
     return 0
 
 def inspect_tidal_quality(tid, duration_s, token, cc):
@@ -117,8 +161,7 @@ def inspect_tidal_quality(tid, duration_s, token, cc):
             raw_manifest = base64.b64decode(info.get("manifest", "")).decode("utf-8", errors="ignore")
             stream_url = None
             if raw_manifest.strip().startswith("{"):
-                mj = json.loads(raw_manifest)
-                urls = mj.get("urls") or []
+                urls = json.loads(raw_manifest).get("urls") or []
                 if urls:
                     stream_url = urls[0]
             else:
@@ -175,10 +218,9 @@ def search_archive_flac(track_name, artist):
     q_parts = [f'title:"{track_name}"', '(format:"Flac" OR format:"24bit Flac")']
     if artist:
         q_parts.append(f'creator:"{artist}"')
-    q = " AND ".join(q_parts)
     url = (
         "https://archive.org/advancedsearch.php?q="
-        + urllib.parse.quote(q)
+        + urllib.parse.quote(" AND ".join(q_parts))
         + "&fl[]=identifier,title,creator&rows=5&page=1&output=json"
     )
     try:
@@ -254,9 +296,7 @@ def run_with_pty(cmd):
     os.close(master_fd)
     return proc.wait(), missing
 
-
 def pkce_login():
-    import base64, hashlib, secrets, time, urllib.error, urllib.parse, urllib.request
     cid = "km8T1xS355y7dd3H"
     redir = "https://tidal.com/android/login/auth"
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
@@ -320,83 +360,84 @@ def pkce_login():
         except Exception:
             pass
     cc = cc or "MX"
+    exp = int(time.time()) + int(res.get("expires_in", 86400))
 
     os.makedirs("/home/user/.tiddl", exist_ok=True)
-    auth_out = {
-        "token": tok,
-        "refresh_token": res.get("refresh_token"),
-        "expires_at": int(time.time()) + int(res.get("expires_in", 86400)),
-        "user_id": uid,
-        "country_code": cc,
-    }
     with open("/home/user/.tiddl/auth.json", "w", encoding="utf-8") as af:
-        json.dump(auth_out, af, indent=2)
+        json.dump({
+            "token": tok,
+            "refresh_token": res.get("refresh_token"),
+            "expires_at": exp,
+            "user_id": uid,
+            "country_code": cc,
+        }, af, indent=2)
     with open("/home/user/.tiddl/hires_client.txt", "w", encoding="utf-8") as cf:
         cf.write(f"{cid};\n")
-    cache_p = "/home/user/.tiddl/api_cache.sqlite"
-    if os.path.exists(cache_p):
-        os.remove(cache_p)
+    for cache_p in ("/home/user/.tiddl/api_cache.sqlite", "/home/user/tiddl_api_cache.sqlite"):
+        if os.path.exists(cache_p):
+            os.remove(cache_p)
+    sync_and_ensure_config()
     print(f"\n[OK] Sesion Hi-Res PKCE ({cid}) guardada (pais: {cc}).")
     return 0
 
-def normalize_tiddl_args(raw_args):
+def parse_raw_args(raw_args):
     if len(raw_args) >= 2 and raw_args[0] == "--args-file" and os.path.exists(raw_args[1]):
         with open(raw_args[1], "rb") as f:
             raw_args = [x.decode("utf-8", "replace") for x in f.read().split(b"\x00") if x]
-    if not raw_args:
-        return []
-    first = raw_args[0]
-    if first == "login":
-        return ["login"]
-    if first == "fav":
-        rest = raw_args[1:]
-        if rest and not rest[0].startswith("-"):
-            rest = ["-t", rest[0]] + rest[1:]
-        cmd = ["download", "-q", "max", "-da", "allow", "-p", "/music", "fav"] + rest
-    elif first == "download":
-        cmd = list(raw_args)
-    elif first in ("url", "search"):
-        cmd = ["download", "-q", "max", "-da", "allow", "-p", "/music"] + list(raw_args)
+    return raw_args
+
+def build_tiddl_cmd(mode, targets, v3):
+    if v3:
+        if mode == "fav":
+            cmd = ["/usr/bin/tiddl", "fav"]
+            if targets:
+                cmd += ["-r", targets[0]]
+            return cmd + ["download", "-q", "master", "-p", "/music"]
+        if mode == "search":
+            return ["/usr/bin/tiddl", "search", " ".join(targets), "download", "-q", "master", "-p", "/music"]
+        if len(targets) == 1:
+            return ["/usr/bin/tiddl", "url", targets[0], "download", "-q", "master", "-p", "/music"]
+        batch_p = "/tmp/tiddl_batch.txt"
+        with open(batch_p, "w", encoding="utf-8") as bf:
+            bf.write("\n".join(targets) + "\n")
+        return ["/usr/bin/tiddl", "file", batch_p, "download", "-q", "master", "-p", "/music"]
     else:
-        cmd = ["download", "-q", "max", "-da", "allow", "-p", "/music", "url"] + list(raw_args)
-
-    if cmd[0] == "download":
-        if "-da" not in cmd and "--dolby-atmos" not in cmd:
-            cmd[1:1] = ["-da", "allow"]
-        if "-q" not in cmd and "--track-quality" not in cmd:
-            cmd[1:1] = ["-q", "max"]
-        if "-p" not in cmd and "--path" not in cmd:
-            cmd[1:1] = ["-p", "/music"]
-    return cmd
-
-def ensure_tiddl_atmos_config():
-    cfg_dir = "/home/user/.config/tiddl"
-    cfg_file = os.path.join(cfg_dir, "config.toml")
-    try:
-        os.makedirs(cfg_dir, exist_ok=True)
-        if os.path.exists(cfg_file):
-            txt = open(cfg_file, encoding="utf-8", errors="ignore").read()
-            if "atmos_filter" in txt:
-                txt = re.sub(r'atmos_filter\s*=\s*"[^"]*"', 'atmos_filter = "allow"', txt)
-            else:
-                txt += '\n[download]\natmos_filter = "allow"\n'
-            open(cfg_file, "w", encoding="utf-8").write(txt)
-        else:
-            open(cfg_file, "w", encoding="utf-8").write('[download]\natmos_filter = "allow"\n')
-    except Exception:
-        pass
+        if mode == "fav":
+            rest = ["-t", targets[0]] if targets else []
+            return ["/usr/bin/tiddl", "download", "-q", "max", "-da", "allow", "-p", "/music", "fav"] + rest
+        if mode == "search":
+            return ["/usr/bin/tiddl", "download", "-q", "max", "-da", "allow", "-p", "/music", "search"] + targets
+        return ["/usr/bin/tiddl", "download", "-q", "max", "-da", "allow", "-p", "/music", "url"] + targets
 
 def main():
-    ensure_tiddl_atmos_config()
-    args = normalize_tiddl_args(sys.argv[1:])
-    if args and args[0] == "login":
+    sync_and_ensure_config()
+    raw = parse_raw_args(sys.argv[1:])
+    if not raw:
+        sys.exit(0)
+    if raw[0] == "login":
         sys.exit(pkce_login())
+
+    v3 = is_tiddl_v3()
+    first = raw[0]
+    if first == "fav":
+        mode = "fav"
+        targets = [x for x in raw[1:] if not x.startswith("-")]
+    elif first == "search":
+        mode = "search"
+        targets = raw[1:]
+    elif first == "url":
+        mode = "url"
+        targets = raw[1:]
+    else:
+        mode = "url"
+        targets = raw
+
     token, cc = load_tidal_auth()
     missing = {}
     rc = 0
 
-    pl_match = next((PL_RE.search(a) for a in args if PL_RE.search(a)), None)
-    if pl_match and token and "url" in args:
+    pl_match = next((PL_RE.search(a) for a in targets if PL_RE.search(a)), None) if mode == "url" else None
+    if pl_match and token:
         pl_uuid = pl_match.group(1)
         print(f"[*] Analizando playlist ({pl_uuid}) en lotes de 20 canciones...")
         try:
@@ -416,24 +457,20 @@ def main():
                     active_resources.append(f"track/{tid}")
 
             print(f"[*] Pistas activas: {len(active_resources)} | No disponibles en enlace original: {len(missing)}\n")
-            url_idx = args.index("url")
-            dl_prefix = args[:url_idx] if url_idx > 0 else ["download", "-da", "allow", "-q", "max", "-p", "/music"]
-            if "-da" not in dl_prefix and "--dolby-atmos" not in dl_prefix:
-                dl_prefix.extend(["-da", "allow"])
             batch_size = 20
             total_batches = (len(active_resources) + batch_size - 1) // batch_size
             for b in range(total_batches):
                 chunk = active_resources[b * batch_size : (b + 1) * batch_size]
                 print(f"\n=== Lote {b + 1}/{total_batches} ({len(chunk)} canciones) ===")
-                b_rc, b_miss = run_with_pty(["/usr/bin/tiddl"] + dl_prefix + ["url"] + chunk)
+                b_rc, b_miss = run_with_pty(build_tiddl_cmd("url", chunk, v3))
                 if b_rc != 0:
                     rc = b_rc
                 missing.update(b_miss)
         except Exception as e:
             print(f"[!] Aviso al paginar playlist ({e}), usando modo directo...")
-            rc, missing = run_with_pty(["/usr/bin/tiddl"] + args)
+            rc, missing = run_with_pty(build_tiddl_cmd(mode, targets, v3))
     else:
-        rc, missing = run_with_pty(["/usr/bin/tiddl"] + args)
+        rc, missing = run_with_pty(build_tiddl_cmd(mode, targets, v3))
 
     if not missing:
         sys.exit(rc)
@@ -462,10 +499,7 @@ def main():
 
         if ans in ("s", "si", "sí", "y", "yes"):
             if found["type"] == "tidal":
-                run_with_pty([
-                    "/usr/bin/tiddl", "download", "-da", "allow", "-q", "max", "-p", "/music",
-                    "url", f"track/{found['id']}"
-                ])
+                run_with_pty(build_tiddl_cmd("url", [f"track/{found['id']}"], v3))
             else:
                 out_dir = os.path.join("/music", safe_name(found["artist"]), safe_name(found["album"]))
                 os.makedirs(out_dir, exist_ok=True)
