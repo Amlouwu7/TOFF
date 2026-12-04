@@ -1,0 +1,48 @@
+name: Build Private APK (dev-apk)
+
+on:
+  push:
+    branches:
+      - dev-apk
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev-apk
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Bundle alpine scripts into APK assets
+        run: |
+          mkdir -p android/app/src/main/assets/alpine/ncmpcpp
+          cp alpine/toff_ui.py android/app/src/main/assets/alpine/
+          cp alpine/tidal-dl-runner.py android/app/src/main/assets/alpine/
+          cp alpine/mpd.conf android/app/src/main/assets/alpine/
+          cp alpine/ncmpcpp/config android/app/src/main/assets/alpine/ncmpcpp/
+          cp alpine/ncmpcpp/bindings android/app/src/main/assets/alpine/ncmpcpp/
+
+      - name: Generate Gradle Wrapper & Build Debug APK
+        working-directory: android
+        run: |
+          gradle wrapper --gradle-version 8.7
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload Private APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TOFF-dev-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
