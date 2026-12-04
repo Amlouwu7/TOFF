@@ -254,8 +254,95 @@ def run_with_pty(cmd):
     os.close(master_fd)
     return proc.wait(), missing
 
+
+def pkce_login():
+    import base64, hashlib, secrets, time, urllib.error, urllib.parse, urllib.request
+    cid = "km8T1xS355y7dd3H"
+    redir = "https://tidal.com/android/login/auth"
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    cuk = secrets.token_hex(8)
+    q = urllib.parse.urlencode({
+        "response_type": "code",
+        "redirect_uri": redir,
+        "client_id": cid,
+        "lang": "en",
+        "appMode": "ANDROID",
+        "client_unique_key": cuk,
+        "code_challenge_method": "S256",
+        "code_challenge": challenge,
+    })
+    auth_url = f"https://login.tidal.com/authorize?{q}"
+    print("\n1. Abre este enlace en Brave/Chrome e inicia sesion en TIDAL:\n")
+    print(auth_url)
+    print("\n2. Al iniciar sesion, el navegador redirigira a:")
+    print(f"   {redir}?code=...")
+    print("   Copia la URL completa de la barra de direcciones y pegala abajo:\n")
+
+    while True:
+        raw = input("URL con ?code=... : ").strip()
+        if "/authorize?" in raw and "code=" not in raw:
+            print("[!] Pegaste el enlace inicial. Abrelo en el navegador y pega la URL con '?code='.\n")
+            continue
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
+        code = qs.get("code", [""])[0].strip() if "code=" in raw else raw
+        if code and not code.startswith("http"):
+            break
+        print("[!] No se detecto 'code=' en esa URL. Intenta de nuevo.\n")
+
+    data = urllib.parse.urlencode({
+        "client_id": cid,
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redir,
+        "code_verifier": verifier,
+        "client_unique_key": cuk,
+    }).encode()
+    req = urllib.request.Request("https://auth.tidal.com/v1/oauth2/token", data=data)
+    try:
+        res = json.loads(urllib.request.urlopen(req, timeout=15).read().decode())
+    except urllib.error.HTTPError as e:
+        print(f"[ERROR HTTP {e.code}] {e.read().decode('utf-8', 'ignore')}")
+        return 1
+
+    tok = res["access_token"]
+    uid = str(res.get("user_id") or res.get("user", {}).get("userId") or "")
+    cc = res.get("user", {}).get("countryCode") or ""
+    if "." in tok:
+        try:
+            seg = tok.split(".")[1]
+            seg += "=" * (-len(seg) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(seg).decode("utf-8", "ignore"))
+            if not uid and claims.get("uid"):
+                uid = str(claims["uid"])
+            if not cc and claims.get("cc"):
+                cc = str(claims["cc"])
+        except Exception:
+            pass
+    cc = cc or "MX"
+
+    os.makedirs("/home/user/.tiddl", exist_ok=True)
+    auth_out = {
+        "token": tok,
+        "refresh_token": res.get("refresh_token"),
+        "expires_at": int(time.time()) + int(res.get("expires_in", 86400)),
+        "user_id": uid,
+        "country_code": cc,
+    }
+    with open("/home/user/.tiddl/auth.json", "w", encoding="utf-8") as af:
+        json.dump(auth_out, af, indent=2)
+    with open("/home/user/.tiddl/hires_client.txt", "w", encoding="utf-8") as cf:
+        cf.write(f"{cid};\n")
+    cache_p = "/home/user/.tiddl/api_cache.sqlite"
+    if os.path.exists(cache_p):
+        os.remove(cache_p)
+    print(f"\n[OK] Sesion Hi-Res PKCE ({cid}) guardada (pais: {cc}).")
+    return 0
+
 def main():
     args = sys.argv[1:]
+    if args and args[0] == "login":
+        sys.exit(pkce_login())
     token, cc = load_tidal_auth()
     missing = {}
     rc = 0
@@ -266,7 +353,7 @@ def main():
         print(f"[*] Analizando playlist ({pl_uuid}) en lotes de 20 canciones...")
         try:
             items = fetch_playlist_items(pl_uuid, token, cc)
-            active_urls = []
+            active_resources = []
             for entry in items:
                 it = entry.get("item") or {}
                 tid = str(it.get("id", ""))
@@ -278,20 +365,17 @@ def main():
                 if not it.get("allowStreaming"):
                     missing[(t_name, tid)] = (aid, art)
                 else:
-                    active_urls.append(f"https://tidal.com/browse/track/{tid}")
+                    active_resources.append(f"track/{tid}")
 
-            print(f"[*] Pistas activas: {len(active_urls)} | No disponibles en enlace original: {len(missing)}\n")
-            dl_idx = args.index("download") if "download" in args else len(args)
-            dl_opts = args[dl_idx:] if dl_idx < len(args) else ["download", "-q", "master", "-p", "/music"]
+            print(f"[*] Pistas activas: {len(active_resources)} | No disponibles en enlace original: {len(missing)}\n")
+            url_idx = args.index("url")
+            dl_prefix = args[:url_idx] if url_idx > 0 else ["download", "-q", "max", "-p", "/music"]
             batch_size = 20
-            total_batches = (len(active_urls) + batch_size - 1) // batch_size
-            batch_file = "/tmp/tiddl_batch.txt"
+            total_batches = (len(active_resources) + batch_size - 1) // batch_size
             for b in range(total_batches):
-                chunk = active_urls[b * batch_size : (b + 1) * batch_size]
+                chunk = active_resources[b * batch_size : (b + 1) * batch_size]
                 print(f"\n=== Lote {b + 1}/{total_batches} ({len(chunk)} canciones) ===")
-                with open(batch_file, "w", encoding="utf-8") as bf:
-                    bf.write("\n".join(chunk) + "\n")
-                b_rc, b_miss = run_with_pty(["/usr/bin/tiddl", "file", batch_file] + dl_opts)
+                b_rc, b_miss = run_with_pty(["/usr/bin/tiddl"] + dl_prefix + ["url"] + chunk)
                 if b_rc != 0:
                     rc = b_rc
                 missing.update(b_miss)
@@ -329,8 +413,8 @@ def main():
         if ans in ("s", "si", "sí", "y", "yes"):
             if found["type"] == "tidal":
                 run_with_pty([
-                    "/usr/bin/tiddl", "url", f"https://tidal.com/browse/track/{found['id']}",
-                    "download", "-q", "master", "-p", "/music"
+                    "/usr/bin/tiddl", "download", "-q", "max", "-p", "/music",
+                    "url", f"track/{found['id']}"
                 ])
             else:
                 out_dir = os.path.join("/music", safe_name(found["artist"]), safe_name(found["album"]))
