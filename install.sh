@@ -1,7 +1,8 @@
 #!/data/data/com.termux/files/usr/bin/sh
+export PATH="/debug_ramdisk:/sbin:/product/bin:/apex/com.android.runtime/bin:/system/bin:/system/xbin:$PATH"
 set -e
 
-if ! su -c "id" >/dev/null 2>&1; then
+if ! su -mm -c "id" >/dev/null 2>&1; then
     echo "[ERROR] Se requiere acceso Root (KernelSU, Magisk o APatch)."
     exit 1
 fi

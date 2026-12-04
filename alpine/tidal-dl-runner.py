@@ -339,8 +339,56 @@ def pkce_login():
     print(f"\n[OK] Sesion Hi-Res PKCE ({cid}) guardada (pais: {cc}).")
     return 0
 
+def normalize_tiddl_args(raw_args):
+    if len(raw_args) >= 2 and raw_args[0] == "--args-file" and os.path.exists(raw_args[1]):
+        with open(raw_args[1], "rb") as f:
+            raw_args = [x.decode("utf-8", "replace") for x in f.read().split(b"\x00") if x]
+    if not raw_args:
+        return []
+    first = raw_args[0]
+    if first == "login":
+        return ["login"]
+    if first == "fav":
+        rest = raw_args[1:]
+        if rest and not rest[0].startswith("-"):
+            rest = ["-t", rest[0]] + rest[1:]
+        cmd = ["download", "-q", "max", "-da", "allow", "-p", "/music", "fav"] + rest
+    elif first == "download":
+        cmd = list(raw_args)
+    elif first in ("url", "search"):
+        cmd = ["download", "-q", "max", "-da", "allow", "-p", "/music"] + list(raw_args)
+    else:
+        cmd = ["download", "-q", "max", "-da", "allow", "-p", "/music", "url"] + list(raw_args)
+
+    if cmd[0] == "download":
+        if "-da" not in cmd and "--dolby-atmos" not in cmd:
+            cmd[1:1] = ["-da", "allow"]
+        if "-q" not in cmd and "--track-quality" not in cmd:
+            cmd[1:1] = ["-q", "max"]
+        if "-p" not in cmd and "--path" not in cmd:
+            cmd[1:1] = ["-p", "/music"]
+    return cmd
+
+def ensure_tiddl_atmos_config():
+    cfg_dir = "/home/user/.config/tiddl"
+    cfg_file = os.path.join(cfg_dir, "config.toml")
+    try:
+        os.makedirs(cfg_dir, exist_ok=True)
+        if os.path.exists(cfg_file):
+            txt = open(cfg_file, encoding="utf-8", errors="ignore").read()
+            if "atmos_filter" in txt:
+                txt = re.sub(r'atmos_filter\s*=\s*"[^"]*"', 'atmos_filter = "allow"', txt)
+            else:
+                txt += '\n[download]\natmos_filter = "allow"\n'
+            open(cfg_file, "w", encoding="utf-8").write(txt)
+        else:
+            open(cfg_file, "w", encoding="utf-8").write('[download]\natmos_filter = "allow"\n')
+    except Exception:
+        pass
+
 def main():
-    args = sys.argv[1:]
+    ensure_tiddl_atmos_config()
+    args = normalize_tiddl_args(sys.argv[1:])
     if args and args[0] == "login":
         sys.exit(pkce_login())
     token, cc = load_tidal_auth()
@@ -370,6 +418,8 @@ def main():
             print(f"[*] Pistas activas: {len(active_resources)} | No disponibles en enlace original: {len(missing)}\n")
             url_idx = args.index("url")
             dl_prefix = args[:url_idx] if url_idx > 0 else ["download", "-da", "allow", "-q", "max", "-p", "/music"]
+            if "-da" not in dl_prefix and "--dolby-atmos" not in dl_prefix:
+                dl_prefix.extend(["-da", "allow"])
             batch_size = 20
             total_batches = (len(active_resources) + batch_size - 1) // batch_size
             for b in range(total_batches):

@@ -1,4 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/sh
+export PATH="/debug_ramdisk:/sbin:/product/bin:/apex/com.android.runtime/bin:/system/bin:/system/xbin:$PATH"
+
 ARG=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
 if [ "$ARG" = "RECAP" ]; then
   python3 - << 'PY'
@@ -43,7 +45,16 @@ PY
   exit 0
 fi
 
+SU_BIN=$(command -v su 2>/dev/null)
+for p in /debug_ramdisk/su /sbin/su /system/bin/su /system/xbin/su /data/adb/ksu/bin/su /data/adb/ap/bin/su; do
+  [ -z "$SU_BIN" ] && [ -x "$p" ] && SU_BIN="$p"
+done
+
 termux-wake-lock >/dev/null 2>&1 &
 unset LD_PRELOAD PULSE_SERVER
-su -mm -c "/system/bin/sh $PREFIX/etc/toff.sh"
+if "$SU_BIN" -mm -c "id" >/dev/null 2>&1; then
+  "$SU_BIN" -mm -c "/system/bin/sh $PREFIX/etc/toff.sh"
+else
+  "$SU_BIN" -c "/system/bin/sh $PREFIX/etc/toff.sh"
+fi
 termux-wake-unlock >/dev/null 2>&1 &

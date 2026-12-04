@@ -1,5 +1,6 @@
 #!/system/bin/sh
-export PATH="/system/bin:/system/xbin:$PATH"
+export PATH="/debug_ramdisk:/sbin:/product/bin:/system/bin:/system/xbin:$PATH"
+echo toff_alsa_lock > /sys/power/wake_lock 2>/dev/null || true
 R="/data/local/alpine-tidal"
 DAC=""; for u in /proc/asound/card*/usbid; do [ -e "$u" ] && c="${u%/usbid}" && DAC="${c##*card}" && break; done; [ -z "$DAC" ] && DAC=1
 TP="/data/data/com.termux/files/usr"
@@ -124,3 +125,5 @@ trap cleanup EXIT INT TERM
 
 renice -n -10 $$ >/dev/null 2>&1
 chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin TERM="${TERM:-xterm-256color}" HOME=/home/user /usr/bin/python3 /home/user/.config/tidal-player/toff_ui.py
+
+echo toff_alsa_lock > /sys/power/wake_unlock 2>/dev/null || true
