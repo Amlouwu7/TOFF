@@ -158,12 +158,13 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
         }
     }
 
+    private fun triggerDownloadRequest(arg: String) {
+        File(File(filesDir, "media").apply { mkdirs() }, "dl_req").writeText(arg)
+        session?.write("q\n")
+    }
+
     private fun launchTidalLogin() {
-        session?.write("q")
-        terminalView.postDelayed({
-            session?.write("dl\n")
-            terminalView.postDelayed({ session?.write("login\n") }, 350)
-        }, 400)
+        triggerDownloadRequest("login")
         Toast.makeText(this, "Generando enlace PKCE... toca URL cuando aparezca", Toast.LENGTH_LONG).show()
     }
 
@@ -191,11 +192,7 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
             .setPositiveButton("Descargar") { _, _ ->
                 val target = input.text.toString().trim()
                 if (target.isNotEmpty()) {
-                    session?.write("q")
-                    terminalView.postDelayed({
-                        session?.write("dl\n")
-                        terminalView.postDelayed({ session?.write("$target\n") }, 350)
-                    }, 400)
+                    triggerDownloadRequest(target)
                 }
             }
             .setNegativeButton("Cancelar", null)
@@ -204,7 +201,10 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
 
     override fun onTextChanged(changedSession: TerminalSession) = terminalView.onScreenUpdated()
     override fun onTitleChanged(changedSession: TerminalSession) {}
-    override fun onSessionFinished(finishedSession: TerminalSession) = finish()
+    override fun onSessionFinished(finishedSession: TerminalSession) {
+        stopService(Intent(this, ToffPlaybackService::class.java))
+        finish()
+    }
     override fun onCopyTextToClipboard(session: TerminalSession, text: String) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("TOFF", text))
