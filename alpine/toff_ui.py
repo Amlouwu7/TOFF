@@ -479,13 +479,15 @@ def sync_media_notif(state, st, cfile, has_art):
         if has_art and os.path.exists(COVER):
             try:
                 from PIL import Image
-                Image.open(COVER).convert("RGB").resize((256, 256)).save(COVER, "JPEG", quality=85)
+                tmp_cov = f"{COVER}.tmp"
+                Image.open(COVER).convert("RGB").resize((256, 256)).save(tmp_cov, "JPEG", quality=85)
+                os.chmod(tmp_cov, 0o644)
+                os.replace(tmp_cov, COVER)
             except Exception:
-                pass
-            try:
-                os.chmod(COVER, 0o644)
-            except Exception:
-                pass
+                try:
+                    os.chmod(COVER, 0o644)
+                except Exception:
+                    pass
             art_ext = "/data/data/com.termux/files/usr/tmp/tidal_media/cover.jpg"
         open(f"{MDIR}/status", "w", encoding="utf-8").write(mp)
         open(f"{MDIR}/title", "w", encoding="utf-8").write(title)
