@@ -395,12 +395,7 @@ def build_tiddl_cmd(mode, targets, v3):
             return cmd + ["download", "-q", "master", "-p", "/music"]
         if mode == "search":
             return ["/usr/bin/tiddl", "search", " ".join(targets), "download", "-q", "master", "-p", "/music"]
-        if len(targets) == 1:
-            return ["/usr/bin/tiddl", "url", targets[0], "download", "-q", "master", "-p", "/music"]
-        batch_p = "/tmp/tiddl_batch.txt"
-        with open(batch_p, "w", encoding="utf-8") as bf:
-            bf.write("\n".join(targets) + "\n")
-        return ["/usr/bin/tiddl", "file", batch_p, "download", "-q", "master", "-p", "/music"]
+        return ["/usr/bin/tiddl", "url", *targets, "download", "-q", "master", "-p", "/music"]
     else:
         if mode == "fav":
             rest = ["-t", targets[0]] if targets else []
