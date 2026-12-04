@@ -15,7 +15,7 @@ Por defecto, Android altera y remuestrea todo el audio antes de enviarlo a tus a
 ### Características principales
 
 - **Audio Bit-Perfect real:** Reproduce archivos FLAC locales sin remuestreo ni alteración digital, controlando directamente la ganancia por hardware del DAC USB.
-- **Descarga offline integrada (`tidal-dl`):** Permite vincular tu cuenta de TIDAL para descargar canciones, álbumes o playlists completas en máxima calidad FLAC dentro de `/sdcard/Music/Tidal`.
+- **Descarga offline integrada (`tidal-dl`):** Permite vincular tu cuenta de TIDAL para descargar canciones, álbumes o playlists completas en máxima calidad **Hi-Res FLAC (24-bit / 96 kHz)** dentro de `/sdcard/Music/Tidal`.
 - **Interfaz TUI OLED (`toff_ui.py`):** Muestra carátulas en la terminal, frecuencia de muestreo y profundidad de bits en tiempo real (`/proc/asound`), búsqueda instantánea (`/`), cola siguiente (`z`), modo aleatorio (`r`) y bucle (`A`).
 - **Letras sincronizadas estilo karaoke (`l`):** Lee archivos `.lrc` locales o letras incrustadas en el FLAC sin internet, y descarga letras automáticamente desde LRCLIB cuando hay conexión.
 - **Controles en notificaciones:** Pausa, cambia de canción o ajusta el volumen físico del DAC desde la barra de notificaciones mediante `Termux:API`.
@@ -48,6 +48,14 @@ Por defecto, Android altera y remuestrea todo el audio antes de enviarlo a tus a
    ~~~sh
    tidal-dl login
    ~~~
+   Al ejecutar el comando, se mostrará un enlace de autorización (`https://login.tidal.com/authorize?...`). Para completarlo correctamente:
+   - Copia el enlace y ábrelo en una **pestaña privada** de tu navegador (esto evita que Android abra la app oficial de TIDAL al redirigir).
+   - **Si usas Brave (importante):**
+     1. Antes de abrir el enlace, entra a `tidal.com` en esa pestaña privada, toca el **icono del león (Escudos de Brave)** junto a la barra de direcciones y verifica que los **Escudos estén activados**.
+     2. Abre **Controles avanzados** y activa **Bloquear scripts** (como los escudos son por sitio, `login.tidal.com` seguirá funcionando para iniciar sesión, mientras que `tidal.com` no borrará el parámetro `?code=...` ni consumirá el token al redirigir).
+   - Inicia sesión en TIDAL; cuando el navegador redirija a `https://tidal.com/android/login/auth?code=...`, toca la barra de direcciones y **copia la URL completa**.
+   - Pega esa URL en Termux donde dice `URL con ?code=... :` y presiona **Enter** hasta ver `[OK] Sesion Hi-Res PKCE ... guardada`.
+   - Por último, vuelve a Brave y desactiva **Bloquear scripts** en `tidal.com`.
 2. **Descarga tu música en FLAC a la carpeta local (`/sdcard/Music/Tidal`):**
    ~~~sh
    tidal-dl "https://tidal.com/browse/album/..."
@@ -82,7 +90,7 @@ By default, Android resamples and mixes all audio through `audioserver` before r
 ### Key Features
 
 - **True Bit-Perfect Output:** Plays local FLAC files via `mpd` + direct ALSA (`auto_resample "no"`, `auto_format "no"`) with hardware DAC gain control.
-- **Built-in Offline Downloader (`tidal-dl`):** Link your TIDAL account to download tracks, albums, or playlists in max FLAC quality to `/sdcard/Music/Tidal`.
+- **Built-in Offline Downloader (`tidal-dl`):** Link your TIDAL account to download tracks, albums, or playlists in max **Hi-Res FLAC (24-bit / 96 kHz)** quality to `/sdcard/Music/Tidal`.
 - **OLED Black/Red TUI (`toff_ui.py`):** Halfblock cover art, live `/proc/asound` sample-rate/bit-depth telemetry, instant search (`/`), queue view (`z`), shuffle (`r`), and loop (`A`).
 - **Karaoke Synced Lyrics (`l`):** Reads local `.lrc` or embedded FLAC lyrics offline, and auto-fetches/caches `.lrc` from LRCLIB when online.
 - **Android Notification Controls:** Playback buttons and hardware DAC volume steps via `Termux:API`.
@@ -115,6 +123,14 @@ By default, Android resamples and mixes all audio through `audioserver` before r
    ~~~sh
    tidal-dl login
    ~~~
+   Running this command generates an authorization URL (`https://login.tidal.com/authorize?...`). To complete the login:
+   - Copy the link and open it in a **Private Tab** in your browser (this prevents Android from intercepting the redirect with the official TIDAL app).
+   - **If using Brave (important):**
+     1. Before opening the auth link, visit `tidal.com` in that Private Tab, tap the **Brave Shields icon (lion)** next to the address bar, and make sure **Shields are ON**.
+     2. Open **Advanced controls** and enable **Block scripts** (Shields apply per site, so `login.tidal.com` will still let you sign in while `tidal.com` is prevented from stripping `?code=...` or consuming the code on redirect).
+   - Sign in to TIDAL; once redirected to `https://tidal.com/android/login/auth?code=...`, tap the address bar and **copy the full URL**.
+   - Paste that URL into Termux at the `URL con ?code=... :` prompt and press **Enter** until `[OK] Sesion Hi-Res PKCE ... guardada` is shown.
+   - Finally, switch back to Brave and turn off **Block scripts** on `tidal.com`.
 2. **Download FLAC music to `/sdcard/Music/Tidal`:**
    ~~~sh
    tidal-dl "https://tidal.com/browse/album/..."
