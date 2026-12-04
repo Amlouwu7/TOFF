@@ -15,8 +15,10 @@ def http_json(url, headers=None, timeout=12):
 def is_tiddl_v3():
     try:
         out = subprocess.check_output(["/usr/bin/tiddl", "--help"], stderr=subprocess.STDOUT, text=True)
-        cmds = re.findall(r"^\s+([a-zA-Z0-9_-]+)\s+", out, re.M)
-        return "download" not in cmds
+        cmds = re.findall(r"^[\s│┃|]*([a-zA-Z0-9_-]+)\s+", out, re.M)
+        if "download" in cmds:
+            return False
+        return "url" in cmds
     except Exception:
         return False
 
