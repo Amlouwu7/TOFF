@@ -69,7 +69,7 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
         File(alpineDir, "ncmpcpp").mkdirs()
         File(filesDir, "media").mkdirs()
 
-        val scripts = listOf("toff-entry.sh", "toff-daemon.sh", "tidal-dl.sh")
+        val scripts = listOf("toff-entry.sh", "toff-daemon.sh", "tidal-dl.sh", "toff-recap.sh")
         for (s in scripts) {
             val out = File(binDir, s)
             assets.open("scripts/$s").use { input ->
@@ -77,6 +77,10 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
             }
             out.setExecutable(true, false)
         }
+
+        val toffCmd = File(binDir, "TOFF")
+        toffCmd.writeText("#!/system/bin/sh\ncase \"\$1\" in\n  recap|RECAP|Recap) exec /system/bin/sh \"${binDir.absolutePath}/toff-recap.sh\" ;;\n  *) exec /system/bin/sh \"${binDir.absolutePath}/toff-entry.sh\" ;;\nesac\n")
+        toffCmd.setExecutable(true, false)
 
         val alpineFiles = listOf(
             "toff_ui.py",
@@ -122,6 +126,7 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
             "TIDAL-DL" to { showTidalDlDialog() },
             "LOGIN" to { launchTidalLogin() },
             "URL" to { openLastLoginUrl() },
+            "RECAP" to { session?.write("recap\n") },
             "ESC" to { session?.write("\u001b") },
             "CTRL" to {
                 ctrlActive = !ctrlActive
