@@ -369,7 +369,7 @@ def main():
 
             print(f"[*] Pistas activas: {len(active_resources)} | No disponibles en enlace original: {len(missing)}\n")
             url_idx = args.index("url")
-            dl_prefix = args[:url_idx] if url_idx > 0 else ["download", "-q", "max", "-p", "/music"]
+            dl_prefix = args[:url_idx] if url_idx > 0 else ["download", "-da", "allow", "-q", "max", "-p", "/music"]
             batch_size = 20
             total_batches = (len(active_resources) + batch_size - 1) // batch_size
             for b in range(total_batches):
@@ -413,7 +413,7 @@ def main():
         if ans in ("s", "si", "sí", "y", "yes"):
             if found["type"] == "tidal":
                 run_with_pty([
-                    "/usr/bin/tiddl", "download", "-q", "max", "-p", "/music",
+                    "/usr/bin/tiddl", "download", "-da", "allow", "-q", "max", "-p", "/music",
                     "url", f"track/{found['id']}"
                 ])
             else:

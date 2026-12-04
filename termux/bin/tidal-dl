@@ -25,16 +25,16 @@ case "$A1" in
     run login
     ;;
   fav)
-    run download -q max -p /music fav ${A2:+-t "$A2"}
+    run download -q max -da allow -p /music fav ${A2:+-t "$A2"}
     ;;
   download)
     run "$A1" "$A2" "$A3"
     ;;
   http*)
-    run download -q max -p /music url "$A1" ${A2:+"$A2"} ${A3:+"$A3"}
+    run download -q max -da allow -p /music url "$A1" ${A2:+"$A2"} ${A3:+"$A3"}
     ;;
   *)
-    run download -q max -p /music url "$A1" ${A2:+"$A2"} ${A3:+"$A3"}
+    run download -q max -da allow -p /music url "$A1" ${A2:+"$A2"} ${A3:+"$A3"}
     ;;
 esac
 '\'''
