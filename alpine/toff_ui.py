@@ -746,6 +746,8 @@ def main():
                         buf.append(f"{BG_SEL if iss else BG}{RED + '▶ ' if isp else '  '}{ncol}{num_s}{tcol}{lt}{BG_SEL if iss else BG}{pad}{GRAY}{du} \033[K\r\n")
                         hb.append((14 + idx, 1, cols, ("tr", vi, qi)))
                     else: buf.append(f"{BG}\033[K\r\n")
+            if buf:
+                buf[-1] = buf[-1].rstrip("\r\n")
             sys.stdout.write("".join(buf)); sys.stdout.flush()
             if not select.select([fd], [], [], 0.3)[0]: continue
             ch = os.read(fd, 32)

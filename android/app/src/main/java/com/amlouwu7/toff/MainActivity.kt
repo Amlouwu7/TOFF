@@ -53,7 +53,8 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
 
         terminalView = findViewById(R.id.terminal_view)
         terminalView.setTerminalViewClient(this)
-        terminalView.setTextSize((13 * resources.displayMetrics.density).toInt())
+        var textSizePx = (10.5f * resources.displayMetrics.density).toInt()
+        terminalView.setTextSize(textSizePx)
         terminalView.keepScreenOn = true
         terminalView.isFocusable = true
         terminalView.isFocusableInTouchMode = true
@@ -212,7 +213,11 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
     override fun onColorsChanged(session: TerminalSession) = terminalView.onScreenUpdated()
     override fun onTerminalCursorStateChange(state: Boolean) {}
     override fun getTerminalCursorStyle(): Int? = 0
-    override fun onScale(scale: Float): Float = scale
+    override fun onScale(scale: Float): Float {
+        val current = (10.5f * resources.displayMetrics.density * scale).toInt().coerceIn(18, 64)
+        terminalView.setTextSize(current)
+        return scale
+    }
     override fun onSingleTapUp(e: MotionEvent) {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.showSoftInput(terminalView, InputMethodManager.SHOW_IMPLICIT)
