@@ -100,7 +100,7 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
         val env = arrayOf(
             "TERM=xterm-256color",
             "HOME=${filesDir.absolutePath}",
-            "PATH=/system/bin:/system/xbin",
+            "PATH=/debug_ramdisk:/sbin:/product/bin:/apex/com.android.runtime/bin:/system/bin:/system/xbin",
             "TOFF_APP_DIR=${filesDir.absolutePath}"
         )
         val termSession = TerminalSession(

@@ -1,5 +1,6 @@
 #!/system/bin/sh
-export PATH="/system/bin:/system/xbin:$PATH"
+export PATH="/debug_ramdisk:/sbin:/product/bin:/system/bin:/system/xbin:$PATH"
+echo toff_alsa_lock > /sys/power/wake_lock 2>/dev/null || true
 mount --make-rprivate / 2>/dev/null || true
 
 APP_DIR="$1"
@@ -73,6 +74,7 @@ cleanup() {
   sleep 0.3
   pkill -9 -x mpd 2>/dev/null || true
   start audioserver 2>/dev/null || true
+  echo toff_alsa_lock > /sys/power/wake_unlock 2>/dev/null || true
   printf "Stopped\n" > "$MEDIA_HOST/status"
   touch "$MEDIA_HOST/upd"
 }

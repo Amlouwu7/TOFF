@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.os.PowerManager
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Build
@@ -15,6 +16,7 @@ import androidx.core.app.NotificationCompat
 import java.io.File
 
 class ToffPlaybackService : Service() {
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val channelId = "toff_playback"
@@ -28,6 +30,11 @@ class ToffPlaybackService : Service() {
     }
 
     override fun onCreate() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TOFF::AlsaPlaybackLock").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
         super.onCreate()
         createChannel()
         startForeground(notifId, buildNotification("TOFF Bit-Perfect", "Iniciando motor ALSA...", false))
@@ -99,6 +106,7 @@ class ToffPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        if (wakeLock?.isHeld == true) wakeLock?.release()
         handler.removeCallbacks(watcher)
         super.onDestroy()
     }
