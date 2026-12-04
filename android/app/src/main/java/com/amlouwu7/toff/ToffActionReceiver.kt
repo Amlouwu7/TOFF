@@ -15,14 +15,17 @@ class ToffActionReceiver : BroadcastReceiver() {
             "PREV" -> "previous"
             "PAUSE" -> "pause 1"
             "PLAY" -> "pause 0"
+            "TOGGLE" -> "pause"
             "NEXT" -> "next"
             else -> return
         }
         Thread {
             try {
                 Socket("127.0.0.1", 6600).use { s ->
+                    s.soTimeout = 1500
                     s.getInputStream().read(ByteArray(128))
                     s.getOutputStream().write("$cmd\nclose\n".toByteArray())
+                    s.getOutputStream().flush()
                 }
             } catch (_: Exception) {}
         }.start()

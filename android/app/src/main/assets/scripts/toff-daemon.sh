@@ -33,7 +33,8 @@ mkdir -p "$R/dev/pts" "$R/dev/snd"
 is_mnt "$R/dev/pts" || mount -o bind /dev/pts "$R/dev/pts"
 [ -e "$R/dev/ptmx" ] || ln -sf pts/ptmx "$R/dev/ptmx"
 is_mnt "$R/dev/snd" || mount -o bind /dev/snd "$R/dev/snd"
-is_mnt "$R/tmp/termux_tmp/tidal_media" || mount -o bind "$MEDIA_HOST" "$R/tmp/termux_tmp/tidal_media"
+umount -l "$R/tmp/termux_tmp/tidal_media" 2>/dev/null || true
+mount -o bind "$MEDIA_HOST" "$R/tmp/termux_tmp/tidal_media"
 is_mnt "$R/music" || mount -o bind /data/media/0/Music/Tidal "$R/music"
 
 sed -i -E "s/device \"hw:[0-9]+,0\"/device \"hw:${DAC},0\"/; s/mixer_device \"hw:[0-9]+\"/mixer_device \"hw:${DAC}\"/" "$R/home/user/.config/mpd/mpd.conf" 2>/dev/null
