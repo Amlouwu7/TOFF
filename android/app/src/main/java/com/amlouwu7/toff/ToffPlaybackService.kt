@@ -15,6 +15,8 @@ import java.io.File
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.Locale
 
 class ToffPlaybackService : Service() {
@@ -24,7 +26,6 @@ class ToffPlaybackService : Service() {
     private val notifId = 1301
 
     @Volatile private var running = false
-    @Volatile private var atmosStatusMsg: String? = null
     private var lastKey = ""
     private var cachedFile = ""
     private var cachedArt: Bitmap? = null
@@ -38,6 +39,7 @@ class ToffPlaybackService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+        Ac4StreamServer.start(this)
         mediaSession = MediaSessionCompat(this, "TOFF").apply {
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() = sendMpdCmd("pause 0")
@@ -66,17 +68,7 @@ class ToffPlaybackService : Service() {
         )
         running = true
         Thread({ pollLoop() }, "TOFF-MpdPoller").start()
-        Thread({
-            try {
-                Thread.sleep(2000)
-                while (running) {
-                    Ac4Converter.convertLibraryAc4ToFlac(this) { msg ->
-                        atmosStatusMsg = msg
-                    }
-                    Thread.sleep(10_000)
-                }
-            } catch (_: Exception) {}
-        }, "TOFF-Ac4Watcher").start()
+        Thread({ queueBridgeLoop() }, "TOFF-M4aBridge").start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
@@ -115,6 +107,133 @@ class ToffPlaybackService : Service() {
             if (b != '\r'.code) baos.write(b)
         }
         return baos.toString("UTF-8")
+    }
+
+    private fun queueBridgeLoop() {
+        while (running) {
+            try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress("127.0.0.1", 6600), 1500)
+                    s.soTimeout = 0
+                    val ins = s.getInputStream()
+                    val outs = s.getOutputStream()
+                    readLine(ins) ?: return@use
+
+                    while (running) {
+                        redirectM4aInQueue(ins, outs)
+                        outs.write("idle playlist player\n".toByteArray())
+                        outs.flush()
+                        var woke = false
+                        while (true) {
+                            val ln = readLine(ins) ?: break
+                            woke = true
+                            if (ln == "OK" || ln.startsWith("ACK")) break
+                        }
+                        if (!woke) break
+                    }
+                }
+            } catch (_: Exception) {
+                try { Thread.sleep(600) } catch (_: InterruptedException) { break }
+            }
+        }
+    }
+
+    private fun escMpd(s: String): String =
+        s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
+
+    private fun redirectM4aInQueue(ins: InputStream, outs: java.io.OutputStream) {
+        outs.write("command_list_begin\nstatus\nplaylistinfo\ncommand_list_end\n".toByteArray())
+        outs.flush()
+
+        var state = "stop"
+        var errorMsg = ""
+        var currentPos = -1
+        data class QItem(val file: String, val pos: Int, val id: Int)
+        val m4aItems = ArrayList<QItem>()
+
+        var curFile: String? = null
+        var curPos = -1
+        var curId = -1
+
+        while (true) {
+            val ln = readLine(ins) ?: break
+            if (ln == "OK" || ln.startsWith("ACK")) break
+            val idx = ln.indexOf(": ")
+            if (idx <= 0) continue
+            val k = ln.substring(0, idx)
+            val v = ln.substring(idx + 2)
+            when (k) {
+                "state" -> state = v
+                "error" -> errorMsg = v
+                "song" -> currentPos = v.toIntOrNull() ?: -1
+                "file" -> {
+                    if (curFile != null && curFile.endsWith(".m4a", ignoreCase = true) && !curFile.startsWith("http://")) {
+                        m4aItems.add(QItem(curFile, curPos, curId))
+                    }
+                    curFile = v
+                    curPos = -1
+                    curId = -1
+                }
+                "Pos" -> curPos = v.toIntOrNull() ?: -1
+                "Id" -> curId = v.toIntOrNull() ?: -1
+            }
+        }
+        if (curFile != null && curFile.endsWith(".m4a", ignoreCase = true) && !curFile.startsWith("http://")) {
+            m4aItems.add(QItem(curFile, curPos, curId))
+        }
+
+        if (m4aItems.isEmpty()) return
+
+        var needResumePos = -1
+        val validItems = ArrayList<QItem>()
+        val cmdBuf = StringBuilder("command_list_begin\n")
+        for (item in m4aItems) {
+            if (item.pos < 0 || item.id < 0) continue
+            validItems.add(item)
+            val enc = URLEncoder.encode(item.file, "UTF-8")
+            val streamUrl = "http://127.0.0.1:${Ac4StreamServer.PORT}/ac4?f=$enc"
+            cmdBuf.append("addid \"$streamUrl\" ${item.pos}\n")
+            cmdBuf.append("deleteid ${item.id}\n")
+            if (item.pos == currentPos || (state == "stop" && errorMsg.contains(".m4a", ignoreCase = true))) {
+                needResumePos = item.pos
+            }
+        }
+        if (needResumePos >= 0) {
+            cmdBuf.append("clearerror\n")
+            cmdBuf.append("play $needResumePos\n")
+        }
+        cmdBuf.append("command_list_end\n")
+
+        outs.write(cmdBuf.toString().toByteArray(Charsets.UTF_8))
+        outs.flush()
+        val addedIds = ArrayList<Int>()
+        while (true) {
+            val ln = readLine(ins) ?: break
+            if (ln == "OK" || ln.startsWith("ACK")) break
+            if (ln.startsWith("Id: ")) {
+                ln.substring(4).trim().toIntOrNull()?.let { addedIds.add(it) }
+            }
+        }
+
+        if (addedIds.isNotEmpty() && addedIds.size == validItems.size) {
+            val tagBuf = StringBuilder("command_list_begin\n")
+            for (i in validItems.indices) {
+                val newId = addedIds[i]
+                val meta = Ac4StreamServer.getMetadata(this, validItems[i].file)
+                tagBuf.append("addtagid $newId Title \"${escMpd(meta.title)}\"\n")
+                tagBuf.append("addtagid $newId Artist \"${escMpd(meta.artist)}\"\n")
+                if (meta.album.isNotEmpty()) {
+                    tagBuf.append("addtagid $newId Album \"${escMpd(meta.album)}\"\n")
+                }
+            }
+            tagBuf.append("command_list_end\n")
+            outs.write(tagBuf.toString().toByteArray(Charsets.UTF_8))
+            outs.flush()
+            while (true) {
+                val ln = readLine(ins) ?: break
+                if (ln == "OK" || ln.startsWith("ACK")) break
+            }
+        }
     }
 
     private fun queryMpdInfo(): Map<String, String>? {
@@ -226,13 +345,19 @@ class ToffPlaybackService : Service() {
         }
     }
 
-    private fun resolveCoverArt(relFile: String): Bitmap? {
+    private fun resolveCoverArt(relFile: String, isAtmosStream: Boolean): Bitmap? {
         if (relFile.isEmpty()) return null
-        fetchMpdArtBytes("readpicture", relFile)?.let { bytes ->
-            decodeScaledBitmap(bytes, null, 256)?.let { return it }
-        }
-        fetchMpdArtBytes("albumart", relFile)?.let { bytes ->
-            decodeScaledBitmap(bytes, null, 256)?.let { return it }
+        if (isAtmosStream) {
+            Ac4StreamServer.extractEmbeddedArt(this, relFile)?.let { bytes ->
+                decodeScaledBitmap(bytes, null, 256)?.let { return it }
+            }
+        } else {
+            fetchMpdArtBytes("readpicture", relFile)?.let { bytes ->
+                decodeScaledBitmap(bytes, null, 256)?.let { return it }
+            }
+            fetchMpdArtBytes("albumart", relFile)?.let { bytes ->
+                decodeScaledBitmap(bytes, null, 256)?.let { return it }
+            }
         }
         val musicRoot = File("/sdcard/Music/Tidal")
         val trackFile = File(musicRoot, relFile)
@@ -254,16 +379,29 @@ class ToffPlaybackService : Service() {
         return null
     }
 
-    private fun formatAudioBadge(audioRaw: String): String {
+    private fun extractAtmosRelPath(mpdFile: String): String? {
+        val prefix = "http://127.0.0.1:${Ac4StreamServer.PORT}/ac4?f="
+        if (!mpdFile.startsWith(prefix)) return null
+        return try {
+            URLDecoder.decode(mpdFile.substring(prefix.length).substringBefore("&"), "UTF-8")
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun formatAudioBadge(audioRaw: String, isAtmos: Boolean): String {
         val parts = audioRaw.split(":")
-        if (parts.size < 2) return "Bit-Perfect ALSA"
-        val rate = parts[0].toIntOrNull() ?: 0
-        val bits = parts[1].toIntOrNull() ?: 0
-        val bStr = if (bits > 0) "${bits}-bit" else "FLAC"
+        val rate = parts.getOrNull(0)?.toIntOrNull() ?: 0
+        val bits = parts.getOrNull(1)?.toIntOrNull() ?: 0
         val rStr = if (rate > 0) {
             val khz = rate / 1000.0
             if (khz % 1.0 == 0.0) "${khz.toInt()} kHz" else "${khz} kHz"
         } else ""
+        if (isAtmos) {
+            return if (rStr.isNotEmpty()) "Dolby Atmos • $rStr • ALSA" else "Dolby Atmos • ALSA"
+        }
+        if (parts.size < 2) return "Bit-Perfect ALSA"
+        val bStr = if (bits > 0) "${bits}-bit" else "FLAC"
         return if (rStr.isNotEmpty()) "$bStr • $rStr • ALSA" else "$bStr • ALSA"
     }
 
@@ -274,31 +412,46 @@ class ToffPlaybackService : Service() {
                 val info = queryMpdInfo()
                 if (info != null) {
                     val state = info["state"] ?: "stop"
-                    val relFile = info["file"] ?: ""
-                    val title = info["Title"]?.takeIf { it.isNotBlank() }
-                        ?: File(relFile).nameWithoutExtension.takeIf { it.isNotBlank() }
+                    val rawFile = info["file"] ?: ""
+                    val atmosRel = extractAtmosRelPath(rawFile)
+                    val isAtmos = (atmosRel != null)
+                    val effectiveRel = atmosRel ?: rawFile
+
+                    val atmosMeta = if (atmosRel != null) {
+                        Ac4StreamServer.getMetadata(this, atmosRel)
+                    } else null
+
+                    val title = atmosMeta?.title
+                        ?: info["Title"]?.takeIf { it.isNotBlank() }
+                        ?: File(effectiveRel).nameWithoutExtension.takeIf { it.isNotBlank() }
                         ?: "TOFF Bit-Perfect"
-                    val artist = info["Artist"]?.takeIf { it.isNotBlank() } ?: "TOFF"
-                    val album = info["Album"]?.takeIf { it.isNotBlank() } ?: ""
-                    val badge = formatAudioBadge(info["audio"] ?: "")
+                    val artist = atmosMeta?.artist
+                        ?: info["Artist"]?.takeIf { it.isNotBlank() }
+                        ?: "TOFF"
+                    val album = atmosMeta?.album
+                        ?: info["Album"]?.takeIf { it.isNotBlank() }
+                        ?: ""
+
+                    val badge = formatAudioBadge(info["audio"] ?: "", isAtmos)
                     val baseSub = if (album.isNotEmpty()) "$artist • $album" else artist
                     val sub = "$baseSub | $badge"
 
                     val durSec = info["duration"]?.toDoubleOrNull()
                         ?: info["Time"]?.toDoubleOrNull()
                         ?: 0.0
-                    val durationMs = (durSec * 1000.0).toLong().coerceAtLeast(0L)
+                    val mpdDurMs = (durSec * 1000.0).toLong().coerceAtLeast(0L)
+                    val durationMs = if (mpdDurMs > 0L) mpdDurMs else (atmosMeta?.durationMs ?: 0L)
 
                     val elapsedSec = info["elapsed"]?.toDoubleOrNull()
                         ?: info["time"]?.substringBefore(":")?.toDoubleOrNull()
                         ?: 0.0
                     val elapsedMs = (elapsedSec * 1000.0).toLong().coerceAtLeast(0L)
 
-                    if (relFile != cachedFile) {
-                        cachedFile = relFile
-                        cachedArt = resolveCoverArt(relFile)
-                    } else if (cachedArt == null && relFile.isNotEmpty()) {
-                        cachedArt = resolveCoverArt(relFile)
+                    if (effectiveRel != cachedFile) {
+                        cachedFile = effectiveRel
+                        cachedArt = resolveCoverArt(effectiveRel, isAtmos)
+                    } else if (cachedArt == null && effectiveRel.isNotEmpty()) {
+                        cachedArt = resolveCoverArt(effectiveRel, isAtmos)
                     }
 
                     val displayTitle = when (state) {
@@ -306,12 +459,7 @@ class ToffPlaybackService : Service() {
                         "pause" -> "$title (Pausa)"
                         else -> "TOFF Detenido"
                     }
-                    val convNote = atmosStatusMsg
-                    val displaySub = when {
-                        convNote != null -> convNote
-                        state == "stop" -> "Listo para reproducir"
-                        else -> sub
-                    }
+                    val displaySub = if (state == "stop") "Listo para reproducir" else sub
 
                     val now = SystemClock.elapsedRealtime()
                     val expectedElapsed = if (state == "play" && lastSyncElapsedMs >= 0L) {
@@ -321,7 +469,7 @@ class ToffPlaybackService : Service() {
                     }
                     val drifted = state != "stop" && (lastSyncElapsedMs < 0L || kotlin.math.abs(elapsedMs - expectedElapsed) > 1500L)
 
-                    val key = "$state|$relFile|$displayTitle|$displaySub|$durationMs|${cachedArt != null}"
+                    val key = "$state|$effectiveRel|$displayTitle|$displaySub|$durationMs|${cachedArt != null}"
                     if (key != lastKey || drifted) {
                         lastKey = key
                         lastSyncElapsedMs = elapsedMs
@@ -458,6 +606,7 @@ class ToffPlaybackService : Service() {
 
     override fun onDestroy() {
         running = false
+        Ac4StreamServer.stop()
         cleanupAlsaEngine()
         if (::mediaSession.isInitialized) {
             mediaSession.isActive = false
