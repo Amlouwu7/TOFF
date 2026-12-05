@@ -1,11 +1,11 @@
 package com.amlouwu7.toff
 
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
-import android.os.Build
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -151,11 +151,49 @@ object Ac4StreamServer {
         return baos.toString("UTF-8")
     }
 
-    private fun toStereo16Pcm(raw: ByteArray, inChannels: Int): ByteArray {
-        if (inChannels == 2) return raw
-        val totalSamples = raw.size / 2
+    private fun normalizeTo16BitPcm(raw: ByteArray, pcmEncoding: Int): ByteArray {
+        return when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                val samples = raw.size / 4
+                val inBuf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                val outBuf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
+                for (i in 0 until samples) {
+                    val f = inBuf.getFloat(i * 4).coerceIn(-1.0f, 1.0f)
+                    outBuf.putShort((f * 32767.0f).toInt().toShort())
+                }
+                outBuf.array()
+            }
+            AudioFormat.ENCODING_PCM_32BIT -> {
+                val samples = raw.size / 4
+                val inBuf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                val outBuf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
+                for (i in 0 until samples) {
+                    val v = inBuf.getInt(i * 4) shr 16
+                    outBuf.putShort(v.coerceIn(-32768, 32767).toShort())
+                }
+                outBuf.array()
+            }
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                val samples = raw.size / 3
+                val outBuf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
+                for (i in 0 until samples) {
+                    val b1 = raw[i * 3 + 1].toInt() and 0xFF
+                    val b2 = raw[i * 3 + 2].toInt()
+                    val s = ((b2 shl 8) or b1).toShort()
+                    outBuf.putShort(s)
+                }
+                outBuf.array()
+            }
+            else -> raw
+        }
+    }
+
+    private fun toStereo16Pcm(raw: ByteArray, inChannels: Int, pcmEncoding: Int): ByteArray {
+        val pcm16 = normalizeTo16BitPcm(raw, pcmEncoding)
+        if (inChannels == 2) return pcm16
+        val totalSamples = pcm16.size / 2
         if (totalSamples == 0) return ByteArray(0)
-        val inBuf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+        val inBuf = ByteBuffer.wrap(pcm16).order(ByteOrder.LITTLE_ENDIAN)
         if (inChannels <= 1) {
             val outBuf = ByteBuffer.allocate(totalSamples * 4).order(ByteOrder.LITTLE_ENDIAN)
             for (i in 0 until totalSamples) {
@@ -182,6 +220,140 @@ object Ac4StreamServer {
             outBuf.putShort(outR)
         }
         return outBuf.array()
+    }
+
+    private fun openAc4Decoder(trackFormat: MediaFormat): MediaCodec {
+        val codec = MediaCodec.createDecoderByType("audio/ac4")
+        codec.configure(trackFormat, null, null, 0)
+        codec.start()
+        return codec
+    }
+
+    private fun queueSample(
+        codec: MediaCodec,
+        inIdx: Int,
+        extractor: MediaExtractor,
+        wrapSyncHeader: Boolean
+    ): Int {
+        val inBuf = codec.getInputBuffer(inIdx) ?: return -1
+        inBuf.clear()
+        val pts = extractor.sampleTime
+        if (!wrapSyncHeader) {
+            val sampleSize = extractor.readSampleData(inBuf, 0)
+            if (sampleSize < 0) {
+                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                return -1
+            }
+            codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+            extractor.advance()
+            return sampleSize
+        } else {
+            val sampleSize = extractor.readSampleData(inBuf, 7)
+            if (sampleSize < 0) {
+                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                return -1
+            }
+            if (sampleSize < 0xFFFF) {
+                inBuf.position(3)
+                inBuf.put(0xAC.toByte())
+                inBuf.put(0x40.toByte())
+                inBuf.put(((sampleSize shr 8) and 0xFF).toByte())
+                inBuf.put((sampleSize and 0xFF).toByte())
+                codec.queueInputBuffer(inIdx, 3, sampleSize + 4, pts, 0)
+            } else {
+                inBuf.position(0)
+                inBuf.put(0xAC.toByte())
+                inBuf.put(0x40.toByte())
+                inBuf.put(0xFF.toByte())
+                inBuf.put(0xFF.toByte())
+                inBuf.put(((sampleSize shr 16) and 0xFF).toByte())
+                inBuf.put(((sampleSize shr 8) and 0xFF).toByte())
+                inBuf.put((sampleSize and 0xFF).toByte())
+                codec.queueInputBuffer(inIdx, 0, sampleSize + 7, pts, 0)
+            }
+            extractor.advance()
+            return sampleSize
+        }
+    }
+
+    private fun runDebugProbe(context: Context, relPath: String): String {
+        val sb = StringBuilder()
+        var tempCopy: File? = null
+        val m4aFile = resolveReadableFile(context, relPath) { tempCopy = it }
+        if (m4aFile == null || !m4aFile.exists()) {
+            return "File not found: $relPath\n"
+        }
+        try {
+            for (wrapSync in listOf(false, true)) {
+                sb.append("=== MODE wrapSync=$wrapSync ===\n")
+                val extractor = MediaExtractor()
+                var codec: MediaCodec? = null
+                try {
+                    extractor.setDataSource(m4aFile.absolutePath)
+                    var track = -1
+                    var fmt: MediaFormat? = null
+                    for (i in 0 until extractor.trackCount) {
+                        val f = extractor.getTrackFormat(i)
+                        if ((f.getString(MediaFormat.KEY_MIME) ?: "").equals("audio/ac4", true)) {
+                            track = i
+                            fmt = f
+                            break
+                        }
+                    }
+                    if (track < 0 || fmt == null) {
+                        sb.append("No audio/ac4 track\n")
+                        break
+                    }
+                    extractor.selectTrack(track)
+                    sb.append("InputFormat: $fmt\n")
+                    codec = openAc4Decoder(fmt)
+                    sb.append("CodecName: ${codec.name}\n")
+
+                    val info = MediaCodec.BufferInfo()
+                    var fed = 0
+                    var outCount = 0
+                    var outBytes = 0
+                    var nonZero = 0
+                    var eos = false
+                    val deadline = System.currentTimeMillis() + 2500L
+
+                    while (!eos && fed < 40 && System.currentTimeMillis() < deadline) {
+                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val sz = queueSample(codec, inIdx, extractor, wrapSync)
+                            if (sz < 0) eos = true else fed++
+                        }
+                        val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                        if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            sb.append("OutputFormat: ${codec.outputFormat}\n")
+                        } else if (outIdx >= 0) {
+                            outCount++
+                            val ob = codec.getOutputBuffer(outIdx)
+                            if (ob != null && info.size > 0) {
+                                ob.position(info.offset)
+                                ob.limit(info.offset + info.size)
+                                val arr = ByteArray(info.size)
+                                ob.get(arr)
+                                outBytes += arr.size
+                                for (b in arr) if (b != 0.toByte()) nonZero++
+                            }
+                            codec.releaseOutputBuffer(outIdx, false)
+                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) eos = true
+                        }
+                    }
+                    sb.append("fed=$fed outBuffers=$outCount outBytes=$outBytes nonZero=$nonZero\n")
+                } catch (e: Throwable) {
+                    sb.append("Exception: ${e.javaClass.name}: ${e.message}\n")
+                } finally {
+                    try { codec?.stop() } catch (_: Exception) {}
+                    try { codec?.release() } catch (_: Exception) {}
+                    try { extractor.release() } catch (_: Exception) {}
+                }
+            }
+        } finally {
+            tempCopy?.delete()
+        }
+        return sb.toString()
     }
 
     private fun handleClient(context: Context, socket: Socket) {
@@ -217,6 +389,15 @@ object Ac4StreamServer {
             }
             val encodedPath = uri.substring(qIdx + 3).substringBefore("&")
             val relPath = URLDecoder.decode(encodedPath, "UTF-8")
+
+            if (uri.startsWith("/debug")) {
+                val report = runDebugProbe(context, relPath).toByteArray(Charsets.UTF_8)
+                out.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${report.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                out.write(report)
+                out.flush()
+                return
+            }
+
             val m4aFile = resolveReadableFile(context, relPath) { tempCopy = it }
             if (m4aFile == null || !m4aFile.exists()) {
                 out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
@@ -243,15 +424,13 @@ object Ac4StreamServer {
             }
 
             extractor.selectTrack(audioTrack)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                trackFormat.setInteger(MediaFormat.KEY_MAX_OUTPUT_CHANNEL_COUNT, 2)
-            }
             var sampleRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else 48000
             var decoderChannels = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                 trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             } else 2
+            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
             val outChannels = 2
             val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
                 trackFormat.getLong(MediaFormat.KEY_DURATION)
@@ -285,6 +464,7 @@ object Ac4StreamServer {
             out.write(respHeaders.toString().toByteArray(Charsets.UTF_8))
 
             var bytesSent = 0L
+            var decodedPcmBytes = 0L
             if (safeRangeStart < 44L) {
                 val wavHdr = buildWavHeader(estPcmBytes, sampleRate, outChannels, 16)
                 val off = safeRangeStart.toInt()
@@ -294,32 +474,25 @@ object Ac4StreamServer {
             }
 
             val pcmSkipBytes = (safeRangeStart - 44L).coerceAtLeast(0L)
-            if (pcmSkipBytes > 0L) {
-                val seekUs = (pcmSkipBytes * 1_000_000L) / bytesPerSec
+            val seekUs = if (pcmSkipBytes > 0L) (pcmSkipBytes * 1_000_000L) / bytesPerSec else 0L
+            if (seekUs > 0L) {
                 extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             }
 
-            codec = MediaCodec.createDecoderByType("audio/ac4")
-            codec.configure(trackFormat, null, null, 0)
-            codec.start()
-
+            codec = openAc4Decoder(trackFormat)
             val info = MediaCodec.BufferInfo()
             var sawInputEos = false
             var sawOutputEos = false
+            var wrapSync = false
+            var packetsFed = 0
+            var triedSyncFallback = false
 
             while (!sawOutputEos && running && bytesSent < contentLength) {
                 if (!sawInputEos) {
                     val inIdx = codec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx) ?: continue
-                        val sampleSize = extractor.readSampleData(inBuf, 0)
-                        if (sampleSize < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            sawInputEos = true
-                        } else {
-                            codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                            extractor.advance()
-                        }
+                        val sz = queueSample(codec, inIdx, extractor, wrapSync)
+                        if (sz < 0) sawInputEos = true else packetsFed++
                     }
                 }
 
@@ -333,6 +506,9 @@ object Ac4StreamServer {
                         if (ofmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                             decoderChannels = ofmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                         }
+                        if (ofmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            pcmEncoding = ofmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        }
                     }
                     outIdx >= 0 -> {
                         val outBuf = codec.getOutputBuffer(outIdx)
@@ -341,12 +517,13 @@ object Ac4StreamServer {
                             outBuf.limit(info.offset + info.size)
                             val rawChunk = ByteArray(info.size)
                             outBuf.get(rawChunk)
-                            val stereoChunk = toStereo16Pcm(rawChunk, decoderChannels)
+                            val stereoChunk = toStereo16Pcm(rawChunk, decoderChannels, pcmEncoding)
                             val remaining = (contentLength - bytesSent).toInt()
                             val toWrite = minOf(stereoChunk.size, remaining)
                             if (toWrite > 0) {
                                 out.write(stereoChunk, 0, toWrite)
                                 bytesSent += toWrite
+                                decodedPcmBytes += toWrite
                             }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
@@ -355,9 +532,22 @@ object Ac4StreamServer {
                         }
                     }
                 }
+
+                // Si tras 16 paquetes crudos no hay salida PCM, reintenta con cabecera 0xAC40
+                if (!triedSyncFallback && decodedPcmBytes == 0L && (packetsFed >= 16 || sawOutputEos)) {
+                    triedSyncFallback = true
+                    wrapSync = true
+                    sawInputEos = false
+                    sawOutputEos = false
+                    packetsFed = 0
+                    try { codec.stop() } catch (_: Exception) {}
+                    try { codec.release() } catch (_: Exception) {}
+                    extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    codec = openAc4Decoder(trackFormat)
+                }
             }
 
-            if (bytesSent < contentLength && running) {
+            if (decodedPcmBytes > 0L && bytesSent < contentLength && running) {
                 val pad = ByteArray(4096)
                 while (bytesSent < contentLength) {
                     val step = minOf(pad.size.toLong(), contentLength - bytesSent).toInt()
