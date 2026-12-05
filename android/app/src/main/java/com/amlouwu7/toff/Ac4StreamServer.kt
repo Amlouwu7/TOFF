@@ -163,7 +163,7 @@ object Ac4StreamServer {
                 }
                 outBuf.array()
             }
-            AudioFormat.ENCODING_PCM_32BIT -> {
+            22 -> {
                 val samples = raw.size / 4
                 val inBuf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
                 val outBuf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -173,7 +173,7 @@ object Ac4StreamServer {
                 }
                 outBuf.array()
             }
-            AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+            21 -> {
                 val samples = raw.size / 3
                 val outBuf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
                 for (i in 0 until samples) {
@@ -335,7 +335,7 @@ object Ac4StreamServer {
                                 val arr = ByteArray(info.size)
                                 ob.get(arr)
                                 outBytes += arr.size
-                                for (b in arr) if (b != 0.toByte()) nonZero++
+                                for (b in arr) if (b.toInt() != 0) nonZero++
                             }
                             codec.releaseOutputBuffer(outIdx, false)
                             if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) eos = true
