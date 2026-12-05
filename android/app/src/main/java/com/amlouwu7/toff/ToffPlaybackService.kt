@@ -15,6 +15,7 @@ import java.io.File
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Locale
 
 class ToffPlaybackService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
@@ -23,9 +24,12 @@ class ToffPlaybackService : Service() {
     private val notifId = 1301
 
     @Volatile private var running = false
+    @Volatile private var atmosStatusMsg: String? = null
     private var lastKey = ""
     private var cachedFile = ""
     private var cachedArt: Bitmap? = null
+    private var lastSyncElapsedMs = -1L
+    private var lastSyncWallMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -41,6 +45,12 @@ class ToffPlaybackService : Service() {
                 override fun onSkipToNext() = sendMpdCmd("next")
                 override fun onSkipToPrevious() = sendMpdCmd("previous")
                 override fun onStop() = sendMpdCmd("stop")
+                override fun onSeekTo(pos: Long) {
+                    val sec = pos.coerceAtLeast(0L) / 1000.0
+                    lastSyncElapsedMs = pos.coerceAtLeast(0L)
+                    lastSyncWallMs = SystemClock.elapsedRealtime()
+                    sendMpdCmd(String.format(Locale.US, "seekcur %.3f", sec))
+                }
             })
             isActive = true
         }
@@ -51,11 +61,22 @@ class ToffPlaybackService : Service() {
         ServiceCompat.startForeground(
             this,
             notifId,
-            buildNotification("TOFF Bit-Perfect", "Iniciando motor ALSA...", "", false, null),
+            buildNotification("TOFF Bit-Perfect", "Iniciando motor ALSA...", "", "stop", 0L, 0L, null),
             fgType
         )
         running = true
         Thread({ pollLoop() }, "TOFF-MpdPoller").start()
+        Thread({
+            try {
+                Thread.sleep(2000)
+                while (running) {
+                    Ac4Converter.convertLibraryAc4ToFlac(this) { msg ->
+                        atmosStatusMsg = msg
+                    }
+                    Thread.sleep(10_000)
+                }
+            } catch (_: Exception) {}
+        }, "TOFF-Ac4Watcher").start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
@@ -152,8 +173,8 @@ class ToffPlaybackService : Service() {
                         readTotal += r
                     }
                     outBuf.write(chunk, 0, readTotal)
-                    readLine(ins) // newline tras binario
-                    readLine(ins) // OK
+                    readLine(ins)
+                    readLine(ins)
                     offset += readTotal
                     if (readTotal < binSize) break
                 }
@@ -207,16 +228,17 @@ class ToffPlaybackService : Service() {
 
     private fun resolveCoverArt(relFile: String): Bitmap? {
         if (relFile.isEmpty()) return null
-        // 1. Carátula incrustada en FLAC/MP3 o carpeta vía MPD
-        val emb = fetchMpdArtBytes("readpicture", relFile) ?: fetchMpdArtBytes("albumart", relFile)
-        decodeScaledBitmap(emb, null, 256)?.let { return it }
-
-        // 2. Carátula descargada por toff_ui.py en /sdcard/Music/Tidal
-        val musicRoot = File("/storage/emulated/0/Music/Tidal")
+        fetchMpdArtBytes("readpicture", relFile)?.let { bytes ->
+            decodeScaledBitmap(bytes, null, 256)?.let { return it }
+        }
+        fetchMpdArtBytes("albumart", relFile)?.let { bytes ->
+            decodeScaledBitmap(bytes, null, 256)?.let { return it }
+        }
+        val musicRoot = File("/sdcard/Music/Tidal")
         val trackFile = File(musicRoot, relFile)
-        val baseName = trackFile.nameWithoutExtension
         val parentDir = trackFile.parentFile
-        val candidates = mutableListOf<File>()
+        val baseName = trackFile.nameWithoutExtension
+        val candidates = ArrayList<File>()
         if (parentDir != null) {
             candidates.add(File(parentDir, "$baseName.jpg"))
             if (parentDir.absolutePath != musicRoot.absolutePath) {
@@ -262,6 +284,16 @@ class ToffPlaybackService : Service() {
                     val baseSub = if (album.isNotEmpty()) "$artist • $album" else artist
                     val sub = "$baseSub | $badge"
 
+                    val durSec = info["duration"]?.toDoubleOrNull()
+                        ?: info["Time"]?.toDoubleOrNull()
+                        ?: 0.0
+                    val durationMs = (durSec * 1000.0).toLong().coerceAtLeast(0L)
+
+                    val elapsedSec = info["elapsed"]?.toDoubleOrNull()
+                        ?: info["time"]?.substringBefore(":")?.toDoubleOrNull()
+                        ?: 0.0
+                    val elapsedMs = (elapsedSec * 1000.0).toLong().coerceAtLeast(0L)
+
                     if (relFile != cachedFile) {
                         cachedFile = relFile
                         cachedArt = resolveCoverArt(relFile)
@@ -269,17 +301,35 @@ class ToffPlaybackService : Service() {
                         cachedArt = resolveCoverArt(relFile)
                     }
 
-                    val playing = (state == "play")
                     val displayTitle = when (state) {
                         "play" -> title
                         "pause" -> "$title (Pausa)"
                         else -> "TOFF Detenido"
                     }
-                    val displaySub = if (state == "stop") "Listo para reproducir" else sub
-                    val key = "$state|$relFile|$displayTitle|$displaySub|${cachedArt != null}"
-                    if (key != lastKey) {
+                    val convNote = atmosStatusMsg
+                    val displaySub = when {
+                        convNote != null -> convNote
+                        state == "stop" -> "Listo para reproducir"
+                        else -> sub
+                    }
+
+                    val now = SystemClock.elapsedRealtime()
+                    val expectedElapsed = if (state == "play" && lastSyncElapsedMs >= 0L) {
+                        lastSyncElapsedMs + (now - lastSyncWallMs)
+                    } else {
+                        lastSyncElapsedMs
+                    }
+                    val drifted = state != "stop" && (lastSyncElapsedMs < 0L || kotlin.math.abs(elapsedMs - expectedElapsed) > 1500L)
+
+                    val key = "$state|$relFile|$displayTitle|$displaySub|$durationMs|${cachedArt != null}"
+                    if (key != lastKey || drifted) {
                         lastKey = key
-                        nm.notify(notifId, buildNotification(displayTitle, displaySub, album, playing, cachedArt))
+                        lastSyncElapsedMs = elapsedMs
+                        lastSyncWallMs = now
+                        nm.notify(
+                            notifId,
+                            buildNotification(displayTitle, displaySub, album, state, durationMs, elapsedMs, cachedArt)
+                        )
                     }
                 }
             } catch (_: Exception) {}
@@ -291,28 +341,48 @@ class ToffPlaybackService : Service() {
         }
     }
 
-    private fun updateMediaSession(title: String, sub: String, album: String, playing: Boolean, art: Bitmap?) {
+    private fun updateMediaSession(
+        title: String,
+        sub: String,
+        album: String,
+        state: String,
+        durationMs: Long,
+        elapsedMs: Long,
+        art: Bitmap?
+    ) {
+        val actions = PlaybackStateCompat.ACTION_PLAY or
+            PlaybackStateCompat.ACTION_PAUSE or
+            PlaybackStateCompat.ACTION_PLAY_PAUSE or
+            PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+            PlaybackStateCompat.ACTION_STOP or
+            (if (durationMs > 0L) PlaybackStateCompat.ACTION_SEEK_TO else 0L)
+
+        val pbState = when (state) {
+            "play" -> PlaybackStateCompat.STATE_PLAYING
+            "pause" -> PlaybackStateCompat.STATE_PAUSED
+            else -> PlaybackStateCompat.STATE_STOPPED
+        }
+
         mediaSession.setPlaybackState(
             PlaybackStateCompat.Builder()
-                .setActions(
-                    PlaybackStateCompat.ACTION_PLAY or
-                    PlaybackStateCompat.ACTION_PAUSE or
-                    PlaybackStateCompat.ACTION_PLAY_PAUSE or
-                    PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-                    PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
-                    PlaybackStateCompat.ACTION_STOP
-                )
+                .setActions(actions)
                 .setState(
-                    if (playing) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
-                    PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN,
-                    if (playing) 1.0f else 0f
+                    pbState,
+                    if (durationMs > 0L) elapsedMs else PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN,
+                    if (state == "play") 1.0f else 0f,
+                    SystemClock.elapsedRealtime()
                 )
                 .build()
         )
+
         val mb = MediaMetadataCompat.Builder()
             .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
             .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, sub)
             .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, album)
+        if (durationMs > 0L) {
+            mb.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs)
+        }
         if (art != null) {
             mb.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, art)
             mb.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, art)
@@ -328,8 +398,17 @@ class ToffPlaybackService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-    private fun buildNotification(title: String, sub: String, album: String, playing: Boolean, art: Bitmap?): Notification {
-        updateMediaSession(title, sub, album, playing, art)
+    private fun buildNotification(
+        title: String,
+        sub: String,
+        album: String,
+        state: String,
+        durationMs: Long,
+        elapsedMs: Long,
+        art: Bitmap?
+    ): Notification {
+        val playing = (state == "play")
+        updateMediaSession(title, sub, album, state, durationMs, elapsedMs, art)
         val openIntent = PendingIntent.getActivity(
             this,
             0,
