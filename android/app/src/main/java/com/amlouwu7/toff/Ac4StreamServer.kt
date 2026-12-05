@@ -26,6 +26,10 @@ object Ac4StreamServer {
 
     const val PORT = 6605
 
+    private const val KEY_PRES_ID = "audio-presentation-id"
+    private const val KEY_PRES_ID_ALT = "audio-presentation-presentation-id"
+    private const val KEY_PROG_ID = "audio-presentation-program-id"
+
     data class M4aMeta(
         val title: String,
         val artist: String,
@@ -39,17 +43,19 @@ object Ac4StreamServer {
         val progId: Int?,
         val includeCsd0: Boolean,
         val stripPresInfo: Boolean,
-        val daxMode: Int, // -1 = system default (no override), 0 = off, 1 = on (ep 0), 2 = on (ep 1)
+        val daxMode: Int, // -1 = system default, 0 = dax off, 1 = dax on (no endpoint), 2 = dax on (ep 0), 3 = dax on (ep 1)
         val wrapSync: Boolean
     )
 
     private val BASE_RECIPES = listOf(
         DecoderRecipe("pres0_csd0_sysdax", 0, 0, includeCsd0 = true, stripPresInfo = false, daxMode = -1, wrapSync = false),
         DecoderRecipe("pres1_csd0_sysdax", 1, 0, includeCsd0 = true, stripPresInfo = false, daxMode = -1, wrapSync = false),
+        DecoderRecipe("pres0_csd0_daxon", 0, 0, includeCsd0 = true, stripPresInfo = false, daxMode = 1, wrapSync = false),
+        DecoderRecipe("pres1_csd0_daxon", 1, 0, includeCsd0 = true, stripPresInfo = false, daxMode = 1, wrapSync = false),
         DecoderRecipe("pres0_nocsd_sysdax", 0, 0, includeCsd0 = false, stripPresInfo = false, daxMode = -1, wrapSync = false),
         DecoderRecipe("pres1_nocsd_sysdax", 1, 0, includeCsd0 = false, stripPresInfo = false, daxMode = -1, wrapSync = false),
-        DecoderRecipe("pres0_csd0_ep0", 0, 0, includeCsd0 = true, stripPresInfo = false, daxMode = 1, wrapSync = false),
-        DecoderRecipe("pres0_csd0_ep1", 0, 0, includeCsd0 = true, stripPresInfo = false, daxMode = 2, wrapSync = false),
+        DecoderRecipe("pres0_csd0_ep0", 0, 0, includeCsd0 = true, stripPresInfo = false, daxMode = 2, wrapSync = false),
+        DecoderRecipe("pres0_csd0_ep1", 0, 0, includeCsd0 = true, stripPresInfo = false, daxMode = 3, wrapSync = false),
         DecoderRecipe("pres0_csd0_daxoff", 0, 0, includeCsd0 = true, stripPresInfo = false, daxMode = 0, wrapSync = false),
         DecoderRecipe("pres0_strip_sysdax", 0, 0, includeCsd0 = true, stripPresInfo = true, daxMode = -1, wrapSync = false),
         DecoderRecipe("pres0_sync_sysdax", 0, 0, includeCsd0 = true, stripPresInfo = false, daxMode = -1, wrapSync = true),
@@ -212,7 +218,7 @@ object Ac4StreamServer {
 
     private fun buildCandidateRecipes(extractor: MediaExtractor, trackIndex: Int): List<DecoderRecipe> {
         val list = mutableListOf<DecoderRecipe>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 val presentations = extractor.getAudioPresentations(trackIndex)
                 for (p in presentations) {
@@ -229,12 +235,12 @@ object Ac4StreamServer {
                     )
                     list.add(
                         DecoderRecipe(
-                            name = "ext_pres${p.presentationId}_prog${p.programId}_nocsd",
+                            name = "ext_pres${p.presentationId}_prog${p.programId}_daxon",
                             presId = p.presentationId,
                             progId = p.programId,
-                            includeCsd0 = false,
+                            includeCsd0 = true,
                             stripPresInfo = false,
-                            daxMode = -1,
+                            daxMode = 1,
                             wrapSync = false
                         )
                     )
@@ -357,20 +363,25 @@ object Ac4StreamServer {
             fmt.setByteBuffer("csd-0", ByteBuffer.wrap(dac4))
         }
         if (recipe.presId != null) {
-            fmt.setInteger(MediaFormat.KEY_AUDIO_PRESENTATION_ID, recipe.presId)
+            fmt.setInteger(KEY_PRES_ID, recipe.presId)
+            fmt.setInteger(KEY_PRES_ID_ALT, recipe.presId)
             fmt.setInteger("algo.audio-presentation-id", recipe.presId)
         }
         if (recipe.progId != null) {
-            fmt.setInteger(MediaFormat.KEY_AUDIO_PRESENTATION_PROGRAM_ID, recipe.progId)
+            fmt.setInteger(KEY_PROG_ID, recipe.progId)
         }
         when (recipe.daxMode) {
             0 -> fmt.setInteger("dolby.dax-state", 0)
             1 -> {
                 fmt.setInteger("dolby.dax-state", 1)
                 fmt.setInteger("dolby.profile-index", 0)
-                fmt.setInteger("dolby.active-device", 0)
             }
             2 -> {
+                fmt.setInteger("dolby.dax-state", 1)
+                fmt.setInteger("dolby.profile-index", 0)
+                fmt.setInteger("dolby.active-device", 0)
+            }
+            3 -> {
                 fmt.setInteger("dolby.dax-state", 1)
                 fmt.setInteger("dolby.profile-index", 0)
                 fmt.setInteger("dolby.active-device", 1)
@@ -390,20 +401,25 @@ object Ac4StreamServer {
         codec.start()
         val params = Bundle()
         if (recipe.presId != null) {
-            params.putInt(MediaFormat.KEY_AUDIO_PRESENTATION_ID, recipe.presId)
+            params.putInt(KEY_PRES_ID, recipe.presId)
+            params.putInt(KEY_PRES_ID_ALT, recipe.presId)
             params.putInt("algo.audio-presentation-id", recipe.presId)
         }
         if (recipe.progId != null) {
-            params.putInt(MediaFormat.KEY_AUDIO_PRESENTATION_PROGRAM_ID, recipe.progId)
+            params.putInt(KEY_PROG_ID, recipe.progId)
         }
         when (recipe.daxMode) {
             0 -> params.putInt("dolby.dax-state", 0)
             1 -> {
                 params.putInt("dolby.dax-state", 1)
                 params.putInt("dolby.profile-index", 0)
-                params.putInt("dolby.active-device", 0)
             }
             2 -> {
+                params.putInt("dolby.dax-state", 1)
+                params.putInt("dolby.profile-index", 0)
+                params.putInt("dolby.active-device", 0)
+            }
+            3 -> {
                 params.putInt("dolby.dax-state", 1)
                 params.putInt("dolby.profile-index", 0)
                 params.putInt("dolby.active-device", 1)
@@ -587,7 +603,7 @@ object Ac4StreamServer {
                         track = i
                         fmt = f
                         candidates = buildCandidateRecipes(extractor, i)
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             val presList = extractor.getAudioPresentations(i)
                             sb.append("extractor_presentations=${presList.map { "id=${it.presentationId}/prog=${it.programId}" }}\n")
                         }
