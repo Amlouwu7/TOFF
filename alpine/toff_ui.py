@@ -556,7 +556,67 @@ def get_queue(pl_ver=None):
     if cur: items.append(cur)
     if pl_ver is not None and items:
         _q_cache = (pl_ver, items)
+    existing = {x.get("file") for x in items}
+    for m in get_m4a_tracks():
+        if m["file"] not in existing:
+            items.append(m)
+
     return items
+AC4_TRACK_FILE = "/tmp/toff_ac4_track"
+
+def get_m4a_tracks():
+    roots = [p for p in ("/music", "/storage/emulated/0/Music/Tidal") if os.path.isdir(p)]
+    seen, out = set(), []
+    for root in roots:
+        for path in sorted(glob.glob(os.path.join(root, "**", "*.m4a"), recursive=True)):
+            norm = os.path.normpath(path)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            base = os.path.splitext(os.path.basename(norm))[0]
+            parts = norm.split(os.sep)
+            artist = parts[-3] if len(parts) >= 3 else "Dolby Atmos (.m4a)"
+            album = parts[-2] if len(parts) >= 2 else ""
+            out.append({
+                "file": norm,
+                "Title": base,
+                "Artist": artist,
+                "Album": album,
+                "Time": "0",
+                "is_m4a": True,
+            })
+    return out
+
+def set_ac4_active(path):
+    try:
+        os.makedirs(os.path.dirname(AC4_TRACK_FILE), exist_ok=True)
+        with open(AC4_TRACK_FILE, "w", encoding="utf-8") as f:
+            f.write(path or "")
+    except Exception:
+        pass
+
+def play_queue_index(q, idx, ac4_state):
+    if idx < 0 or idx >= len(q):
+        return
+    tr = q[idx]
+    fpath = tr.get("file", "")
+    if fpath.lower().endswith(".m4a") or tr.get("is_m4a"):
+        mpd_cmd("pause 1")
+        ac4_state["active"] = True
+        ac4_state["playing"] = True
+        ac4_state["file"] = fpath
+        ac4_state["meta"] = tr
+        ac4_state["el"] = 0.0
+        ac4_state["last_tick"] = time.monotonic()
+        set_ac4_active(fpath)
+    else:
+        ac4_state["active"] = False
+        ac4_state["playing"] = False
+        ac4_state["file"] = ""
+        ac4_state["meta"] = {}
+        set_ac4_active("")
+        mpd_cmd(f"play {idx}")
+
 
 def build_upcoming(queue, cur_pos, shuf, rep, next_id):
     up = []
