@@ -647,6 +647,15 @@ def main():
     last_tick, last_state, last_track, last_el = time.monotonic(), "", "", 0.0
     pending_recap_sec, last_flush = 0.0, time.monotonic()
     q = get_queue()
+    ac4_state = {
+        "active": False,
+        "playing": False,
+        "file": "",
+        "meta": {},
+        "el": 0.0,
+        "last_tick": time.monotonic(),
+    }
+
     if not q: mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue()
     try:
         tty.setraw(fd)
