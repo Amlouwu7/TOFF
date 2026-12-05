@@ -48,14 +48,15 @@ class Ac4PcmDecoder(
 
             extractor.selectTrack(ac4TrackIndex)
 
-            codec = try {
+            val createdCodec = try {
                 MediaCodec.createByCodecName("c2.dolby.ac4.decoder")
             } catch (_: Exception) {
                 MediaCodec.createDecoderByType("audio/ac4")
             }
+            codec = createdCodec
 
-            codec.configure(format, null, null, 0)
-            codec.start()
+            createdCodec.configure(format, null, null, 0)
+            createdCodec.start()
 
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
@@ -64,33 +65,33 @@ class Ac4PcmDecoder(
 
             while (!stopped.get() && !outputDone) {
                 if (!inputDone) {
-                    val inIndex = codec.dequeueInputBuffer(10_000L)
+                    val inIndex = createdCodec.dequeueInputBuffer(10_000L)
                     if (inIndex >= 0) {
-                        val inputBuffer = codec.getInputBuffer(inIndex)
+                        val inputBuffer = createdCodec.getInputBuffer(inIndex)
                         if (inputBuffer != null) {
                             val sampleSize = extractor.readSampleData(inputBuffer, 0)
                             if (sampleSize < 0) {
-                                codec.queueInputBuffer(
+                                createdCodec.queueInputBuffer(
                                     inIndex, 0, 0, 0L,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM
                                 )
                                 inputDone = true
                             } else {
                                 val pts = extractor.sampleTime
-                                codec.queueInputBuffer(inIndex, 0, sampleSize, pts, 0)
+                                createdCodec.queueInputBuffer(inIndex, 0, sampleSize, pts, 0)
                                 extractor.advance()
                             }
                         }
                     }
                 }
 
-                val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
+                val outIndex = createdCodec.dequeueOutputBuffer(bufferInfo, 10_000L)
                 when {
                     outIndex >= 0 -> {
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             outputDone = true
                         }
-                        val outBuffer = codec.getOutputBuffer(outIndex)
+                        val outBuffer = createdCodec.getOutputBuffer(outIndex)
                         if (outBuffer != null && bufferInfo.size > 0) {
                             val chunk = ByteArray(bufferInfo.size)
                             outBuffer.position(bufferInfo.offset)
@@ -98,11 +99,11 @@ class Ac4PcmDecoder(
                             outBuffer.get(chunk)
                             out.write(chunk)
                         }
-                        codec.releaseOutputBuffer(outIndex, false)
+                        createdCodec.releaseOutputBuffer(outIndex, false)
                     }
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         if (!formatReported) {
-                            val outFmt = codec.outputFormat
+                            val outFmt = createdCodec.outputFormat
                             val sr = if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE))
                                 outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 48000
                             val ch = if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
