@@ -5,10 +5,12 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.os.Bundle
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -16,6 +18,7 @@ import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 object Ac4StreamServer {
 
@@ -28,9 +31,31 @@ object Ac4StreamServer {
         val durationMs: Long
     )
 
+    private data class DecoderRecipe(
+        val name: String,
+        val presId: Int?,
+        val progId: Int?,
+        val includeCsd0: Boolean,
+        val stripPresInfo: Boolean,
+        val setDolbyParams: Boolean,
+        val wrapSync: Boolean
+    )
+
+    private val RECIPES = listOf(
+        DecoderRecipe("pres0_csd0_dolby", 0, 0, includeCsd0 = true, stripPresInfo = false, setDolbyParams = true, wrapSync = false),
+        DecoderRecipe("pres1_csd0_dolby", 1, 0, includeCsd0 = true, stripPresInfo = false, setDolbyParams = true, wrapSync = false),
+        DecoderRecipe("pres0_only_dolby", 0, 0, includeCsd0 = false, stripPresInfo = false, setDolbyParams = true, wrapSync = false),
+        DecoderRecipe("pres1_only_dolby", 1, 0, includeCsd0 = false, stripPresInfo = false, setDolbyParams = true, wrapSync = false),
+        DecoderRecipe("csd0_strip_info", 0, 0, includeCsd0 = true, stripPresInfo = true, setDolbyParams = true, wrapSync = false),
+        DecoderRecipe("csd0_raw_clean", null, null, includeCsd0 = true, stripPresInfo = true, setDolbyParams = false, wrapSync = false),
+        DecoderRecipe("pres0_csd0_sync", 0, 0, includeCsd0 = true, stripPresInfo = false, setDolbyParams = true, wrapSync = true),
+        DecoderRecipe("pres1_csd0_sync", 1, 0, includeCsd0 = true, stripPresInfo = false, setDolbyParams = true, wrapSync = true)
+    )
+
     @Volatile private var running = false
     private var serverSocket: ServerSocket? = null
     private val metaCache = ConcurrentHashMap<String, M4aMeta>()
+    private val cachedRecipe = AtomicReference<DecoderRecipe?>(null)
 
     fun start(context: Context) {
         if (running) return
@@ -139,6 +164,50 @@ object Ac4StreamServer {
         }
     }
 
+    private fun extractDac4Payload(m4aFile: File): ByteArray? {
+        return try {
+            RandomAccessFile(m4aFile, "r").use { raf ->
+                val len = raf.length()
+                val moov = findBox(raf, 0L, len, "moov") ?: return null
+                val trak = findBox(raf, moov.first + 8L, moov.second, "trak") ?: return null
+                val mdia = findBox(raf, trak.first + 8L, trak.second, "mdia") ?: return null
+                val minf = findBox(raf, mdia.first + 8L, mdia.second, "minf") ?: return null
+                val stbl = findBox(raf, minf.first + 8L, minf.second, "stbl") ?: return null
+                val stsd = findBox(raf, stbl.first + 8L, stbl.second, "stsd") ?: return null
+                // stsd: 8 header + 4 version/flags + 4 entry_count = 16
+                val ac4 = findBox(raf, stsd.first + 16L, stsd.second, "ac-4") ?: return null
+                // AudioSampleEntry: 8 header + 28 fields = 36
+                val dac4 = findBox(raf, ac4.first + 36L, ac4.second, "dac4") ?: return null
+                val payloadLen = (dac4.second - dac4.first - 8L).toInt()
+                if (payloadLen <= 0 || payloadLen > 1024) return null
+                val buf = ByteArray(payloadLen)
+                raf.seek(dac4.first + 8L)
+                raf.readFully(buf)
+                buf
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun findBox(raf: RandomAccessFile, start: Long, end: Long, target: String): Pair<Long, Long>? {
+        var pos = start
+        val hdr = ByteArray(8)
+        while (pos + 8L <= end) {
+            raf.seek(pos)
+            if (raf.read(hdr) < 8) return null
+            val sz = ((hdr[0].toLong() and 0xFF) shl 24) or
+                ((hdr[1].toLong() and 0xFF) shl 16) or
+                ((hdr[2].toLong() and 0xFF) shl 8) or
+                (hdr[3].toLong() and 0xFF)
+            if (sz < 8L || pos + sz > end) return null
+            val tag = String(hdr, 4, 4, Charsets.US_ASCII)
+            if (tag == target) return Pair(pos, pos + sz)
+            pos += sz
+        }
+        return null
+    }
+
     private fun readHttpLine(ins: InputStream): String? {
         val baos = ByteArrayOutputStream()
         while (true) {
@@ -152,7 +221,7 @@ object Ac4StreamServer {
 
     private fun normalizeTo16BitPcm(raw: ByteArray, pcmEncoding: Int): ByteArray {
         return when (pcmEncoding) {
-            4 -> { // ENCODING_PCM_FLOAT
+            4 -> {
                 val samples = raw.size / 4
                 val inBuf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
                 val outBuf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -162,7 +231,7 @@ object Ac4StreamServer {
                 }
                 outBuf.array()
             }
-            22 -> { // ENCODING_PCM_32BIT
+            22 -> {
                 val samples = raw.size / 4
                 val inBuf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
                 val outBuf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -172,14 +241,13 @@ object Ac4StreamServer {
                 }
                 outBuf.array()
             }
-            21 -> { // ENCODING_PCM_24BIT_PACKED
+            21 -> {
                 val samples = raw.size / 3
                 val outBuf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
                 for (i in 0 until samples) {
                     val b1 = raw[i * 3 + 1].toInt() and 0xFF
                     val b2 = raw[i * 3 + 2].toInt()
-                    val s = ((b2 shl 8) or b1).toShort()
-                    outBuf.putShort(s)
+                    outBuf.putShort(((b2 shl 8) or b1).toShort())
                 }
                 outBuf.array()
             }
@@ -221,10 +289,78 @@ object Ac4StreamServer {
         return outBuf.array()
     }
 
-    private fun openAc4Decoder(trackFormat: MediaFormat): MediaCodec {
+    private fun buildConfiguredFormat(
+        base: MediaFormat,
+        dac4: ByteArray?,
+        recipe: DecoderRecipe
+    ): MediaFormat {
+        val sr = if (base.containsKey(MediaFormat.KEY_SAMPLE_RATE)) base.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 48000
+        val ch = if (base.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) base.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
+        val fmt = MediaFormat.createAudioFormat("audio/ac4", sr, ch)
+
+        for (intKey in listOf(MediaFormat.KEY_MAX_INPUT_SIZE, "encoder-delay", "encoder-padding", "track-id")) {
+            if (base.containsKey(intKey)) fmt.setInteger(intKey, base.getInteger(intKey))
+        }
+        if (base.containsKey(MediaFormat.KEY_LANGUAGE)) {
+            base.getString(MediaFormat.KEY_LANGUAGE)?.let { fmt.setString(MediaFormat.KEY_LANGUAGE, it) }
+        }
+        if (base.containsKey(MediaFormat.KEY_DURATION)) {
+            fmt.setLong(MediaFormat.KEY_DURATION, base.getLong(MediaFormat.KEY_DURATION))
+        }
+        if (!recipe.stripPresInfo && base.containsKey("audio-presentation-info")) {
+            val bb = base.getByteBuffer("audio-presentation-info")
+            if (bb != null) {
+                val dup = bb.duplicate()
+                val arr = ByteArray(dup.remaining())
+                dup.get(arr)
+                fmt.setByteBuffer("audio-presentation-info", ByteBuffer.wrap(arr))
+            }
+        }
+        if (recipe.includeCsd0 && dac4 != null && dac4.isNotEmpty()) {
+            fmt.setByteBuffer("csd-0", ByteBuffer.wrap(dac4))
+        }
+        if (recipe.presId != null) {
+            fmt.setInteger("audio-presentation-presentation-id", recipe.presId)
+        }
+        if (recipe.progId != null) {
+            fmt.setInteger("audio-presentation-program-id", recipe.progId)
+        }
+        if (recipe.setDolbyParams) {
+            fmt.setInteger("dolby.dax-state", 1)
+            fmt.setInteger("dolby.profile-index", 2)
+            fmt.setInteger("dolby.active-device", 4)
+            fmt.setInteger("dolby.output-level", 0)
+            fmt.setInteger("dolby.dialog-enhancement-gain", 0)
+        }
+        return fmt
+    }
+
+    private fun openAc4Decoder(
+        baseFormat: MediaFormat,
+        dac4: ByteArray?,
+        recipe: DecoderRecipe
+    ): MediaCodec {
+        val fmt = buildConfiguredFormat(baseFormat, dac4, recipe)
         val codec = MediaCodec.createDecoderByType("audio/ac4")
-        codec.configure(trackFormat, null, null, 0)
+        codec.configure(fmt, null, null, 0)
         codec.start()
+        val params = Bundle()
+        if (recipe.presId != null) {
+            params.putInt("audio-presentation-presentation-id", recipe.presId)
+        }
+        if (recipe.progId != null) {
+            params.putInt("audio-presentation-program-id", recipe.progId)
+        }
+        if (recipe.setDolbyParams) {
+            params.putInt("dolby.dax-state", 1)
+            params.putInt("dolby.profile-index", 2)
+            params.putInt("dolby.active-device", 4)
+            params.putInt("dolby.output-level", 0)
+            params.putInt("dolby.dialog-enhancement-gain", 0)
+        }
+        if (!params.isEmpty) {
+            try { codec.setParameters(params) } catch (_: Exception) {}
+        }
         return codec
     }
 
@@ -275,6 +411,82 @@ object Ac4StreamServer {
         }
     }
 
+    private fun testRecipe(
+        m4aFile: File,
+        trackIndex: Int,
+        baseFormat: MediaFormat,
+        dac4: ByteArray?,
+        recipe: DecoderRecipe,
+        maxPackets: Int = 14
+    ): Triple<Int, Int, Int> {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        var fed = 0
+        var outBytes = 0
+        var nonZero = 0
+        try {
+            extractor.setDataSource(m4aFile.absolutePath)
+            extractor.selectTrack(trackIndex)
+            // Salta 3s si el track es largo para evitar intros silenciosos
+            val dur = if (baseFormat.containsKey(MediaFormat.KEY_DURATION)) baseFormat.getLong(MediaFormat.KEY_DURATION) else 0L
+            if (dur > 6_000_000L) {
+                extractor.seekTo(3_000_000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            }
+            val activeCodec = openAc4Decoder(baseFormat, dac4, recipe)
+            codec = activeCodec
+            val info = MediaCodec.BufferInfo()
+            var eos = false
+            val deadline = System.currentTimeMillis() + 800L
+            while (!eos && fed < maxPackets && System.currentTimeMillis() < deadline) {
+                val inIdx = activeCodec.dequeueInputBuffer(5_000)
+                if (inIdx >= 0) {
+                    val sz = queueSample(activeCodec, inIdx, extractor, recipe.wrapSync)
+                    if (sz < 0) eos = true else fed++
+                }
+                val outIdx = activeCodec.dequeueOutputBuffer(info, 5_000)
+                if (outIdx >= 0) {
+                    val ob = activeCodec.getOutputBuffer(outIdx)
+                    if (ob != null && info.size > 0) {
+                        ob.position(info.offset)
+                        ob.limit(info.offset + info.size)
+                        val arr = ByteArray(info.size)
+                        ob.get(arr)
+                        outBytes += arr.size
+                        for (b in arr) {
+                            if (b.toInt() != 0) nonZero++
+                        }
+                    }
+                    activeCodec.releaseOutputBuffer(outIdx, false)
+                    if (nonZero > 32) break
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) eos = true
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
+        }
+        return Triple(fed, outBytes, nonZero)
+    }
+
+    private fun resolveWorkingRecipe(
+        m4aFile: File,
+        trackIndex: Int,
+        baseFormat: MediaFormat,
+        dac4: ByteArray?
+    ): DecoderRecipe {
+        cachedRecipe.get()?.let { return it }
+        for (recipe in RECIPES) {
+            val (_, _, nonZero) = testRecipe(m4aFile, trackIndex, baseFormat, dac4, recipe, 14)
+            if (nonZero > 32) {
+                cachedRecipe.set(recipe)
+                return recipe
+            }
+        }
+        return RECIPES[0]
+    }
+
     private fun runDebugProbe(context: Context, relPath: String): String {
         val sb = StringBuilder()
         var tempCopy: File? = null
@@ -283,73 +495,33 @@ object Ac4StreamServer {
             return "File not found: $relPath\n"
         }
         try {
-            for (wrapSync in listOf(false, true)) {
-                sb.append("=== MODE wrapSync=$wrapSync ===\n")
-                val extractor = MediaExtractor()
-                var codec: MediaCodec? = null
-                try {
-                    extractor.setDataSource(m4aFile.absolutePath)
-                    var track = -1
-                    var fmt: MediaFormat? = null
-                    for (i in 0 until extractor.trackCount) {
-                        val f = extractor.getTrackFormat(i)
-                        if ((f.getString(MediaFormat.KEY_MIME) ?: "").equals("audio/ac4", true)) {
-                            track = i
-                            fmt = f
-                            break
-                        }
-                    }
-                    if (track < 0 || fmt == null) {
-                        sb.append("No audio/ac4 track\n")
+            val dac4 = extractDac4Payload(m4aFile)
+            sb.append("dac4_bytes=${dac4?.size ?: -1}\n")
+            val extractor = MediaExtractor()
+            var track = -1
+            var fmt: MediaFormat? = null
+            try {
+                extractor.setDataSource(m4aFile.absolutePath)
+                for (i in 0 until extractor.trackCount) {
+                    val f = extractor.getTrackFormat(i)
+                    if ((f.getString(MediaFormat.KEY_MIME) ?: "").equals("audio/ac4", true)) {
+                        track = i
+                        fmt = f
                         break
                     }
-                    extractor.selectTrack(track)
-                    sb.append("InputFormat: $fmt\n")
-                    val activeCodec = openAc4Decoder(fmt)
-                    codec = activeCodec
-                    sb.append("CodecName: ${activeCodec.name}\n")
-
-                    val info = MediaCodec.BufferInfo()
-                    var fed = 0
-                    var outCount = 0
-                    var outBytes = 0
-                    var nonZero = 0
-                    var eos = false
-                    val deadline = System.currentTimeMillis() + 2500L
-
-                    while (!eos && fed < 40 && System.currentTimeMillis() < deadline) {
-                        val inIdx = activeCodec.dequeueInputBuffer(10_000)
-                        if (inIdx >= 0) {
-                            val sz = queueSample(activeCodec, inIdx, extractor, wrapSync)
-                            if (sz < 0) eos = true else fed++
-                        }
-                        val outIdx = activeCodec.dequeueOutputBuffer(info, 10_000)
-                        if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                            sb.append("OutputFormat: ${activeCodec.outputFormat}\n")
-                        } else if (outIdx >= 0) {
-                            outCount++
-                            val ob = activeCodec.getOutputBuffer(outIdx)
-                            if (ob != null && info.size > 0) {
-                                ob.position(info.offset)
-                                ob.limit(info.offset + info.size)
-                                val arr = ByteArray(info.size)
-                                ob.get(arr)
-                                outBytes += arr.size
-                                for (b in arr) {
-                                    if (b.toInt() != 0) nonZero++
-                                }
-                            }
-                            activeCodec.releaseOutputBuffer(outIdx, false)
-                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) eos = true
-                        }
-                    }
-                    sb.append("fed=$fed outBuffers=$outCount outBytes=$outBytes nonZero=$nonZero\n")
-                } catch (e: Throwable) {
-                    sb.append("Exception: ${e.javaClass.name}: ${e.message}\n")
-                } finally {
-                    try { codec?.stop() } catch (_: Exception) {}
-                    try { codec?.release() } catch (_: Exception) {}
-                    try { extractor.release() } catch (_: Exception) {}
+                }
+            } finally {
+                try { extractor.release() } catch (_: Exception) {}
+            }
+            if (track < 0 || fmt == null) {
+                return sb.append("No audio/ac4 track\n").toString()
+            }
+            for (recipe in RECIPES) {
+                val (fed, outBytes, nonZero) = testRecipe(m4aFile, track, fmt, dac4, recipe, 18)
+                sb.append("${recipe.name}: fed=$fed outBytes=$outBytes nonZero=$nonZero\n")
+                if (nonZero > 32) {
+                    cachedRecipe.set(recipe)
+                    break
                 }
             }
         } finally {
@@ -407,6 +579,7 @@ object Ac4StreamServer {
                 return
             }
 
+            val dac4 = extractDac4Payload(m4aFile)
             extractor.setDataSource(m4aFile.absolutePath)
             var audioTrack = -1
             var trackFormat: MediaFormat? = null
@@ -424,6 +597,8 @@ object Ac4StreamServer {
                 out.flush()
                 return
             }
+
+            val recipe = resolveWorkingRecipe(m4aFile, audioTrack, trackFormat, dac4)
 
             extractor.selectTrack(audioTrack)
             var sampleRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
@@ -481,21 +656,18 @@ object Ac4StreamServer {
                 extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             }
 
-            var activeCodec = openAc4Decoder(trackFormat)
+            val activeCodec = openAc4Decoder(trackFormat, dac4, recipe)
             codec = activeCodec
             val info = MediaCodec.BufferInfo()
             var sawInputEos = false
             var sawOutputEos = false
-            var wrapSync = false
-            var packetsFed = 0
-            var triedSyncFallback = false
 
             while (!sawOutputEos && running && bytesSent < contentLength) {
                 if (!sawInputEos) {
                     val inIdx = activeCodec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
-                        val sz = queueSample(activeCodec, inIdx, extractor, wrapSync)
-                        if (sz < 0) sawInputEos = true else packetsFed++
+                        val sz = queueSample(activeCodec, inIdx, extractor, recipe.wrapSync)
+                        if (sz < 0) sawInputEos = true
                     }
                 }
 
@@ -534,19 +706,6 @@ object Ac4StreamServer {
                             sawOutputEos = true
                         }
                     }
-                }
-
-                if (!triedSyncFallback && decodedPcmBytes == 0L && (packetsFed >= 16 || sawOutputEos)) {
-                    triedSyncFallback = true
-                    wrapSync = true
-                    sawInputEos = false
-                    sawOutputEos = false
-                    packetsFed = 0
-                    try { activeCodec.stop() } catch (_: Exception) {}
-                    try { activeCodec.release() } catch (_: Exception) {}
-                    extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                    activeCodec = openAc4Decoder(trackFormat)
-                    codec = activeCodec
                 }
             }
 
