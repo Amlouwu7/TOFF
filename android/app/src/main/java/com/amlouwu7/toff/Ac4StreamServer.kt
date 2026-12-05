@@ -1,7 +1,6 @@
 package com.amlouwu7.toff
 
 import android.content.Context
-import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -153,7 +152,7 @@ object Ac4StreamServer {
 
     private fun normalizeTo16BitPcm(raw: ByteArray, pcmEncoding: Int): ByteArray {
         return when (pcmEncoding) {
-            AudioFormat.ENCODING_PCM_FLOAT -> {
+            4 -> { // ENCODING_PCM_FLOAT
                 val samples = raw.size / 4
                 val inBuf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
                 val outBuf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -163,7 +162,7 @@ object Ac4StreamServer {
                 }
                 outBuf.array()
             }
-            22 -> {
+            22 -> { // ENCODING_PCM_32BIT
                 val samples = raw.size / 4
                 val inBuf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
                 val outBuf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -173,7 +172,7 @@ object Ac4StreamServer {
                 }
                 outBuf.array()
             }
-            21 -> {
+            21 -> { // ENCODING_PCM_24BIT_PACKED
                 val samples = raw.size / 3
                 val outBuf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
                 for (i in 0 until samples) {
@@ -306,8 +305,9 @@ object Ac4StreamServer {
                     }
                     extractor.selectTrack(track)
                     sb.append("InputFormat: $fmt\n")
-                    codec = openAc4Decoder(fmt)
-                    sb.append("CodecName: ${codec.name}\n")
+                    val activeCodec = openAc4Decoder(fmt)
+                    codec = activeCodec
+                    sb.append("CodecName: ${activeCodec.name}\n")
 
                     val info = MediaCodec.BufferInfo()
                     var fed = 0
@@ -318,26 +318,28 @@ object Ac4StreamServer {
                     val deadline = System.currentTimeMillis() + 2500L
 
                     while (!eos && fed < 40 && System.currentTimeMillis() < deadline) {
-                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        val inIdx = activeCodec.dequeueInputBuffer(10_000)
                         if (inIdx >= 0) {
-                            val sz = queueSample(codec, inIdx, extractor, wrapSync)
+                            val sz = queueSample(activeCodec, inIdx, extractor, wrapSync)
                             if (sz < 0) eos = true else fed++
                         }
-                        val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                        val outIdx = activeCodec.dequeueOutputBuffer(info, 10_000)
                         if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                            sb.append("OutputFormat: ${codec.outputFormat}\n")
+                            sb.append("OutputFormat: ${activeCodec.outputFormat}\n")
                         } else if (outIdx >= 0) {
                             outCount++
-                            val ob = codec.getOutputBuffer(outIdx)
+                            val ob = activeCodec.getOutputBuffer(outIdx)
                             if (ob != null && info.size > 0) {
                                 ob.position(info.offset)
                                 ob.limit(info.offset + info.size)
                                 val arr = ByteArray(info.size)
                                 ob.get(arr)
                                 outBytes += arr.size
-                                for (b in arr) if (b.toInt() != 0) nonZero++
+                                for (b in arr) {
+                                    if (b.toInt() != 0) nonZero++
+                                }
                             }
-                            codec.releaseOutputBuffer(outIdx, false)
+                            activeCodec.releaseOutputBuffer(outIdx, false)
                             if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) eos = true
                         }
                     }
@@ -430,7 +432,7 @@ object Ac4StreamServer {
             var decoderChannels = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                 trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             } else 2
-            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+            var pcmEncoding = 2
             val outChannels = 2
             val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
                 trackFormat.getLong(MediaFormat.KEY_DURATION)
@@ -479,7 +481,8 @@ object Ac4StreamServer {
                 extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             }
 
-            codec = openAc4Decoder(trackFormat)
+            var activeCodec = openAc4Decoder(trackFormat)
+            codec = activeCodec
             val info = MediaCodec.BufferInfo()
             var sawInputEos = false
             var sawOutputEos = false
@@ -489,29 +492,29 @@ object Ac4StreamServer {
 
             while (!sawOutputEos && running && bytesSent < contentLength) {
                 if (!sawInputEos) {
-                    val inIdx = codec.dequeueInputBuffer(10_000)
+                    val inIdx = activeCodec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
-                        val sz = queueSample(codec, inIdx, extractor, wrapSync)
+                        val sz = queueSample(activeCodec, inIdx, extractor, wrapSync)
                         if (sz < 0) sawInputEos = true else packetsFed++
                     }
                 }
 
-                val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                val outIdx = activeCodec.dequeueOutputBuffer(info, 10_000)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val ofmt = codec.outputFormat
+                        val ofmt = activeCodec.outputFormat
                         if (ofmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             sampleRate = ofmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                         }
                         if (ofmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                             decoderChannels = ofmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                         }
-                        if (ofmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                            pcmEncoding = ofmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        if (ofmt.containsKey("pcm-encoding")) {
+                            pcmEncoding = ofmt.getInteger("pcm-encoding")
                         }
                     }
                     outIdx >= 0 -> {
-                        val outBuf = codec.getOutputBuffer(outIdx)
+                        val outBuf = activeCodec.getOutputBuffer(outIdx)
                         if (outBuf != null && info.size > 0) {
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
@@ -526,24 +529,24 @@ object Ac4StreamServer {
                                 decodedPcmBytes += toWrite
                             }
                         }
-                        codec.releaseOutputBuffer(outIdx, false)
+                        activeCodec.releaseOutputBuffer(outIdx, false)
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             sawOutputEos = true
                         }
                     }
                 }
 
-                // Si tras 16 paquetes crudos no hay salida PCM, reintenta con cabecera 0xAC40
                 if (!triedSyncFallback && decodedPcmBytes == 0L && (packetsFed >= 16 || sawOutputEos)) {
                     triedSyncFallback = true
                     wrapSync = true
                     sawInputEos = false
                     sawOutputEos = false
                     packetsFed = 0
-                    try { codec.stop() } catch (_: Exception) {}
-                    try { codec.release() } catch (_: Exception) {}
+                    try { activeCodec.stop() } catch (_: Exception) {}
+                    try { activeCodec.release() } catch (_: Exception) {}
                     extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                    codec = openAc4Decoder(trackFormat)
+                    activeCodec = openAc4Decoder(trackFormat)
+                    codec = activeCodec
                 }
             }
 
