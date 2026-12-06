@@ -370,21 +370,27 @@ object Ac4StreamServer {
         if (recipe.progId != null) {
             fmt.setInteger(KEY_PROG_ID, recipe.progId)
         }
+        fmt.setInteger("dolby.output-level", -16)
+        fmt.setInteger("dolby.dialog-enhancement-gain", 0)
         when (recipe.daxMode) {
-            0 -> fmt.setInteger("dolby.dax-state", 0)
+            0 -> {
+                fmt.setInteger("dolby.dax-state", 0)
+                fmt.setInteger("dolby.active-device", 8)
+            }
             1 -> {
                 fmt.setInteger("dolby.dax-state", 1)
-                fmt.setInteger("dolby.profile-index", 0)
+                fmt.setInteger("dolby.profile-index", 2)
+                fmt.setInteger("dolby.active-device", 8)
             }
             2 -> {
                 fmt.setInteger("dolby.dax-state", 1)
-                fmt.setInteger("dolby.profile-index", 0)
-                fmt.setInteger("dolby.active-device", 0)
+                fmt.setInteger("dolby.profile-index", 2)
+                fmt.setInteger("dolby.active-device", 1024)
             }
             3 -> {
                 fmt.setInteger("dolby.dax-state", 1)
                 fmt.setInteger("dolby.profile-index", 0)
-                fmt.setInteger("dolby.active-device", 1)
+                fmt.setInteger("dolby.active-device", 8)
             }
         }
         return fmt
@@ -408,21 +414,27 @@ object Ac4StreamServer {
         if (recipe.progId != null) {
             params.putInt(KEY_PROG_ID, recipe.progId)
         }
+        params.putInt("dolby.output-level", -16)
+        params.putInt("dolby.dialog-enhancement-gain", 0)
         when (recipe.daxMode) {
-            0 -> params.putInt("dolby.dax-state", 0)
+            0 -> {
+                params.putInt("dolby.dax-state", 0)
+                params.putInt("dolby.active-device", 8)
+            }
             1 -> {
                 params.putInt("dolby.dax-state", 1)
-                params.putInt("dolby.profile-index", 0)
+                params.putInt("dolby.profile-index", 2)
+                params.putInt("dolby.active-device", 8)
             }
             2 -> {
                 params.putInt("dolby.dax-state", 1)
-                params.putInt("dolby.profile-index", 0)
-                params.putInt("dolby.active-device", 0)
+                params.putInt("dolby.profile-index", 2)
+                params.putInt("dolby.active-device", 1024)
             }
             3 -> {
                 params.putInt("dolby.dax-state", 1)
                 params.putInt("dolby.profile-index", 0)
-                params.putInt("dolby.active-device", 1)
+                params.putInt("dolby.active-device", 8)
             }
         }
         if (!params.isEmpty) {
