@@ -10,6 +10,44 @@ HLN, HBAR = "\u2500", "\u2501"
 MDIR = "/tmp/termux_tmp/tidal_media"
 COVER = f"{MDIR}/cover.jpg"
 STATS_FILE = "/music/.toff_stats.json"
+AC4_PREFIX = "http://127.0.0.1:6605/stream.wav?f="
+_m4a_meta_cache = {}
+
+def _ac4_stream_url(rel_path):
+    if rel_path.lower().endswith(".m4a") and not rel_path.startswith("http://"):
+        return AC4_PREFIX + urllib.parse.quote(rel_path, safe="")
+    return rel_path
+
+def _rel_from_mpd_file(raw_file):
+    if raw_file.startswith(AC4_PREFIX):
+        return urllib.parse.unquote(raw_file[len(AC4_PREFIX):].split("&", 1)[0])
+    return raw_file
+
+def _get_m4a_meta(rel_path):
+    if rel_path in _m4a_meta_cache:
+        return _m4a_meta_cache[rel_path]
+    full = "/music/" + rel_path.lstrip("/")
+    parts = rel_path.split("/")
+    fallback_title = os.path.splitext(os.path.basename(rel_path))[0]
+    fallback_album = parts[-2] if len(parts) >= 2 else ""
+    fallback_artist = parts[-3] if len(parts) >= 3 else "Dolby Atmos"
+    meta = {"Title": fallback_title, "Artist": fallback_artist, "Album": fallback_album, "Time": 0}
+    try:
+        from mutagen.mp4 import MP4
+        audio = MP4(full)
+        tags = audio.tags or {}
+        if "\xa9nam" in tags and tags["\xa9nam"]:
+            meta["Title"] = str(tags["\xa9nam"][0])
+        if "\xa9ART" in tags and tags["\xa9ART"]:
+            meta["Artist"] = str(tags["\xa9ART"][0])
+        if "\xa9alb" in tags and tags["\xa9alb"]:
+            meta["Album"] = str(tags["\xa9alb"][0])
+        if getattr(audio, "info", None) and getattr(audio.info, "length", 0):
+            meta["Time"] = int(round(audio.info.length))
+    except Exception:
+        pass
+    _m4a_meta_cache[rel_path] = meta
+    return meta
 lyrics_cache = {}
 batch_state = {"running": False, "cancel": False, "done": 0, "total": 0, "ok": 0, "skip": 0, "msg": "", "msg_until": 0.0}
 cov_state = {"running": False, "cancel": False, "done": 0, "total": 0, "ok": 0, "skip": 0, "msg": "", "msg_until": 0.0}
@@ -418,6 +456,8 @@ def ensure_cover(rel_file, st=None):
 
 def dac_info(st=None):
     st = st or {}
+    if st.get("file", "").lower().endswith(".m4a"):
+        return "Dolby Atmos AC-4 • 48 kHz • Bit-Perfect: ACTIVO"
     mpd_audio = st.get("audio", "")
     mpd_rate, mpd_bits = 0, 0
     if ":" in mpd_audio:
@@ -537,11 +577,26 @@ def fmt_t(sec):
 def trunc(s, n):
     return "" if n <= 0 else (s if len(s) <= n else s[:max(1, n - 1)] + "…")
 
+def _enrich_track(d):
+    raw_f = d.get("file", "")
+    if not raw_f:
+        return d
+    rel_f = _rel_from_mpd_file(raw_f)
+    d["stream_file"] = raw_f
+    d["file"] = rel_f
+    if rel_f.lower().endswith(".m4a"):
+        mt = _get_m4a_meta(rel_f)
+        if not d.get("Title"): d["Title"] = mt["Title"]
+        if not d.get("Artist"): d["Artist"] = mt["Artist"]
+        if not d.get("Album"): d["Album"] = mt["Album"]
+        if not d.get("Time") and mt["Time"]: d["Time"] = str(mt["Time"])
+    return d
+
 def get_status():
     d = {}
     for ln in mpd_cmd("status", "currentsong"):
         if ": " in ln: k, v = ln.split(": ", 1); d[k] = v
-    return d
+    return _enrich_track(d)
 
 _q_cache = (None, [])
 
@@ -552,13 +607,39 @@ def get_queue(pl_ver=None):
     items, cur = [], {}
     for ln in mpd_cmd("playlistinfo"):
         if ln.startswith("file: "):
-            if cur: items.append(cur)
+            if cur: items.append(_enrich_track(cur))
             cur = {"file": ln[6:]}
         elif ": " in ln: k, v = ln.split(": ", 1); cur[k] = v
-    if cur: items.append(cur)
+    if cur: items.append(_enrich_track(cur))
     if pl_ver is not None and items:
         _q_cache = (pl_ver, items)
     return items
+
+def _sync_ac4_queue():
+    global _q_cache
+    q = get_queue()
+    if not q:
+        mpd_cmd("update")
+        time.sleep(0.5)
+        all_f = [ln[6:] for ln in mpd_cmd("listall") if ln.startswith("file: ")]
+        if all_f:
+            cmds = ["clear"] + [f'add "{_ac4_stream_url(f).replace(chr(34), chr(92)+chr(34))}"' for f in all_f]
+            mpd_cmd(*cmds)
+        _q_cache = (None, [])
+        return get_queue()
+    cmds = []
+    for idx, tr in enumerate(q):
+        sf = tr.get("stream_file", "")
+        rf = tr.get("file", "")
+        if rf.lower().endswith(".m4a") and not sf.startswith(AC4_PREFIX):
+            u = _ac4_stream_url(rf).replace('"', '\"')
+            cmds.append(f"delete {idx}")
+            cmds.append(f'addid "{u}" {idx}')
+    if cmds:
+        mpd_cmd(*cmds)
+        _q_cache = (None, [])
+        return get_queue()
+    return q
 
 def build_upcoming(queue, cur_pos, shuf, rep, next_id):
     up = []
@@ -588,8 +669,7 @@ def main():
     track_play_sec, track_counted = 0.0, False
     last_tick, last_state, last_track, last_el = time.monotonic(), "", "", 0.0
     pending_recap_sec, last_flush = 0.0, time.monotonic()
-    q = get_queue()
-    if not q: mpd_cmd("update"); time.sleep(0.5); mpd_cmd("clear", 'add ""'); q = get_queue()
+    q = _sync_ac4_queue()
     try:
         tty.setraw(fd)
         while True:

@@ -66,9 +66,21 @@ for _ in range(600):
     st = dict(l.split(": ", 1) for l in mpd("status", "stats").splitlines() if ": " in l)
     if "updating_db" not in st: break
     time.sleep(0.1)
-st = dict(l.split(": ", 1) for l in mpd("status", "stats").splitlines() if ": " in l)
-if int(st.get("songs", 0)) > 0 and int(st.get("playlistlength", 0)) != int(st.get("songs", 0)):
-    mpd("clear", 'add ""')
+import urllib.parse
+def _mpd_uri(rel):
+    if rel.lower().endswith(".m4a"):
+        return "http://127.0.0.1:6605/stream.wav?f=" + urllib.parse.quote(rel, safe="")
+    return rel
+
+all_files = [l[6:] for l in mpd("listall").splitlines() if l.startswith("file: ")]
+cur_files = [l[6:] for l in mpd("playlistinfo").splitlines() if l.startswith("file: ")]
+expected_files = [_mpd_uri(f) for f in all_files]
+if expected_files and cur_files != expected_files:
+    cmds = ["command_list_begin", "clear"]
+    for u in expected_files:
+        cmds.append('add "' + u.replace('\\', '\\\\').replace('"', '\\"') + '"')
+    cmds.append("command_list_end")
+    mpd(*cmds)
 PY
 
 cleanup() {

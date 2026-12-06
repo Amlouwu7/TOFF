@@ -26,13 +26,8 @@ class ToffPlaybackService : Service() {
     private val notifId = 1301
 
     private val musicRootPath = "/storage/emulated/0/Music/Tidal"
-    private val ac4FifoPath = "/data/local/tmp/toff_ac4.fifo"
-
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var running = false
-    @Volatile private var activeAc4Track = ""
-    private var ac4Decoder: Ac4PcmDecoder? = null
-    private var ac4Thread: Thread? = null
 
     @Volatile private var lastKey = ""
     private var cachedFile = ""
@@ -56,10 +51,7 @@ class ToffPlaybackService : Service() {
                 override fun onPause() = sendMpdCmd("pause 1")
                 override fun onSkipToNext() = sendMpdCmd("next")
                 override fun onSkipToPrevious() = sendMpdCmd("previous")
-                override fun onStop() {
-                    stopAc4Stream()
-                    sendMpdCmd("stop")
-                }
+                override fun onStop() = sendMpdCmd("stop")
                 override fun onSeekTo(pos: Long) {
                     val targetMs = pos.coerceAtLeast(0L)
                     val sec = targetMs / 1000.0
@@ -106,101 +98,12 @@ class ToffPlaybackService : Service() {
             buildNotification("TOFF Bit-Perfect", "Iniciando motor ALSA...", "", "stop", 0L, 0L, null),
             fgType
         )
+        Ac4StreamServer.start(this)
         running = true
         Thread({ pollLoop() }, "TOFF-MpdPoller").start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
-
-    private fun findSuBin(): String? {
-        val bins = listOf(
-            "/debug_ramdisk/su",
-            "/sbin/su",
-            "/system/bin/su",
-            "/system/xbin/su",
-            "/data/adb/ksu/bin/su",
-            "/data/adb/ap/bin/su"
-        )
-        return bins.firstOrNull { File(it).canExecute() }
-    }
-
-    private fun ensureFifoExists(fifoPath: String): Boolean {
-        return try {
-            val f = File(fifoPath)
-            val su = findSuBin()
-            if (su != null) {
-                val cmd = "if [ ! -p '$fifoPath' ]; then rm -rf '$fifoPath'; mkfifo -m 666 '$fifoPath'; fi; chmod 666 '$fifoPath'; chmod 666 /data/local/tmp/toff_ac4.fmt 2>/dev/null || true"
-                val proc: java.lang.Process = Runtime.getRuntime().exec(arrayOf(su, "-c", cmd))
-                proc.waitFor()
-            } else if (!f.exists()) {
-                val proc: java.lang.Process = Runtime.getRuntime().exec(arrayOf("mkfifo", fifoPath))
-                proc.waitFor()
-            }
-            f.exists()
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun stopAc4Stream() {
-        activeAc4Track = ""
-        ac4Decoder?.stop()
-        ac4Decoder = null
-        ac4Thread = null
-    }
-
-    private fun startAc4Stream(relFile: String) {
-        if (activeAc4Track == relFile && ac4Thread?.isAlive == true) return
-        stopAc4Stream()
-        activeAc4Track = relFile
-
-        val fullPath = if (relFile.startsWith("/")) relFile else "$musicRootPath/$relFile"
-        val decoder = Ac4PcmDecoder { info ->
-            val infoFile = File("/data/local/tmp/toff_ac4.fmt")
-            try {
-                infoFile.writeText("rate=${info.sampleRate}\nchannels=${info.channelCount}\nencoding=${info.pcmEncoding}\n")
-            } catch (_: Exception) {}
-        }
-        ac4Decoder = decoder
-
-        val t = Thread({
-            try {
-                if (!ensureFifoExists(ac4FifoPath)) return@Thread
-                sendMpdCmd("pause 1")
-                FileOutputStream(ac4FifoPath).use { fos ->
-                    decoder.decodeFileToStream(fullPath, fos)
-                }
-            } catch (_: Exception) {
-            } finally {
-                val finishedCurrent = (activeAc4Track == relFile)
-                if (finishedCurrent) {
-                    activeAc4Track = ""
-                    sendMpdCmd("pause 0")
-                }
-            }
-        }, "TOFF-Ac4ToFifo")
-        ac4Thread = t
-        t.start()
-    }
-
-    private fun handleTrackFormatRouting(relFile: String, state: String) {
-        if (state == "stop" || relFile.isEmpty()) {
-            if (activeAc4Track.isNotEmpty()) {
-                stopAc4Stream()
-            }
-            return
-        }
-
-        val isM4a = relFile.endsWith(".m4a", ignoreCase = true)
-        if (isM4a && state == "play") {
-            startAc4Stream(relFile)
-        } else if (!isM4a && activeAc4Track.isNotEmpty()) {
-            stopAc4Stream()
-            if (state == "play") {
-                sendMpdCmd("pause 0")
-            }
-        }
-    }
 
     private fun sendMpdCmd(cmd: String) {
         Thread {
@@ -392,17 +295,28 @@ class ToffPlaybackService : Service() {
                 val info = queryMpdInfo()
                 if (info != null) {
                     val state = info["state"] ?: "stop"
-                    val relFile = info["file"] ?: ""
-                    handleTrackFormatRouting(relFile, state)
+                    val rawFile = info["file"] ?: ""
+                    val relFile = if (rawFile.startsWith("http://127.0.0.1:6605/") && rawFile.contains("?f=")) {
+                        val enc = rawFile.substringAfter("?f=").substringBefore("&")
+                        try { java.net.URLDecoder.decode(enc, "UTF-8") } catch (_: Exception) { rawFile }
+                    } else {
+                        rawFile
+                    }
+                    val isM4a = relFile.endsWith(".m4a", ignoreCase = true)
+                    val m4aMeta = if (isM4a && relFile.isNotEmpty()) Ac4StreamServer.getMetadata(this, relFile) else null
 
                     val title = info["Title"]?.takeIf { it.isNotBlank() }
+                        ?: m4aMeta?.title?.takeIf { it.isNotBlank() }
                         ?: File(relFile).nameWithoutExtension.takeIf { it.isNotBlank() }
                         ?: "TOFF Bit-Perfect"
-                    val artist = info["Artist"]?.takeIf { it.isNotBlank() } ?: "TOFF"
-                    val album = info["Album"]?.takeIf { it.isNotBlank() } ?: ""
-                    val isM4a = relFile.endsWith(".m4a", ignoreCase = true)
+                    val artist = info["Artist"]?.takeIf { it.isNotBlank() }
+                        ?: m4aMeta?.artist?.takeIf { it.isNotBlank() }
+                        ?: "TOFF"
+                    val album = info["Album"]?.takeIf { it.isNotBlank() }
+                        ?: m4aMeta?.album
+                        ?: ""
                     val badge = if (isM4a) {
-                        "Dolby Atmos AC-4 • ALSA"
+                        "Dolby Atmos AC-4 • 48 kHz • ALSA"
                     } else {
                         formatAudioBadge(info["audio"] ?: "")
                     }
@@ -415,6 +329,8 @@ class ToffPlaybackService : Service() {
                     val mpdDurMs = (durSec * 1000.0).toLong().coerceAtLeast(0L)
                     val durationMs = if (mpdDurMs > 0L) {
                         mpdDurMs
+                    } else if (m4aMeta != null && m4aMeta.durationMs > 0L) {
+                        m4aMeta.durationMs
                     } else if (isM4a && relFile.isNotEmpty()) {
                         extractMp4DurationMs(relFile)
                     } else 0L
@@ -429,9 +345,17 @@ class ToffPlaybackService : Service() {
 
                     if (relFile != cachedFile) {
                         cachedFile = relFile
-                        cachedArt = resolveCoverArt(relFile)
+                        cachedArt = resolveCoverArt(relFile) ?: if (isM4a) {
+                            Ac4StreamServer.extractEmbeddedArt(this, relFile)?.let {
+                                BitmapFactory.decodeByteArray(it, 0, it.size)
+                            }
+                        } else null
                     } else if (cachedArt == null && relFile.isNotEmpty()) {
-                        cachedArt = resolveCoverArt(relFile)
+                        cachedArt = resolveCoverArt(relFile) ?: if (isM4a) {
+                            Ac4StreamServer.extractEmbeddedArt(this, relFile)?.let {
+                                BitmapFactory.decodeByteArray(it, 0, it.size)
+                            }
+                        } else null
                     }
 
                     val displayTitle = when (state) {
@@ -631,7 +555,7 @@ class ToffPlaybackService : Service() {
     }
 
     private fun cleanupAlsaEngine() {
-        stopAc4Stream()
+        Ac4StreamServer.stop()
         Thread {
             try {
                 val bins = listOf("/debug_ramdisk/su", "/sbin/su", "/system/bin/su", "/system/xbin/su", "/data/adb/ksu/bin/su", "/data/adb/ap/bin/su")
