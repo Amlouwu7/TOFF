@@ -33,6 +33,7 @@ import com.amlouwu7.toff.tidal.AuthOutcome
 import com.amlouwu7.toff.tidal.TidalApiClient
 import com.amlouwu7.toff.tidal.TidalAuthManager
 import com.amlouwu7.toff.tidal.TidalDownloader
+import com.amlouwu7.toff.tidal.TidalParsers
 
 /**
  * UI de prueba mínima (Fase 1): biblioteca local (MediaStore + SAF),
@@ -491,23 +492,30 @@ class MainActivity : AppCompatActivity() {
                 (if (authErr != null) " Motivo: $authErr" else " Haz Login PKCE o importa auth.json.")
             return
         }
-        // UUID de playlist o URL tidal.com/.../playlist/{uuid} → endpoint de
-        // items con paginación; cualquier otro texto → búsqueda normal.
-        val playlistUuid = TidalApiClient.extractPlaylistUuid(query)
-        tvTidalProgress?.text = if (playlistUuid != null) {
-            "Cargando playlist $playlistUuid…"
-        } else {
-            "Buscando…"
+        // Prioridad: URL de track (tidal.com/(browse/)track/{id}[/u]) →
+        // UUID/URL de playlist → búsqueda por texto. Los números sueltos NO
+        // se tratan como ID (búsquedas tipo "1999" siguen funcionando).
+        val trackId = TidalParsers.extractTrackId(query)
+        val playlistUuid = if (trackId == null) TidalParsers.extractPlaylistUuid(query) else null
+        tvTidalProgress?.text = when {
+            trackId != null -> "Cargando track $trackId…"
+            playlistUuid != null -> "Cargando playlist $playlistUuid…"
+            else -> "Buscando…"
         }
         llTidalResults?.removeAllViews()
         val api = tidalApiMgr()
         Thread {
-            val results = if (playlistUuid != null) {
-                api.fetchPlaylistTracks(session, playlistUuid)
-            } else {
-                api.searchTracks(session, query)
+            val results = when {
+                trackId != null -> api.fetchTrackById(session, trackId.toLong())
+                playlistUuid != null -> api.fetchPlaylistTracks(session, playlistUuid)
+                else -> api.searchTracks(session, query)
             }
-            runOnUiThread { renderTidalResults(results, playlistUuid) }
+            val sourceLabel = when {
+                trackId != null -> "Track $trackId"
+                playlistUuid != null -> "Playlist $playlistUuid"
+                else -> null
+            }
+            runOnUiThread { renderTidalResults(results, sourceLabel) }
         }.start()
     }
 
@@ -516,35 +524,37 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderTidalResults(
         results: List<TidalApiClient.SearchResult>,
-        playlistUuid: String?
+        sourceLabel: String?
     ) {
         val container = llTidalResults ?: return
         val api = tidalApiMgr()
         container.removeAllViews()
         if (results.isEmpty()) {
-            tvTidalProgress?.text = if (playlistUuid != null) {
-                "Playlist $playlistUuid sin pistas. ${api.lastError ?: ""}"
-            } else {
-                "Sin resultados. ${api.lastError ?: ""}"
-            }
+            // El cliente trae el diagnóstico real (HTTP, totalNumberOfItems,
+            // items vistos, descartadas, claves del primer elemento, …).
+            val base = sourceLabel?.let { "$it sin pistas" } ?: "Sin resultados"
+            tvTidalProgress?.text = "$base. ${api.lastError ?: ""}"
             return
         }
-        val label = if (playlistUuid != null) {
-            "Playlist $playlistUuid: ${results.size} pistas"
-        } else {
-            "${results.size} resultados"
+        val label = when {
+            sourceLabel != null && results.size == 1 -> "$sourceLabel: 1 pista lista para descargar"
+            sourceLabel != null -> "$sourceLabel: ${results.size} pistas"
+            results.size == 1 -> "1 resultado"
+            else -> "${results.size} resultados"
         }
         tvTidalProgress?.text = "$label — toca ⬇ para descargar"
 
-        // Opción simple de lote: descarga todas saltando las ya existentes.
-        val batchBtn = Button(this).apply {
-            text = "⬇ Descargar todas (saltando existentes)"
-            textSize = 12f
-            setTextColor(0xFFE50914.toInt())
-            setBackgroundColor(0xFF141414.toInt())
-            setOnClickListener { downloadTidalBatch(results, currentTidalQuality()) }
+        // Opción de lote solo con más de una (para pista única basta el ⬇).
+        if (results.size > 1) {
+            val batchBtn = Button(this).apply {
+                text = "⬇ Descargar todas (saltando existentes)"
+                textSize = 12f
+                setTextColor(0xFFE50914.toInt())
+                setBackgroundColor(0xFF141414.toInt())
+                setOnClickListener { downloadTidalBatch(results, currentTidalQuality()) }
+            }
+            container.addView(batchBtn)
         }
-        container.addView(batchBtn)
         for (r in results) {
             container.addView(buildTidalResultRow(r))
         }

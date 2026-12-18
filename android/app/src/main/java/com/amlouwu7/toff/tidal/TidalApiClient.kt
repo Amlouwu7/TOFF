@@ -24,30 +24,14 @@ class TidalApiClient {
         private const val TAG = "TidalApi"
         private const val API_BASE = "https://api.tidal.com/v1"
         private const val USER_AGENT = "Mozilla/5.0"
-        private const val IMAGES_BASE = "https://resources.tidal.com/images"
-
-        private val PLAYLIST_UUID_RE =
-            Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-        private val PLAYLIST_URL_RE =
-            Regex("tidal\\.com/(?:browse/)?playlist/([0-9a-fA-F-]{36})", RegexOption.IGNORE_CASE)
-
-        /**
-         * Extrae el UUID de playlist si el texto de búsqueda es:
-         * - una URL tidal.com/browse/playlist/{uuid} o tidal.com/playlist/{uuid}
-         *   (mismo regex que tidal-dl-runner.py), o
-         * - un UUID pelado (ej. 1a3c9624-2097-4332-8f7f-ca8bcb17c27b).
-         * null si es texto normal (búsqueda por palabra clave).
-         */
-        fun extractPlaylistUuid(input: String): String? {
-            val s = input.trim()
-            PLAYLIST_URL_RE.find(s)?.let { return it.groupValues[1] }
-            if (PLAYLIST_UUID_RE.matches(s)) return s
-            return null
-        }
     }
 
     /** Último error de red/API (para mostrarlo en la UI). */
     @Volatile var lastError: String? = null
+        private set
+
+    /** Código HTTP del último request (0 = sin request / fallo de red). */
+    @Volatile var lastHttpCode: Int = 0
         private set
 
     data class SearchResult(
@@ -86,6 +70,7 @@ class TidalApiClient {
         limit: Int = 20
     ): List<SearchResult> {
         lastError = null
+        lastHttpCode = 0
         val q = URLEncoder.encode(query.trim(), "UTF-8")
         val url = "$API_BASE/search/tracks?query=$q&limit=$limit" +
             "&countryCode=${session.countryCode}"
@@ -93,78 +78,144 @@ class TidalApiClient {
         val items = json.optJSONArray("items") ?: return emptyList()
         val out = ArrayList<SearchResult>(items.length())
         for (i in 0 until items.length()) {
-            parseTrackItem(items.optJSONObject(i))?.let { out.add(it) }
+            toSearchResult(TidalParsers.parseTrackItem(items.optJSONObject(i)))
+                ?.let { out.add(it) }
         }
         Log.i(TAG, "searchTracks('$query'): ${out.size} resultados")
         return out
     }
 
     /**
-     * Pistas de una playlist por UUID, con paginación limit/offset
-     * (mismos parámetros que tidal-dl-runner.py:
-     * GET /v1/playlists/{uuid}/items?countryCode=…&limit=100&offset=… y
-     * totalNumberOfItems para el corte).
+     * Pista individual por ID (desde URL tidal.com/(browse/)track/{id}[/u]).
+     * GET /v1/tracks/{id}?countryCode=… devuelve el objeto track directo.
+     * Devuelve 0 o 1 resultados; en fallo, [lastError] con el detalle real.
+     */
+    fun fetchTrackById(
+        session: TidalAuthManager.Session,
+        trackId: Long
+    ): List<SearchResult> {
+        lastError = null
+        lastHttpCode = 0
+        val url = "$API_BASE/tracks/$trackId?countryCode=${session.countryCode}"
+        val json = getJson(url, session) ?: return emptyList()
+        return try {
+            val parsed = TidalParsers.parseTrackItem(json)
+            val sr = toSearchResult(parsed)
+            if (sr == null) {
+                lastError = "Track $trackId no parseable (HTTP $lastHttpCode, " +
+                    "claves: ${jsonKeys(json)})"
+                emptyList()
+            } else {
+                listOf(sr)
+            }
+        } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            emptyList()
+        }
+    }
+
+    /**
+     * Pistas de una playlist por UUID, con paginación limit/offset hasta
+     * totalNumberOfItems o página vacía (mismos parámetros que
+     * tidal-dl-runner.py). Los elementos vienen envueltos como
+     * { "item": {...track...}, "type": "track" } y se desenvuelven en
+     * [TidalParsers.parseTrackItem].
+     *
+     * Si tras parsear queda 0, [lastError] lleva el diagnóstico REAL
+     * (HTTP, totalNumberOfItems, items vistos, descartadas, claves del primer
+     * elemento y primer error de parseo) en vez de un simple "sin pistas".
      */
     fun fetchPlaylistTracks(
         session: TidalAuthManager.Session,
         playlistUuid: String,
-        maxItems: Int = 1000
+        maxItems: Int = 2000
     ): List<SearchResult> {
         lastError = null
+        lastHttpCode = 0
         val out = ArrayList<SearchResult>()
         var offset = 0
+        var itemsSeen = 0
+        var discarded = 0
+        var totalSeen = -1
+        var firstItemKeys = ""
+        var firstParseError: String? = null
         try {
             while (offset < maxItems) {
                 val url = "$API_BASE/playlists/$playlistUuid/items" +
                     "?countryCode=${session.countryCode}&limit=100&offset=$offset"
-                val json = getJson(url, session) ?: break
+                val json = getJson(url, session)
+                if (json == null) break // getJson ya registró lastError/lastHttpCode
+                if (totalSeen < 0) totalSeen = json.optInt("totalNumberOfItems", -1)
                 val items = json.optJSONArray("items") ?: break
                 val batchCount = items.length()
                 if (batchCount == 0) break
                 for (i in 0 until batchCount) {
-                    parseTrackItem(items.optJSONObject(i))?.let { out.add(it) }
+                    val raw = items.optJSONObject(i)
+                    if (raw == null) {
+                        discarded++
+                        continue
+                    }
+                    if (firstItemKeys.isEmpty()) firstItemKeys = jsonKeys(raw)
+                    itemsSeen++
+                    try {
+                        val sr = toSearchResult(TidalParsers.parseTrackItem(raw))
+                        if (sr != null) out.add(sr) else discarded++
+                    } catch (t: Throwable) {
+                        discarded++
+                        if (firstParseError == null) {
+                            firstParseError = "${t.javaClass.simpleName}: ${t.message}"
+                        }
+                    }
                     if (out.size >= maxItems) break
                 }
-                val total = json.optInt("totalNumberOfItems", -1)
                 offset += batchCount
                 if (batchCount < 100) break
-                if (total > 0 && offset >= total) break
+                if (totalSeen > 0 && offset >= totalSeen) break
             }
         } catch (t: Throwable) {
             lastError = "${t.javaClass.simpleName}: ${t.message}"
             Log.w(TAG, "fetchPlaylistTracks falló", t)
         }
-        Log.i(TAG, "fetchPlaylistTracks($playlistUuid): ${out.size} pistas")
+        if (out.isEmpty()) {
+            val detail = buildString {
+                append("Playlist sin pistas parseables")
+                append(": HTTP=$lastHttpCode")
+                append(", totalNumberOfItems=$totalSeen")
+                append(", itemsVistos=$itemsSeen")
+                append(", parseadas=0")
+                append(", descartadas=$discarded")
+                if (firstItemKeys.isNotEmpty()) append(", clavesPrimerItem=[$firstItemKeys]")
+                if (firstParseError != null) append(", primerErrorParseo=$firstParseError")
+                if (lastError != null) append(", ultimoError=($lastError)")
+            }
+            lastError = detail
+            Log.w(TAG, detail)
+        } else {
+            Log.i(TAG, "fetchPlaylistTracks($playlistUuid): ${out.size} pistas")
+        }
         return out
     }
 
-    /** Mapea un item de track (search/playlist) a [SearchResult]; null si no es descargable. */
-    private fun parseTrackItem(it: org.json.JSONObject?): SearchResult? {
-        it ?: return null
-        if (!it.optBoolean("allowStreaming", false)) return null
-        val id = it.optLong("id")
-        if (id <= 0L) return null
-        val title = it.optString("title").orEmpty()
-        val artist = it.optString("artist").orEmpty().ifBlank {
-            // Algunos dispositivos devuelven "artists" (contribuyentes).
-            val artists = it.optJSONArray("artists")
-            if (artists != null && artists.length() > 0) {
-                artists.optJSONObject(0)?.optString("name").orEmpty()
-            } else ""
+    private fun jsonKeys(o: org.json.JSONObject): String {
+        return try {
+            val it = o.keys()
+            val sb = StringBuilder()
+            while (it.hasNext()) sb.append(it.next()).append(",")
+            sb.toString().trimEnd(',')
+        } catch (_: Throwable) {
+            "?"
         }
-        val album = it.optJSONObject("album")
-        val albumTitle = album?.optString("title").orEmpty()
-        val coverId = album?.optString("cover").orEmpty()
-        val coverUrl = if (coverId.isNotBlank()) {
-            "$IMAGES_BASE/${coverId.replace('/', '-')}/640x640.jpg"
-        } else null
+    }
+
+    private fun toSearchResult(p: TidalParsers.ParsedTrack?): SearchResult? {
+        p ?: return null
         return SearchResult(
-            trackId = id,
-            title = title.ifBlank { "Track $id" },
-            artist = artist.ifBlank { "Desconocido" },
-            album = albumTitle,
-            durationSec = it.optInt("duration", 0),
-            coverUrl = coverUrl,
+            trackId = p.trackId,
+            title = p.title,
+            artist = p.artist.ifBlank { "Desconocido" },
+            album = p.album,
+            durationSec = p.durationSec,
+            coverUrl = p.coverUrl,
             allowStreaming = true
         )
     }
@@ -231,6 +282,7 @@ class TidalApiClient {
         return try {
             conn = openWithRedirects(url, session)
             val code = conn.responseCode
+            lastHttpCode = code
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
             when {
