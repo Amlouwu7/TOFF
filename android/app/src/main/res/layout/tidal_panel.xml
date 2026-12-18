@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="#000000">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="14dp">
+
+        <TextView
+            android:id="@+id/tv_tidal_session"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Sesión: …"
+            android:textColor="#EEEEEE"
+            android:textSize="13sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btn_tidal_login"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:background="#141414"
+                android:text="Login PKCE"
+                android:textAllCaps="false"
+                android:textColor="#E50914"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btn_tidal_import"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:background="#141414"
+                android:text="Importar auth.json"
+                android:textAllCaps="false"
+                android:textColor="#EEEEEE"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btn_tidal_logout"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:background="#141414"
+                android:text="Cerrar sesión"
+                android:textAllCaps="false"
+                android:textColor="#EEEEEE"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <EditText
+            android:id="@+id/et_tidal_client_id"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="client_id (opcional; por defecto el de Android/tiddl)"
+            android:inputType="text"
+            android:textColor="#EEEEEE"
+            android:textColorHint="#888888"
+            android:textSize="12sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/et_tidal_search"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="Buscar canción, artista o álbum…"
+                android:inputType="text"
+                android:textColor="#EEEEEE"
+                android:textColorHint="#888888"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btn_tidal_search"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="#141414"
+                android:text="Buscar"
+                android:textAllCaps="false"
+                android:textColor="#EEEEEE"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <Spinner
+            android:id="@+id/sp_tidal_quality"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <TextView
+            android:id="@+id/tv_tidal_progress"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text=""
+            android:textColor="#E50914"
+            android:textSize="12sp" />
+
+        <LinearLayout
+            android:id="@+id/ll_tidal_results"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="vertical" />
+    </LinearLayout>
+</ScrollView>

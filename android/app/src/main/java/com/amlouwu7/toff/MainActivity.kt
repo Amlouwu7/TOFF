@@ -1,6 +1,7 @@
 package com.amlouwu7.toff
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -9,10 +10,16 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.view.Gravity
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +29,9 @@ import com.amlouwu7.toff.audio.AudioBackendSelector
 import com.amlouwu7.toff.engine.PlaybackEngine
 import com.amlouwu7.toff.library.LibraryRepository
 import com.amlouwu7.toff.library.Track
+import com.amlouwu7.toff.tidal.TidalApiClient
+import com.amlouwu7.toff.tidal.TidalAuthManager
+import com.amlouwu7.toff.tidal.TidalDownloader
 
 /**
  * UI de prueba mínima (Fase 1): biblioteca local (MediaStore + SAF),
@@ -38,9 +48,28 @@ class MainActivity : AppCompatActivity() {
     private var bound = false
     private var tracks: List<Track> = emptyList()
     private var scanning = false
+    private var libraryInfo: String = ""
 
     private lateinit var statusText: TextView
     private lateinit var trackList: ListView
+
+    // --- Fase 2: TIDAL (cliente nativo + descargas) ---
+    private val prefs by lazy { getSharedPreferences("toff_prefs", Context.MODE_PRIVATE) }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var tidalAuth: TidalAuthManager? = null
+    private var tidalApi: TidalApiClient? = null
+    private var tidalDownloader: TidalDownloader? = null
+    private var pendingTidalLogin: TidalAuthManager.PendingLogin? = null
+    private var downloadingTidal = false
+    private val tidalQualityValues = listOf(
+        TidalDownloader.Q_HIRESS, TidalDownloader.Q_LOSSLESS, TidalDownloader.Q_LOW
+    )
+
+    // Vistas del panel TIDAL (vivas mientras el diálogo está abierto)
+    private var tvTidalSession: TextView? = null
+    private var tvTidalProgress: TextView? = null
+    private var llTidalResults: LinearLayout? = null
+    private var spTidalQuality: Spinner? = null
 
     private val uiListener = object : PlaybackEngine.Listener {
         override fun onTrackStarted(track: Track, format: com.amlouwu7.toff.audio.PcmFormat?, backend: com.amlouwu7.toff.audio.AudioOutputBackend?) {
@@ -88,12 +117,40 @@ class MainActivity : AppCompatActivity() {
             val uri: Uri = result.data?.data ?: return@registerForActivityResult
             try {
                 contentResolver.takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
             } catch (_: Exception) {
             }
+            // La carpeta elegida es fuente de escaneo Y destino de descargas.
+            prefs.edit().putString("saf_tree_uri", uri.toString()).apply()
+            Toast.makeText(this, "Carpeta configurada (escaneo + descargas)", Toast.LENGTH_SHORT).show()
             scanSaFTree(uri)
         }
+    }
+
+    private val tidalImportLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val clientId = prefs.getString("tidal_client_id", TidalAuthManager.DEFAULT_CLIENT_ID)
+            ?: TidalAuthManager.DEFAULT_CLIENT_ID
+        Thread {
+            val text = try {
+                contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            } catch (_: Throwable) {
+                null
+            }
+            val session = if (text != null) tidalAuthMgr().importAuthJson(text, clientId) else null
+            runOnUiThread {
+                if (session != null) {
+                    Toast.makeText(this, "Sesión importada (auth.json)", Toast.LENGTH_SHORT).show()
+                    updateTidalSession()
+                } else {
+                    Toast.makeText(this, "auth.json no válido (falta 'token')", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -111,6 +168,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btn_next).setOnClickListener { service?.playbackEngine()?.next() }
         findViewById<Button>(R.id.btn_rescan).setOnClickListener { scanLibrary() }
         findViewById<Button>(R.id.btn_folder).setOnClickListener { openFolderPicker() }
+        findViewById<Button>(R.id.btn_tidal).setOnClickListener { showTidalDialog() }
 
         trackList.setOnItemClickListener { _, _, position, _ ->
             service?.playFrom(tracks, position)
@@ -217,7 +275,7 @@ class MainActivity : AppCompatActivity() {
     private fun setTracks(list: List<Track>, source: String) {
         tracks = list
         trackList.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, list)
-        statusText.text = "Biblioteca ($source): ${list.size} pistas. Toca una para reproducir."
+        libraryInfo = "Biblioteca ($source): ${list.size} pistas — toca una para reproducir"
         refreshStatus()
     }
 
@@ -254,11 +312,231 @@ class MainActivity : AppCompatActivity() {
             sb.append('\n').append("Posición: ")
                 .append(fmtTime(eng.positionMs)).append(" / ").append(fmtTime(dur))
         }
+        if (libraryInfo.isNotEmpty()) {
+            sb.append('\n').append(libraryInfo)
+        }
         statusText.text = sb.toString()
     }
 
     private fun fmtTime(ms: Long): String {
         val totalSec = ms / 1000
         return "%d:%02d".format(totalSec / 60, totalSec % 60)
+    }
+
+    // ================= Fase 2: TIDAL (cliente nativo) =================
+
+    private fun tidalAuthMgr(): TidalAuthManager =
+        tidalAuth ?: TidalAuthManager(this).also { tidalAuth = it }
+
+    private fun tidalApiMgr(): TidalApiClient =
+        tidalApi ?: TidalApiClient().also { tidalApi = it }
+
+    private fun tidalDownloaderMgr(): TidalDownloader =
+        tidalDownloader ?: TidalDownloader(this, tidalAuthMgr(), tidalApiMgr())
+            .also { tidalDownloader = it }
+
+    private fun showTidalDialog() {
+        val view = layoutInflater.inflate(R.layout.tidal_panel, null)
+        tvTidalSession = view.findViewById(R.id.tv_tidal_session)
+        tvTidalProgress = view.findViewById(R.id.tv_tidal_progress)
+        llTidalResults = view.findViewById(R.id.ll_tidal_results)
+        spTidalQuality = view.findViewById(R.id.sp_tidal_quality)
+        val etClientId = view.findViewById<EditText>(R.id.et_tidal_client_id)
+        val etSearch = view.findViewById<EditText>(R.id.et_tidal_search)
+
+        etClientId.setText(
+            prefs.getString("tidal_client_id", TidalAuthManager.DEFAULT_CLIENT_ID)
+                ?: TidalAuthManager.DEFAULT_CLIENT_ID
+        )
+
+        val qLabels = listOf("MAX (HI_RES_LOSSLESS)", "HIGH (LOSSLESS)", "LOW (AAC)")
+        spTidalQuality?.adapter =
+            ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, qLabels)
+
+        updateTidalSession()
+
+        view.findViewById<Button>(R.id.btn_tidal_login).setOnClickListener {
+            val cid = etClientId.text.toString().trim()
+                .ifBlank { TidalAuthManager.DEFAULT_CLIENT_ID }
+            prefs.edit().putString("tidal_client_id", cid).apply()
+            startTidalLogin(cid)
+        }
+        view.findViewById<Button>(R.id.btn_tidal_import).setOnClickListener {
+            tidalImportLauncher.launch(arrayOf("*/*"))
+        }
+        view.findViewById<Button>(R.id.btn_tidal_logout).setOnClickListener {
+            tidalAuthMgr().clearSession()
+            updateTidalSession()
+        }
+        view.findViewById<Button>(R.id.btn_tidal_search).setOnClickListener {
+            doTidalSearch(etSearch.text.toString().trim())
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("TOFF × TIDAL — descargas nativas")
+            .setView(view)
+            .setPositiveButton("Cerrar", null)
+            .show()
+    }
+
+    private fun updateTidalSession() {
+        val tv = tvTidalSession ?: return
+        val s = tidalAuthMgr().loadSession()
+        tv.text = if (s == null) {
+            "Sesión: ✗ sin autenticar (Login PKCE o importar auth.json)"
+        } else {
+            val exp = if (s.isExpired()) " (expirada; se refrescará al usar)" else ""
+            "Sesión: ✓ user=${s.userId.ifBlank { "?" }} · país=${s.countryCode}" +
+                " · expira en ${s.expiresInSeconds() / 3600}h$exp"
+        }
+    }
+
+    /**
+     * Login PKCE (S256): abre login.tidal.com/authorize en el navegador y
+     * pide pegar la URL de redirección con ?code=… (mismo flujo práctico que
+     * tiddl, sin depender de un redirect_uri registrado para esta app).
+     */
+    private fun startTidalLogin(clientId: String) {
+        val pending = tidalAuthMgr().beginPkceLogin(clientId)
+        pendingTidalLogin = pending
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(pending.authUrl)))
+        } catch (_: Throwable) {
+            Toast.makeText(this, "No se pudo abrir el navegador", Toast.LENGTH_SHORT).show()
+        }
+        val input = EditText(this).apply {
+            hint = "URL con ?code=…"
+            setTextColor(0xFFFFFFFF.toInt())
+            setHintTextColor(0xFF888888.toInt())
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Pegar URL de redirección")
+            .setMessage(
+                "1) Inicia sesión en TIDAL en el navegador.\n" +
+                    "2) Al terminar, copia la URL completa de redirección " +
+                    "(…?code=…)\n" +
+                    "3) Pégala aquí para intercambiar el code por tokens (PKCE)."
+            )
+            .setView(input)
+            .setPositiveButton("Intercambiar") { _, _ ->
+                val p = pendingTidalLogin ?: return@setPositiveButton
+                val text = input.text.toString().trim()
+                Thread {
+                    val session = tidalAuthMgr().completePkceLogin(p, text, clientId)
+                    runOnUiThread {
+                        if (session != null) {
+                            Toast.makeText(this, "Sesión TIDAL OK", Toast.LENGTH_SHORT).show()
+                            updateTidalSession()
+                        } else {
+                            Toast.makeText(
+                                this,
+                                "No se pudo completar el login (¿pegaste la URL con ?code=…?)",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }.start()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun doTidalSearch(query: String) {
+        if (query.isEmpty()) return
+        val session = tidalAuthMgr().validSession()
+        if (session == null) {
+            tvTidalProgress?.text = "Sin sesión TIDAL: haz Login PKCE o importa auth.json"
+            return
+        }
+        tvTidalProgress?.text = "Buscando…"
+        llTidalResults?.removeAllViews()
+        val api = tidalApiMgr()
+        Thread {
+            val results = api.searchTracks(session, query)
+            runOnUiThread {
+                val container = llTidalResults ?: return@runOnUiThread
+                container.removeAllViews()
+                if (results.isEmpty()) {
+                    tvTidalProgress?.text = "Sin resultados. ${api.lastError ?: ""}"
+                    return@runOnUiThread
+                }
+                tvTidalProgress?.text = "${results.size} resultados — toca ⬇ para descargar"
+                for (r in results) {
+                    container.addView(buildTidalResultRow(r))
+                }
+            }
+        }.start()
+    }
+
+    private fun buildTidalResultRow(r: TidalApiClient.SearchResult): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 8, 0, 8)
+        }
+        val dur = if (r.durationSec > 0) {
+            " (%d:%02d)".format(r.durationSec / 60, r.durationSec % 60)
+        } else ""
+        val info = TextView(this).apply {
+            text = "${r.title} — ${r.artist}$dur\n${r.album}"
+            setTextColor(0xFFEEEEEE.toInt())
+            setTextSize(12f)
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            )
+        }
+        val btn = Button(this).apply {
+            text = "⬇"
+            textSize = 12f
+            setTextColor(0xFFE50914.toInt())
+            setBackgroundColor(0xFF141414.toInt())
+            setOnClickListener {
+                val quality = tidalQualityValues[spTidalQuality?.selectedItemPosition ?: 0]
+                downloadTidalTrack(r, quality)
+            }
+        }
+        row.addView(info)
+        row.addView(btn)
+        return row
+    }
+
+    private fun downloadTidalTrack(r: TidalApiClient.SearchResult, quality: String) {
+        if (downloadingTidal) {
+            Toast.makeText(this, "Ya hay una descarga en curso", Toast.LENGTH_SHORT).show()
+            return
+        }
+        downloadingTidal = true
+        tvTidalProgress?.text = "Iniciando descarga ($quality)…"
+        val safTree = prefs.getString("saf_tree_uri", null)?.let { Uri.parse(it) }
+        Thread {
+            val res = tidalDownloaderMgr().download(r, quality, safTree) { p ->
+                val txt = if (p.percent >= 0) {
+                    "${p.phase} ${p.percent}% (${p.bytesDone / 1048576} MB / ${p.bytesTotal / 1048576} MB)"
+                } else {
+                    "${p.phase} ${p.bytesDone / 1048576} MB"
+                }
+                runOnUiThread { tvTidalProgress?.text = txt }
+            }
+            runOnUiThread {
+                downloadingTidal = false
+                tvTidalProgress?.text = res.message
+                if (res.success) {
+                    Toast.makeText(
+                        this, "Descarga completa: ${res.fileName}", Toast.LENGTH_LONG
+                    ).show()
+                    refreshLibraryAfterDownload()
+                }
+            }
+        }.start()
+    }
+
+    /** Refresco automático de la biblioteca al terminar una descarga. */
+    private fun refreshLibraryAfterDownload() {
+        // MediaStore tarda un momento tras IS_PENDING=0: escaneo inmediato + reintento.
+        scanLibrary()
+        val saf = prefs.getString("saf_tree_uri", null)
+        mainHandler.postDelayed({
+            if (saf != null) scanSaFTree(Uri.parse(saf)) else scanLibrary()
+        }, 2000)
     }
 }
