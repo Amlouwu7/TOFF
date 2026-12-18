@@ -35,17 +35,19 @@ class LibraryRepository(private val context: Context) {
         const val TAG = "LibraryRepository"
 
         /**
-         * Marcas de ruta (subcadena, case-insensitive) de carpetas que no son
-         * música de escucha. Solo afecta al escaneo MediaStore; el selector de
-         * carpeta SAF queda intacto.
+         * Nombres de carpeta considerados basura (notificación, alarma,
+         * ringtone, podcasts y buzón de WhatsApp). Se comparan contra cada
+         * SEGMENTO exacto de la ruta (no como substring) para no excluir por
+         * error música legítima: "Music", "TOFF", "Download" ni ningún otro
+         * segmento ajeno matchean esta lista. Solo afecta al escaneo
+         * MediaStore; el selector de carpeta SAF queda intacto.
          */
-        private val EXCLUDED_PATH_MARKERS = listOf(
-            "/WhatsApp Audio",
-            "/WhatsApp/Media/WhatsApp Audio",
-            "/Notifications",
-            "/Ringtones",
-            "/Alarms",
-            "/Podcasts"
+        private val EXCLUDED_FOLDER_NAMES = setOf(
+            "WhatsApp Audio",
+            "Notifications",
+            "Ringtones",
+            "Alarms",
+            "Podcasts"
         )
 
         /** Duración mínima (ms) para considerar una pista "música" y no un clip. */
@@ -275,8 +277,16 @@ class LibraryRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Exclude solo si ALGÚN segmento de la ruta coincide exactamente con un
+     * nombre de carpeta basura. Un substring amplio daba falsos positivos
+     * (p. ej. "Download/RingtonesBackup/" quedaba excluido por contener
+     * "/Ringtones"); con segmentos exactos eso ya no ocurre.
+     */
     private fun isExcludedPath(path: String): Boolean {
         if (path.isBlank()) return false // DATA NULL/vacío NUNCA descarta
-        return EXCLUDED_PATH_MARKERS.any { path.contains(it, ignoreCase = true) }
+        return path.split('/').any { seg ->
+            seg.isNotBlank() && EXCLUDED_FOLDER_NAMES.any { seg.equals(it, ignoreCase = true) }
+        }
     }
 }

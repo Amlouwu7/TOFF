@@ -597,9 +597,20 @@ private object SecureSessionStore {
     }
 
     private fun writeBlob(plaintext: String, key: SecretKey) {
-        val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        // El Keystore exige randomizedEncryptionRequired=true (default): el IV
+        // lo genera el propio Keystore y NO se permite pasárselo al caller en
+        // ENCRYPT_MODE (si no: InvalidAlgorithmParameterException
+        // "Caller-provided IV not permitted"). Por eso se init SIN parámetros
+        // y el IV resultante se lee con cipher.iv y se guarda con el ciphertext.
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+            ?: throw IllegalStateException("El Keystore no devolvió IV tras init(ENCRYPT_MODE)")
+        if (iv.isEmpty()) throw IllegalStateException("IV vacío devuelto por el Keystore")
+        // GCM usa IV de 12 bytes; el formato del blob asume ese prefijo fijo.
+        if (iv.size != 12) {
+            throw IllegalStateException("IV inesperado de ${iv.size} bytes (GCM usa 12)")
+        }
         val ct = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
         val blob = Base64.encodeToString(iv + ct, Base64.NO_WRAP)
         // commit() síncrono: el roundtrip de verificación depende de que el
