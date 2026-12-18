@@ -22,6 +22,26 @@ import android.provider.OpenableColumns
  */
 class LibraryRepository(private val context: Context) {
 
+    companion object {
+        /**
+         * Marcas de ruta (subcadena, case-insensitive) de carpetas que no son
+         * música de escucha: sonidos de notificación, alarma, ringtone y el
+         * buzón de WhatsApp. Solo afecta al escaneo MediaStore; el selector de
+         * carpeta SAF queda intacto.
+         */
+        private val EXCLUDED_PATH_MARKERS = listOf(
+            "/WhatsApp Audio",
+            "/WhatsApp/Media/WhatsApp Audio",
+            "/Notifications",
+            "/Ringtones",
+            "/Alarms",
+            "/Podcasts"
+        )
+
+        /** Duración mínima (ms) para considerar una pista "música" y no un clip. */
+        private const val MIN_DURATION_MS = 15_000L
+    }
+
     /** Escanea la biblioteca completa vía MediaStore (orden alfabético). */
     fun scanMediaStore(limit: Int = 5000): List<Track> {
         val out = ArrayList<Track>()
@@ -32,7 +52,8 @@ class LibraryRepository(private val context: Context) {
             MediaStore.Audio.Media.ALBUM,
             MediaStore.Audio.Media.DURATION,
             MediaStore.Audio.Media.DISPLAY_NAME,
-            MediaStore.Audio.Media.SIZE
+            MediaStore.Audio.Media.SIZE,
+            MediaStore.Audio.Media.DATA
         )
         val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
         val sortOrder = "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
@@ -51,8 +72,17 @@ class LibraryRepository(private val context: Context) {
                 val durCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
                 val nameCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
                 val sizeCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+                val dataCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
                 while (c.moveToNext() && out.size < limit) {
                     val id = c.getLong(idCol)
+                    val durationMs = c.getLong(durCol)
+                    val path = c.getString(dataCol).orEmpty()
+
+                    // Filtro de basura (solo pruebas limpias): carpetas de
+                    // notificación/alarma/ringtone/WhatsApp Audio y clips < 15 s.
+                    if (isExcludedPath(path)) continue
+                    if (durationMs in 1 until MIN_DURATION_MS) continue
+
                     val uri = ContentUris.withAppendedId(
                         MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id
                     )
@@ -63,7 +93,7 @@ class LibraryRepository(private val context: Context) {
                             title = c.getString(titleCol).orEmpty(),
                             artist = c.getString(artistCol).orEmpty(),
                             album = c.getString(albumCol).orEmpty(),
-                            durationMs = c.getLong(durCol),
+                            durationMs = durationMs,
                             displayName = c.getString(nameCol).orEmpty(),
                             sizeBytes = c.getLong(sizeCol)
                         )
@@ -74,6 +104,11 @@ class LibraryRepository(private val context: Context) {
             // Sin permiso o MediaStore no disponible: biblioteca vacía.
         }
         return out
+    }
+
+    private fun isExcludedPath(path: String): Boolean {
+        if (path.isBlank()) return false
+        return EXCLUDED_PATH_MARKERS.any { path.contains(it, ignoreCase = true) }
     }
 
     /**

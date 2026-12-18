@@ -7,10 +7,12 @@ import android.net.Uri
 
 /**
  * Crea el decodificador adecuado para una pista inspeccionando sus pistas de
- * audio reales (no por extensión): FLAC, AC-4 o AAC/M4A.
+ * audio reales (no por extensión): FLAC, AC-4, AAC/M4A y, para el resto de
+ * códecs de audio (MP3, Opus, ALAC, etc.), un decodificador MediaCodec
+ * genérico.
  *
- * Devuelve null si el formato no está soportado en la Fase 1 (p. ej. MP3 u
- * Opus); el motor omite la pista y continúa con la siguiente.
+ * Devuelve null solo si la pista no tiene ninguna pista de audio decodable;
+ * el motor omite la pista y continúa con la siguiente.
  */
 object DecoderFactory {
 
@@ -24,6 +26,10 @@ object DecoderFactory {
             mime.equals(MIME_FLAC, ignoreCase = true) -> FlacDecoder()
             mime.equals(MIME_AC4, ignoreCase = true) -> Ac4Decoder()
             mime.equals(MIME_MP4A_AAC, ignoreCase = true) -> Mp4AacDecoder()
+            // MP3 (audio/mpeg), Opus (audio/opus), ALAC, etc.: decodificador
+            // genérico MediaCodec. Cualquier códec de audio con decoder en el
+            // dispositivo se reproduce sin root.
+            mime.startsWith("audio/", ignoreCase = true) -> GenericAudioDecoder(mime)
             else -> null
         }
     }

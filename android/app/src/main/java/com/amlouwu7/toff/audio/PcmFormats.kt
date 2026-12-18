@@ -53,6 +53,12 @@ object PcmConverter {
     /**
      * Convierte [size] bytes de [src] de [from] a [to] (constantes
      * [AudioFormat]). Si from == to devuelve la misma referencia.
+     *
+     * Lee cada muestra de origen (interleaved, little-endian) a un float
+     * normalizado [-1, 1] —representable sin pérdida para audio ≤24-bit— y la
+     * escribe en el empaquetado de destino. Así el stride y el empaquetado
+     * (8-bit unsigned, 16-bit, 24-bit packed de 3 bytes, 32-bit int, float) se
+     * respetan sin perder los bits bajos del origen.
      */
     fun convert(src: ByteArray, size: Int, from: Int, to: Int): ByteArray {
         if (from == to || size <= 0) return src
@@ -66,64 +72,48 @@ object PcmConverter {
 
         for (i in 0 until frames) {
             val base = i * srcBytes
-            when (from) {
-                AudioFormat.ENCODING_PCM_8BIT -> {
-                    val s = ((src[base].toInt() and 0xFF) - 128) shl 8
-                    writeSample(outBuf, to, s)
-                }
-                AudioFormat.ENCODING_PCM_16BIT -> {
-                    val s = inBuf.getShort(base).toInt()
-                    writeSample(outBuf, to, s)
-                }
+            // Muestra de origen → float [-1, 1] (pérdida solo >24-bit).
+            val f: Float = when (from) {
+                AudioFormat.ENCODING_PCM_8BIT ->
+                    ((src[base].toInt() and 0xFF) - 128) / 128f
+                AudioFormat.ENCODING_PCM_16BIT ->
+                    inBuf.getShort(base).toFloat() / 32768f
                 AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
                     val b0 = src[base].toInt() and 0xFF
                     val b1 = src[base + 1].toInt()
                     val b2 = src[base + 2].toInt()
-                    var s = (b2 shl 16) or (b1 shl 8) or b0
-                    if (s and 0x800000 != 0) s = s or -0x1000000 // sign extend 24->32
-                    s = s shr 8 // alinear a 16 bits lógicos para writeSample
-                    writeSample(outBuf, to, s)
+                    var v = (b2 shl 16) or (b1 shl 8) or b0
+                    if (v and 0x800000 != 0) v = v or -0x1000000 // sign-extend 24→32
+                    v / 8388608f
                 }
-                AudioFormat.ENCODING_PCM_FLOAT -> {
-                    val f = inBuf.getFloat(base)
-                    val s = (f.coerceIn(-1f, 1f) * 32767f).roundToInt()
-                    writeSample(outBuf, to, s)
+                AudioFormat.ENCODING_PCM_FLOAT ->
+                    inBuf.getFloat(base)
+                AudioFormat.ENCODING_PCM_32BIT ->
+                    inBuf.getInt(base).toFloat() / 2147483648f
+                else ->
+                    inBuf.getShort(base).toFloat() / 32768f
+            }
+            // Float → destino.
+            when (to) {
+                AudioFormat.ENCODING_PCM_8BIT ->
+                    outBuf.put(((f.coerceIn(-1f, 1f) * 127f).roundToInt() + 128).toByte())
+                AudioFormat.ENCODING_PCM_16BIT ->
+                    outBuf.putShort((f.coerceIn(-1f, 1f) * 32767f).roundToInt().toShort())
+                AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                    val v = (f.coerceIn(-1f, 1f) * 8388607f).roundToInt()
+                    outBuf.put((v and 0xFF).toByte())
+                    outBuf.put(((v shr 8) and 0xFF).toByte())
+                    outBuf.put(((v shr 16) and 0xFF).toByte())
                 }
-                AudioFormat.ENCODING_PCM_32BIT -> {
-                    val s32 = inBuf.getInt(base)
-                    if (to == AudioFormat.ENCODING_PCM_FLOAT) {
-                        outBuf.putFloat(s32 / 2147483648f)
-                    } else {
-                        writeSample(outBuf, to, s32 shr 16)
-                    }
-                }
-                else -> {
-                    // Desconocido: asumir 16-bit LE (best effort).
-                    val s = inBuf.getShort(base).toInt()
-                    writeSample(outBuf, to, s)
-                }
+                AudioFormat.ENCODING_PCM_FLOAT ->
+                    outBuf.putFloat(f.coerceIn(-1f, 1f))
+                AudioFormat.ENCODING_PCM_32BIT ->
+                    outBuf.putInt((f.coerceIn(-1f, 1f) * 2147483647f).roundToInt())
+                else ->
+                    outBuf.putShort((f.coerceIn(-1f, 1f) * 32767f).roundToInt().toShort())
             }
         }
         return out
-    }
-
-    private fun writeSample(outBuf: ByteBuffer, to: Int, s16: Int) {
-        when (to) {
-            AudioFormat.ENCODING_PCM_8BIT ->
-                outBuf.put((((s16 shr 8) + 128) and 0xFF).toByte())
-            AudioFormat.ENCODING_PCM_16BIT ->
-                outBuf.putShort(s16.coerceIn(-32768, 32767).toShort())
-            AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
-                val v = s16 shl 8
-                outBuf.put((v and 0xFF).toByte())
-                outBuf.put(((v shr 8) and 0xFF).toByte())
-                outBuf.put(((v shr 16) and 0xFF).toByte())
-            }
-            AudioFormat.ENCODING_PCM_FLOAT ->
-                outBuf.putFloat(s16 / 32768f)
-            else ->
-                outBuf.putShort(s16.coerceIn(-32768, 32767).toShort())
-        }
     }
 
     /** Utilidad de diagnóstico: pico absoluto de una muestra 16-bit. */

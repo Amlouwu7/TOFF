@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import com.amlouwu7.toff.audio.AudioBackendSelector
@@ -14,7 +15,9 @@ import com.amlouwu7.toff.audio.AudioOutputBackend
 import com.amlouwu7.toff.audio.AudioTrackBackend
 import com.amlouwu7.toff.audio.PcmFormat
 import com.amlouwu7.toff.library.Track
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 /**
  * Motor de reproducción nativo (Fase 1, sin root): gestiona la cola, el
@@ -24,11 +27,26 @@ import java.util.concurrent.CopyOnWriteArrayList
  * Sustituye por completo al esquema anterior MPD (:6600) + FIFO/HTTP (:6605)
  * + ALSA: no hay sockets locales ni procesos externos.
  *
- * - El ciclo de vida de decodificador/backend vive en un único hilo worker
- *   ("ToffEngine"); la API pública se llama desde el hilo principal.
- * - Los listeners se notifican siempre en el hilo principal.
- * - La selección de backend es en tiempo de ejecución por pista
- *   ([AudioBackendSelector]) con fallback a [AudioTrackBackend] si open() falla.
+ * --- Arquitectura anti-cortes (Fase 1.1) ---
+ *
+ * La decodificación y la escritura al hardware están EN HILOS SEPARADOS unidos
+ * por una cola acotada de chunks PCM etiquetados por epoch:
+ *
+ *   [ToffDecoder] (productor)  --pcmQueue-->  [ToffWriter] (consumidor)
+ *        MediaCodec → ByteArray                 AudioTrack.write (WRITE_BLOCKING)
+ *
+ * - El hilos decodificador va por delante llenando la cola (hasta ~1.7 s de
+ *   PCM) mientras el escritor vuelca al AudioTrack en tiempo real; el buffer
+ *   de hardware (~300 ms) + la cola absorban el jitter del decodificador y
+ *   eliminan los underruns que provocaban los cortes rítmicos.
+ * - Ownership estricto para evitar conditions de carrera:
+ *     * ToffWriter crea/cierra el [AudioOutputBackend] y publica la [Session].
+ *     * ToffDecoder crea/usa/libera el [AudioDecoder] y produce chunks.
+ *   Ningún hilo toca el objeto del otro; los chunks obsoletos (epoch viejo) se
+ *   descartan en el consumidor.
+ * - Ambos hilos corren con [Process.THREAD_PRIORITY_AUDIO].
+ * - El seek lo aplica el decodificador (dueño del decoder) y el escritor adopta
+ *   la nueva posición vía [positionOverrideMs].
  */
 class PlaybackEngine(private val context: Context) {
 
@@ -45,11 +63,10 @@ class PlaybackEngine(private val context: Context) {
     companion object {
         private const val TAG = "ToffEngine"
         private const val CHUNK_BYTES = 32 * 1024
+        private const val QUEUE_CAPACITY = 10 // ~1.7 s de PCM a 48 kHz/16-bit/estéreo
     }
 
-    private val listeners = CopyOnWriteArrayList<Listener>()
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val tracks = ArrayList<Track>()
+    // --- Estado público (lo leen UI/servicio desde su hilo) ---
 
     @Volatile var state: State = State.IDLE
         private set
@@ -66,20 +83,43 @@ class PlaybackEngine(private val context: Context) {
     @Volatile var currentIndex: Int = -1
         private set
 
-    private var decoder: AudioDecoder? = null
-    private var backend: AudioOutputBackend? = null
-    private var worker: Thread? = null
+    // --- Sesión activa (la publica ToffWriter; ToffDecoder la consume) ---
 
-    @Volatile private var seekTargetMs = -1L
-    @Volatile private var stopRequested = false
-    private var samplesWritten = 0L
-    private var positionBaseMs = 0L
-    private var lastNotifyWallMs = 0L
-    private var consecutiveErrors = 0
-    private var zeroRounds = 0
+    private class Session(
+        val epoch: Int,
+        val track: Track,
+        val decoder: AudioDecoder,
+        val backend: AudioOutputBackend,
+        val format: PcmFormat
+    )
 
+    @Volatile private var session: Session? = null
+
+    // --- Control (el hilo principal escribe; los workers leen) ---
+
+    @Volatile private var targetIndex: Int = -1
+    @Volatile private var epoch: Int = 0
+    @Volatile private var stopRequested: Boolean = false
+    @Volatile private var seekRequestMs: Long = -1L
+    @Volatile private var positionOverrideMs: Long = -1L
+
+    // --- Cola PCM acotada (productor=decoder → consumidor=writer) ---
+
+    private class Chunk(val epoch: Int, val data: ByteArray, val size: Int)
+
+    private val pcmQueue = ArrayBlockingQueue<Chunk>(QUEUE_CAPACITY)
+
+    @Volatile private var eosPending: Boolean = false
+    @Volatile private var decodeErrorMessage: String? = null
+
+    private var writerThread: Thread? = null
+    private var decoderThread: Thread? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val listeners = CopyOnWriteArrayList<Listener>()
+    private val tracks = ArrayList<Track>()
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private var focusRequest: AudioFocusRequest? = null
+    private var consecutiveErrors = 0
 
     // --- API pública (hilo principal) ---
 
@@ -103,10 +143,15 @@ class PlaybackEngine(private val context: Context) {
     fun playAt(index: Int) {
         val size = queueSize()
         if (index < 0 || index >= size) return
+        // epoch++ invalida los chunks PCM de la pista anterior (mismo mecanismo
+        // que el auto-avance): el consumidor los descarta al cambiar de epoch.
+        epoch++
+        targetIndex = index
         currentIndex = index
-        seekTargetMs = -1L
+        seekRequestMs = -1L
+        positionOverrideMs = -1L
         state = State.PLAYING
-        ensureWorker()
+        ensureThreads()
         notifyStateChanged()
     }
 
@@ -124,7 +169,7 @@ class PlaybackEngine(private val context: Context) {
     }
 
     fun next() {
-        val n = currentIndex + 1
+        val n = targetIndex + 1
         if (n in 0 until queueSize()) {
             playAt(n)
         } else {
@@ -139,188 +184,292 @@ class PlaybackEngine(private val context: Context) {
             seekTo(0L)
             return
         }
-        val p = currentIndex - 1
+        val p = targetIndex - 1
         if (p in 0 until queueSize()) playAt(p)
     }
 
     fun seekTo(ms: Long) {
-        val target = ms.coerceAtLeast(0L)
-        seekTargetMs = target
-        if (decoder == null) {
-            // Sin pista abierta: ajuste cosmético hasta la próxima apertura.
-            positionBaseMs = target
-            positionMs = target
-            samplesWritten = 0
-            notifyPosition()
-        }
-        // Si está PAUSED, el worker aplica el seek y mantiene la pausa.
+        seekRequestMs = ms.coerceAtLeast(0L)
     }
 
     fun stopPlayback() {
         state = State.STOPPED
+        epoch++
+        targetIndex = -1
         currentIndex = -1
         currentTrack = null
         currentFormat = null
+        activeBackend = null
         positionMs = 0L
         durationMs = 0L
-        samplesWritten = 0
-        positionBaseMs = 0L
+        seekRequestMs = -1L
+        positionOverrideMs = -1L
         notifyStateChanged()
-        // El worker cierra decodificador/backend en su próximo ciclo.
+        // ToffWriter cierra la sesión y vacía la cola en su próximo ciclo.
     }
 
     fun release() {
         stopRequested = true
         state = State.STOPPED
         try {
-            worker?.interrupt()
+            writerThread?.interrupt()
         } catch (_: Throwable) {
         }
-        closeOutputs()
+        try {
+            decoderThread?.interrupt()
+        } catch (_: Throwable) {
+        }
         abandonFocus()
         listeners.clear()
     }
 
-    // --- Worker ---
+    // --- Gestión de hilos ---
 
-    private fun ensureWorker() {
-        if (worker != null) return
-        worker = Thread({ runWorker() }, "ToffEngine").apply {
-            isDaemon = true
-            start()
+    private fun ensureThreads() {
+        if (writerThread == null) {
+            writerThread = Thread({ writerLoop() }, "ToffWriter").apply {
+                isDaemon = true
+                start()
+            }
+        }
+        if (decoderThread == null) {
+            decoderThread = Thread({ decoderLoop() }, "ToffDecoder").apply {
+                isDaemon = true
+                start()
+            }
         }
     }
 
-    private fun runWorker() {
-        val buffer = ByteArray(CHUNK_BYTES)
+    // --- Hilos de trabajo ---
+
+    /** Consumidor: crea/cierra el backend, vuelca la cola al hardware. */
+    private fun writerLoop() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        var current: Session? = null
         var pausedNotified = false
+        var lastNotifyWall = 0L
+
         while (!stopRequested) {
             try {
-                when (state) {
-                    State.PLAYING -> {
-                        if (pausedNotified) {
-                            backend?.onPausedChanged(false)
-                            pausedNotified = false
+                val desired = targetIndex
+                val needNew = current == null ||
+                    current!!.epoch != epoch ||
+                    current!!.track !== trackAt(desired)
+
+                if (needNew) {
+                    // Cierra la sesión anterior (backend es de este hilo; el
+                    // decoder lo libera ToffDecoder al ver el cambio de sesión).
+                    if (current != null) {
+                        closeBackendQuietly(current!!.backend)
+                        current = null
+                        session = null
+                        pcmQueue.clear()
+                    }
+                    if (state == State.STOPPED || state == State.IDLE || desired < 0) {
+                        sleepQuiet(50)
+                        continue
+                    }
+                    val track = trackAt(desired)
+                    if (track == null) {
+                        sleepQuiet(50)
+                        continue
+                    }
+                    val newSession = createSession(epoch, track)
+                    if (newSession == null) {
+                        handleTrackError("No se pudo abrir: ${track.displayName}")
+                        sleepQuiet(300)
+                        continue
+                    }
+                    current = newSession
+                    // Reset de estado de pista ANTES de publicar (orden de
+                    // escritura volatile: el decoder nunca ve eosPending viejo).
+                    eosPending = false
+                    decodeErrorMessage = null
+                    currentFormat = newSession.format
+                    activeBackend = newSession.backend
+                    currentTrack = newSession.track
+                    durationMs = newSession.track.durationMs.coerceAtLeast(0L)
+                    positionMs = 0L
+                    consecutiveErrors = 0
+                    session = newSession // publica
+                    requestFocus()
+                    notifyTrackStarted()
+                    pausedNotified = false
+                    lastNotifyWall = SystemClock.elapsedRealtime()
+                }
+
+                val s = current
+                if (s == null) {
+                    sleepQuiet(30)
+                    continue
+                }
+
+                if (state == State.STOPPED) {
+                    sleepQuiet(30)
+                    continue
+                }
+                if (state == State.PAUSED) {
+                    if (!pausedNotified) {
+                        s.backend.onPausedChanged(true)
+                        pausedNotified = true
+                    }
+                    sleepQuiet(50)
+                    continue
+                }
+                if (pausedNotified) {
+                    s.backend.onPausedChanged(false)
+                    pausedNotified = false
+                }
+
+                // Seek aplicado por el decoder → adoptar posición.
+                val override = positionOverrideMs
+                if (override >= 0) {
+                    positionMs = override
+                    positionOverrideMs = -1L
+                }
+
+                val chunk = pcmQueue.poll(100, TimeUnit.MILLISECONDS)
+                if (chunk != null) {
+                    if (chunk.epoch == s.epoch) {
+                        val bytesPerSec = s.format.bytesPerFrame.toLong() * s.format.framesPerSecond
+                        val ok = s.backend.write(chunk.data, chunk.size)
+                        if (!ok) {
+                            handleTrackError("Error de escritura al DAC")
+                            continue
                         }
-                        playCurrentChunk(buffer)
-                    }
-                    State.PAUSED -> {
-                        if (!pausedNotified) {
-                            backend?.onPausedChanged(true)
-                            pausedNotified = true
+                        if (bytesPerSec > 0) {
+                            positionMs += chunk.size.toLong() * 1000L / bytesPerSec
                         }
-                        val dec = decoder
-                        if (dec != null && seekTargetMs >= 0) applySeek(dec)
-                        sleepQuiet(60)
                     }
-                    else -> {
-                        pausedNotified = false
-                        closeOutputs()
-                        sleepQuiet(60)
-                    }
+                    // chunk.epoch != s.epoch → obsoleto, se descarta.
+                } else if (eosPending) {
+                    onTrackFinished()
+                }
+                // Cola vacía sin EOS: el decoder va por detrás; el buffer de
+                // hardware absorbe. Simplemente reintentamos.
+
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastNotifyWall >= 500L) {
+                    lastNotifyWall = now
+                    notifyPosition()
                 }
             } catch (_: InterruptedException) {
                 break
             } catch (t: Throwable) {
-                Log.w(TAG, "worker error", t)
+                Log.w(TAG, "writer error", t)
                 sleepQuiet(200)
             }
         }
-        closeOutputs()
+        current?.let { closeBackendQuietly(it.backend) }
+        session = null
     }
 
-    private fun playCurrentChunk(buffer: ByteArray) {
-        val track = trackAt(currentIndex)
-        if (track == null) {
-            state = State.STOPPED
-            notifyStateChanged()
-            return
-        }
-        if (decoder == null || currentTrack !== track) {
-            if (!openTrack(track)) return
-        }
-        val dec = decoder ?: return
-        if (seekTargetMs >= 0) applySeek(dec)
+    /** Productor: decodifica al PCM y lo encola (cola acotada con backpressure). */
+    private fun decoderLoop() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        var current: Session? = null
+        val buf = ByteArray(CHUNK_BYTES)
 
-        while (state == State.PLAYING && !stopRequested) {
-            val n = dec.decodeNext(buffer)
-            when {
-                n == -1 -> {
-                    onTrackFinished()
-                    return
-                }
-                n == -2 -> {
-                    handleTrackError("Error de decodificación")
-                    return
-                }
-                n == 0 -> {
-                    zeroRounds++
-                    if (zeroRounds > 300) {
-                        handleTrackError("Decodificador estancado")
-                        return
+        while (!stopRequested) {
+            try {
+                val s = session
+                if (s == null) {
+                    if (current != null) {
+                        releaseDecoderQuietly(current!!.decoder)
+                        current = null
                     }
+                    sleepQuiet(20)
+                    continue
+                }
+                // Cambio de sesión: libera el decoder anterior (es suyo).
+                if (current !== null && current !== s) {
+                    releaseDecoderQuietly(current!!.decoder)
+                    current = null
+                    eosPending = false
+                    decodeErrorMessage = null
+                    continue
+                }
+                current = s
+
+                if (state == State.STOPPED || state == State.IDLE) {
+                    sleepQuiet(30)
+                    continue
+                }
+                if (state == State.PAUSED) {
+                    sleepQuiet(50)
+                    continue
+                }
+                if (s.epoch != epoch) {
                     sleepQuiet(10)
                     continue
                 }
-                else -> zeroRounds = 0
-            }
-            val be = backend
-            if (be == null || !be.write(buffer, n)) {
-                if (!reopenBackend(dec)) {
-                    handleTrackError("Salida de audio no disponible")
-                    return
+
+                // Seek: lo aplica el dueño del decoder.
+                val seek = seekRequestMs
+                if (seek >= 0) {
+                    seekRequestMs = -1L
+                    if (s.decoder.seekToMs(seek)) {
+                        pcmQueue.clear()
+                        positionOverrideMs = seek
+                        eosPending = false
+                    }
+                    continue
                 }
-                continue
-            }
-            samplesWritten += n
-            val fmt = dec.format
-            if (fmt != null && fmt.framesPerSecond > 0) {
-                positionMs = positionBaseMs + samplesWritten * 1000L / fmt.framesPerSecond
-            }
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastNotifyWallMs >= 500L) {
-                lastNotifyWallMs = now
-                notifyPosition()
+
+                if (eosPending) {
+                    sleepQuiet(30)
+                    continue
+                }
+
+                val n = try {
+                    s.decoder.decodeNext(buf)
+                } catch (_: Throwable) {
+                    -2
+                }
+                when {
+                    n > 0 -> {
+                        val chunk = Chunk(s.epoch, buf.copyOf(n), n)
+                        // Backpressure: si la cola está llena (writer por detrás),
+                        // Esperar hueco SIN descartar (descartar causaría glitches).
+                        // Solo se abandona si la sesión muere o se pide stop.
+                        while (!pcmQueue.offer(chunk, 100, TimeUnit.MILLISECONDS)) {
+                            if (session !== s || s.epoch != epoch || stopRequested) break
+                        }
+                        // Si la sesión murió aquí, el chunk (epoch viejo) se descarta.
+                    }
+                    n == -1 -> eosPending = true
+                    n == -2 -> {
+                        decodeErrorMessage = "Error de decodificación"
+                        eosPending = true
+                    }
+                    else -> sleepQuiet(5) // n == 0: codec sin datos aún
+                }
+            } catch (_: InterruptedException) {
+                break
+            } catch (t: Throwable) {
+                Log.w(TAG, "decoder error", t)
+                sleepQuiet(200)
             }
         }
+        current?.let { releaseDecoderQuietly(it.decoder) }
     }
 
-    private fun openTrack(track: Track): Boolean {
-        closeOutputs()
-        currentTrack = track
-        currentFormat = null
-        activeBackend = null
-        samplesWritten = 0
-        positionBaseMs = 0L
-        positionMs = 0L
-        durationMs = track.durationMs.coerceAtLeast(0L)
+    // --- Creación / cierre de sesiones ---
 
-        val dec = DecoderFactory.createFor(context, track.uri)
-        if (dec == null) {
-            notifyError("Formato no soportado: ${track.displayName}")
-            handleTrackError("unsupported")
-            return false
-        }
+    private fun createSession(sessionEpoch: Int, track: Track): Session? {
+        val dec = DecoderFactory.createFor(context, track.uri) ?: return null
         if (!dec.prepare(context, track.uri)) {
             dec.release()
-            notifyError("No se pudo preparar: ${track.displayName}")
-            handleTrackError("prepare failed")
-            return false
+            return null
         }
         if (!dec.awaitFormat()) {
             dec.release()
-            notifyError("Formato PCM desconocido: ${track.displayName}")
-            handleTrackError("format unknown")
-            return false
+            return null
         }
-        val fmt = dec.format
-        if (fmt == null) {
+        val fmt = dec.format ?: run {
             dec.release()
-            handleTrackError("no format")
-            return false
+            return null
         }
-        currentFormat = fmt
-
         // Selección de backend en tiempo de ejecución, con fallback.
         var be = AudioBackendSelector.select(context)
         if (!be.open(fmt)) {
@@ -329,61 +478,23 @@ class PlaybackEngine(private val context: Context) {
             if (!fallback.open(fmt)) {
                 fallback.close()
                 dec.release()
-                notifyError("Salida de audio no disponible")
-                handleTrackError("no output")
-                return false
+                return null
             }
             be = fallback
         }
-        decoder = dec
-        backend = be
-        activeBackend = be
-        consecutiveErrors = 0
-        requestFocus()
-        notifyTrackStarted()
-        return true
-    }
-
-    private fun reopenBackend(dec: AudioDecoder): Boolean {
-        try {
-            backend?.close()
-        } catch (_: Throwable) {
-        }
-        backend = null
-        activeBackend = null
-        val fmt = dec.format ?: return false
-        var be = AudioBackendSelector.select(context)
-        if (!be.open(fmt)) {
-            be.close()
-            val fallback = AudioTrackBackend(context)
-            if (!fallback.open(fmt)) {
-                fallback.close()
-                return false
-            }
-            be = fallback
-        }
-        backend = be
-        activeBackend = be
-        return true
-    }
-
-    private fun applySeek(dec: AudioDecoder) {
-        val target = seekTargetMs
-        seekTargetMs = -1L
-        if (dec.seekToMs(target)) {
-            samplesWritten = 0
-            positionBaseMs = target
-            positionMs = target
-            notifyPosition()
-        }
+        return Session(sessionEpoch, track, dec, be, fmt)
     }
 
     private fun onTrackFinished() {
-        closeOutputs()
-        val n = currentIndex + 1
+        closeBackendQuietly(session?.backend)
+        session = null
+        pcmQueue.clear()
+        val n = targetIndex + 1
         if (n < queueSize()) {
+            targetIndex = n
             currentIndex = n
-            // state sigue PLAYING: el worker abrirá la siguiente pista.
+            epoch++
+            // state sigue PLAYING: el writer creará la siguiente sesión.
         } else {
             state = State.STOPPED
             notifyStateChanged()
@@ -394,11 +505,15 @@ class PlaybackEngine(private val context: Context) {
     private fun handleTrackError(message: String) {
         consecutiveErrors++
         notifyError(message)
-        closeOutputs()
+        closeBackendQuietly(session?.backend)
+        session = null
+        pcmQueue.clear()
         val size = queueSize()
-        val n = currentIndex + 1
+        val n = targetIndex + 1
         if (consecutiveErrors <= size && n < size) {
+            targetIndex = n
             currentIndex = n
+            epoch++
             state = State.PLAYING
         } else {
             state = State.PAUSED
@@ -406,19 +521,19 @@ class PlaybackEngine(private val context: Context) {
         }
     }
 
-    private fun closeOutputs() {
+    private fun closeBackendQuietly(be: AudioOutputBackend?) {
         try {
-            decoder?.release()
+            be?.close()
         } catch (_: Throwable) {
         }
-        decoder = null
+        if (activeBackend === be) activeBackend = null
+    }
+
+    private fun releaseDecoderQuietly(dec: AudioDecoder?) {
         try {
-            backend?.close()
+            dec?.release()
         } catch (_: Throwable) {
         }
-        backend = null
-        activeBackend = null
-        currentFormat = null
     }
 
     private fun trackAt(i: Int): Track? = synchronized(tracks) { tracks.getOrNull(i) }

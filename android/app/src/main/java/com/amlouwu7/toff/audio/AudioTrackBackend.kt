@@ -12,8 +12,16 @@ import android.media.AudioTrack
  *   los soporta nativamente (16-bit, 24-bit packed, float); convierte solo
  *   como último recurso.
  * - Si hay un DAC USB conectado, lo usa como dispositivo preferido
- *   ([AudioTrack.Builder.setPreferredDevice]) aunque el audio pase por el
- *   mixer del sistema (modo [OutputMode.STANDARD]).
+ *   ([AudioTrack.setPreferredDevice]) aunque el audio pase por el mixer del
+ *   sistema (modo [OutputMode.STANDARD]).
+ *
+ * Anti-cortes (Fase 1.1):
+ * - Buffer grande: máx(6x getMinBufferSize, ~300 ms de PCM) para que el
+ *   decodificador pueda ir por delante sin vaciar el buffer de hardware.
+ * - [AudioTrack.PERFORMANCE_MODE_NONE] explícito (nunca LOW_LATENCY en música:
+ *   reduce el buffer y provoca underruns).
+ * - Escritura WRITE_BLOCKING en bucle hasta volcar todos los bytes del chunk.
+ * - [diagnostics] expone underruns de hardware y buffer real para depuración.
  */
 class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
 
@@ -25,6 +33,12 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
     private var track: AudioTrack? = null
     private var sourceEncoding: Int = AudioFormat.ENCODING_PCM_16BIT
     private var targetEncoding: Int? = null // no-null = conversión necesaria
+
+    // Guardados para diagnostics()
+    private var bufferBytes: Int = 0
+    private var bytesPerSecond: Long = 1
+    private var diagChannels: Int = 0
+    private var diagSampleRate: Int = 0
 
     override fun isAvailable(): Boolean = true
 
@@ -40,6 +54,14 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
             val minBuf = AudioTrack.getMinBufferSize(format.sampleRate, mask, encoding)
             if (minBuf <= 0) return false
 
+            // Buffer anti-underrun: al menos 6x el mínimo y ~300 ms de PCM.
+            val frameBytes = maxOf(1, format.bytesPerFrame)
+            bytesPerSecond = format.sampleRate.toLong() * frameBytes
+            val ms300 = (bytesPerSecond * 300L / 1000L).toInt()
+            bufferBytes = maxOf(minBuf * 6, ms300)
+            diagChannels = format.channelCount
+            diagSampleRate = format.sampleRate
+
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -50,13 +72,16 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
                 .setChannelMask(mask)
                 .build()
 
-            val builder = AudioTrack.Builder()
+            val built = AudioTrack.Builder()
                 .setAudioAttributes(attrs)
                 .setAudioFormat(audioFormat)
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(bufferBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
+                // NONE explícito: el modo por defecto para música. LOW_LATENCY
+                // acorta el buffer y causa cortes; nunca usarlo aquí.
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+                .build()
 
-            val built = builder.build()
             val usb = UsbAudioDevices.findUsbOutput(context)
             if (usb != null) {
                 built.setPreferredDevice(usb)
@@ -73,6 +98,10 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
         }
     }
 
+    /**
+     * WRITE_BLOCKING en bucle hasta volcar todos los bytes (el overload de 3
+     * args es bloqueante por definición). No se descarta ningún byte parcial.
+     */
     override fun write(pcm: ByteArray, size: Int): Boolean {
         val t = track ?: return false
         if (size <= 0) return true
@@ -84,8 +113,8 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
         return try {
             var off = 0
             while (off < data.size) {
-                val w = t.write(data, off, data.size - off)
-                if (w <= 0) return false
+                val w = t.write(data, off, data.size - off) // WRITE_BLOCKING
+                if (w <= 0) return false // ERROR_DEAD_OBJECT / invalid op
                 off += w
             }
             true
@@ -100,6 +129,26 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
             if (paused) t.pause() else t.play()
         } catch (_: Throwable) {
         }
+    }
+
+    override fun diagnostics(): String {
+        val t = track ?: return "sin abrir"
+        val bufMs = if (bytesPerSecond > 0) bufferBytes * 1000L / bytesPerSecond else 0L
+        val underruns = try {
+            t.underrunCount
+        } catch (_: Throwable) {
+            -1
+        }
+        val encName = when (sourceEncoding) {
+            AudioFormat.ENCODING_PCM_16BIT -> "16bit"
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> "24bit"
+            AudioFormat.ENCODING_PCM_FLOAT -> "float"
+            AudioFormat.ENCODING_PCM_8BIT -> "8bit"
+            AudioFormat.ENCODING_PCM_32BIT -> "32bit"
+            else -> "enc$sourceEncoding"
+        }
+        val conv = if (targetEncoding != null) "+conv" else ""
+        return "ch=$diagChannels ${diagSampleRate}Hz $encName$conv buf=${bufMs}ms underruns=$underruns"
     }
 
     override fun close() {

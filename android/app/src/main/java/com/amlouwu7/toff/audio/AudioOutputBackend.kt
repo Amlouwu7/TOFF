@@ -84,6 +84,12 @@ interface AudioOutputBackend {
     /** Pausa/reanuda la entrega al hardware sin perder posición. */
     fun onPausedChanged(paused: Boolean) {}
 
+    /**
+     * Línea de diagnóstico para la UI: formato real, tamaño de buffer en ms y
+     * conteo de underruns de hardware. Vacío si no aplica.
+     */
+    fun diagnostics(): String = ""
+
     /** Libera recursos (y preferencias de mixer si las hubo). */
     fun close()
 }

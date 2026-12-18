@@ -243,6 +243,12 @@ class MainActivity : AppCompatActivity() {
         sb.append("Salida: ").append(
             backend?.let { "${AudioBackendSelector.modeLabel(it.mode)} — ${it.detail}" } ?: "—"
         )
+        // Diagnóstico anti-cortes en vivo: ch/Hz/encoding reales, buffer en ms
+        // y conteo de underruns de hardware (getUnderrunCount()).
+        val diag = backend?.diagnostics()
+        if (!diag.isNullOrBlank()) {
+            sb.append('\n').append("Diag: ").append(diag)
+        }
         val dur = eng.durationMs
         if (dur > 0L) {
             sb.append('\n').append("Posición: ")

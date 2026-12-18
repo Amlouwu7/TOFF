@@ -51,6 +51,13 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
     private var usedAttrs: AudioAttributes? = null
     private var usedDevice: AudioDeviceInfo? = null
 
+    // Guardados para diagnostics()
+    private var bufferBytes: Int = 0
+    private var bytesPerSecond: Long = 1
+    private var diagChannels: Int = 0
+    private var diagSampleRate: Int = 0
+    private var diagEncoding: Int = 0
+
     override fun isAvailable(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
         return try {
@@ -102,14 +109,24 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
             val minBuf = AudioTrack.getMinBufferSize(format.sampleRate, mask, format.pcmEncoding)
             if (minBuf <= 0) return false
 
+            // Buffer anti-underrun: al menos 6x el mínimo y ~300 ms de PCM.
+            val frameBytes = maxOf(1, format.bytesPerFrame)
+            bytesPerSecond = format.sampleRate.toLong() * frameBytes
+            val ms300 = (bytesPerSecond * 300L / 1000L).toInt()
+            bufferBytes = maxOf(minBuf * 6, ms300)
+            diagChannels = format.channelCount
+            diagSampleRate = format.sampleRate
+            diagEncoding = format.pcmEncoding
+
             // El formato de reproducción debe ser idéntico al del atributo de
             // mixer (requisito de la API). setPreferredDevice es método de
             // instancia de AudioTrack (no del Builder).
             val built = AudioTrack.Builder()
                 .setAudioAttributes(mediaAttrs)
                 .setAudioFormat(match.format)
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(bufferBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
                 .build()
             built.setPreferredDevice(dev)
             track = built.apply { play() }
@@ -148,6 +165,25 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
             if (paused) t.pause() else t.play()
         } catch (_: Throwable) {
         }
+    }
+
+    override fun diagnostics(): String {
+        val t = track ?: return "sin abrir"
+        val bufMs = if (bytesPerSecond > 0) bufferBytes * 1000L / bytesPerSecond else 0L
+        val underruns = try {
+            t.underrunCount
+        } catch (_: Throwable) {
+            -1
+        }
+        val encName = when (diagEncoding) {
+            AudioFormat.ENCODING_PCM_16BIT -> "16bit"
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> "24bit"
+            AudioFormat.ENCODING_PCM_FLOAT -> "float"
+            AudioFormat.ENCODING_PCM_8BIT -> "8bit"
+            AudioFormat.ENCODING_PCM_32BIT -> "32bit"
+            else -> "enc$diagEncoding"
+        }
+        return "ch=$diagChannels ${diagSampleRate}Hz $encName bit-perfect buf=${bufMs}ms underruns=$underruns"
     }
 
     override fun close() {
