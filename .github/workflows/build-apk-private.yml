@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - dev-apk
+      - no-root
   workflow_dispatch:
 
 jobs:

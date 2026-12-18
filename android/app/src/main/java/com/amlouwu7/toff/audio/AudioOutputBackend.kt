@@ -1,0 +1,156 @@
+package com.amlouwu7.toff.audio
+
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+
+/**
+ * Modo de salida de audio real que está activo en tiempo de ejecución.
+ *
+ * El selector ([AudioBackendSelector]) elige el backend disponible de mayor
+ * calidad cada vez que se abre una pista, y los backends pueden fallar en
+ * [AudioOutputBackend.open], en cuyo caso el motor cae al siguiente nivel.
+ */
+enum class OutputMode {
+    /** USB directo UAC1/UAC2 vía UsbManager/JNI (stub: aún no implementado). */
+    USB_BIT_PERFECT,
+
+    /** Android 14+ (API 34): AudioMixerAttributes + MIXER_BEHAVIOR_BIT_PERFECT. */
+    ANDROID14_BIT_PERFECT,
+
+    /** AudioTrack estándar (rutea a USB si existe, mixer del sistema si no). */
+    STANDARD
+}
+
+/**
+ * Formato PCM de salida de un decodificador.
+ *
+ * [pcmEncoding] usa las constantes [android.media.AudioFormat] estándar
+ * (ENCODING_PCM_16BIT, ENCODING_PCM_24BIT_PACKED, ENCODING_PCM_FLOAT...),
+ * de modo que sample rate y profundidad de bits se preservan de origen a
+ * salida siempre que el backend lo permita.
+ */
+data class PcmFormat(
+    val sampleRate: Int,
+    val channelCount: Int,
+    val pcmEncoding: Int
+) {
+    val bitsPerSample: Int
+        get() = when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_8BIT -> 8
+            AudioFormat.ENCODING_PCM_16BIT -> 16
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
+            AudioFormat.ENCODING_PCM_FLOAT -> 32
+            else -> 0
+        }
+
+    val bytesPerFrame: Int
+        get() = channelCount * maxOf(1, bitsPerSample / 8)
+
+    val framesPerSecond: Long
+        get() = if (bytesPerFrame > 0) sampleRate.toLong() else 0L
+
+    fun describe(): String {
+        val bits = if (bitsPerSample > 0) "$bitsPerSample-bit" else "PCM?$pcmEncoding"
+        val khz = sampleRate / 1000.0
+        val rate = if (khz % 1.0 == 0.0) "${khz.toInt()} kHz" else "$khz kHz"
+        val ch = if (channelCount == 1) "mono" else "${channelCount} ch"
+        return "$bits • $rate • $ch"
+    }
+}
+
+/**
+ * Contrato de una salida de audio. El motor de reproducción abre un backend
+ * con el formato PCM del decodificador y le vuelca chunks de PCM.
+ */
+interface AudioOutputBackend {
+    /** Modo real de esta salida (para UI / notificación). */
+    val mode: OutputMode
+
+    /** Descripción legible de la ruta activa (dispositivo, etc.). */
+    val detail: String
+
+    /** ¿Este backend puede servir audio en este momento/dispositivo? */
+    fun isAvailable(): Boolean
+
+    /** Configura la salida con el formato PCM de origen. false = no soportado. */
+    fun open(format: PcmFormat): Boolean
+
+    /** Escribe hasta [size] bytes de [pcm]. false = error de salida. */
+    fun write(pcm: ByteArray, size: Int): Boolean
+
+    /** Pausa/reanuda la entrega al hardware sin perder posición. */
+    fun onPausedChanged(paused: Boolean) {}
+
+    /** Libera recursos (y preferencias de mixer si las hubo). */
+    fun close()
+}
+
+/**
+ * Utilidades compartidas para localizar salidas USB de audio.
+ */
+internal object UsbAudioDevices {
+
+    /**
+     * Devuelve el primer dispositivo de salida USB de audio conectado
+     * (DAC tipo Moondrop FreeDSP, etc.) o null si no hay ninguno.
+     *
+     * TYPE_USB_DEVICE / TYPE_USB_HEADSET existen desde API 28; en equipos
+     * más antiguos (minSdk 26) simplemente no se busca USB aquí.
+     */
+    fun findUsbOutput(context: Context): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        return try {
+            val am = context.getSystemService(AudioManager::class.java) ?: return null
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun describeDevice(device: AudioDeviceInfo?): String {
+        if (device == null) return "salida del sistema"
+        return try {
+            device.productName?.toString()?.ifBlank { "USB audio" } ?: "USB audio"
+        } catch (_: Throwable) {
+            "USB audio"
+        }
+    }
+}
+
+/**
+ * Selección de backend en tiempo de ejecución (por pista, ya que el formato
+ * puede cambiar entre pistas):
+ *
+ * 1. [UsbDirectBackend] — USB directo UAC1/UAC2 (stub, siempre no disponible
+ *    hasta la fase dedicada; se implementará con UsbManager + JNI).
+ * 2. [Android14BitPerfectBackend] — Android 14+ con MIXER_BEHAVIOR_BIT_PERFECT.
+ * 3. [AudioTrackBackend] — fallback funcional siempre disponible.
+ */
+object AudioBackendSelector {
+
+    fun select(context: Context): AudioOutputBackend {
+        val usb = UsbDirectBackend()
+        if (usb.isAvailable()) return usb
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val bitPerfect = Android14BitPerfectBackend(context)
+            if (bitPerfect.isAvailable()) return bitPerfect
+        }
+
+        return AudioTrackBackend(context)
+    }
+
+    /** Nombre corto del modo para badges de UI/notificación. */
+    fun modeLabel(mode: OutputMode?): String = when (mode) {
+        OutputMode.USB_BIT_PERFECT -> "USB bit-perfect"
+        OutputMode.ANDROID14_BIT_PERFECT -> "Bit-Perfect (Android 14)"
+        OutputMode.STANDARD -> "AudioTrack"
+        null -> "—"
+    }
+}

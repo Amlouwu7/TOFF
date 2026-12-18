@@ -3,31 +3,36 @@ package com.amlouwu7.toff
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import java.net.Socket
 
+/**
+ * Acciones de notificación/atajos (Fase 1).
+ *
+ * Ya no hay sockets MPD (:6600): los comandos se reenvían a
+ * [ToffPlaybackService] vía startService. La notificación activa usa
+ * PendingIntent.getService directamente (más fiable en Android 12+); este
+ * receiver queda para broadcasts externos (widgets/atajos futuros) y para
+ * STOP_APP, que detiene el servicio.
+ */
 class ToffActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == "STOP_APP") {
-            context.stopService(Intent(context, ToffPlaybackService::class.java))
-            return
-        }
-        val cmd = when (intent.action) {
-            "PREV" -> "previous"
-            "PAUSE" -> "pause 1"
-            "PLAY" -> "pause 0"
-            "TOGGLE" -> "pause"
-            "NEXT" -> "next"
-            else -> return
-        }
-        Thread {
-            try {
-                Socket("127.0.0.1", 6600).use { s ->
-                    s.soTimeout = 1500
-                    s.getInputStream().read(ByteArray(128))
-                    s.getOutputStream().write("$cmd\nclose\n".toByteArray())
-                    s.getOutputStream().flush()
+        when (intent.action) {
+            "STOP_APP" -> {
+                context.stopService(Intent(context, ToffPlaybackService::class.java))
+                return
+            }
+            "PREV", "TOGGLE", "NEXT", "PLAY", "PAUSE" -> {
+                val action = when (intent.action) {
+                    "PREV" -> ToffPlaybackService.ACTION_PREV
+                    "NEXT" -> ToffPlaybackService.ACTION_NEXT
+                    else -> ToffPlaybackService.ACTION_TOGGLE
                 }
-            } catch (_: Exception) {}
-        }.start()
+                try {
+                    context.startService(
+                        Intent(context, ToffPlaybackService::class.java).setAction(action)
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 }
