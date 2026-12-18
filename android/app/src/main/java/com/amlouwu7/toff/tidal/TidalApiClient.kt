@@ -25,6 +25,25 @@ class TidalApiClient {
         private const val API_BASE = "https://api.tidal.com/v1"
         private const val USER_AGENT = "Mozilla/5.0"
         private const val IMAGES_BASE = "https://resources.tidal.com/images"
+
+        private val PLAYLIST_UUID_RE =
+            Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+        private val PLAYLIST_URL_RE =
+            Regex("tidal\\.com/(?:browse/)?playlist/([0-9a-fA-F-]{36})", RegexOption.IGNORE_CASE)
+
+        /**
+         * Extrae el UUID de playlist si el texto de búsqueda es:
+         * - una URL tidal.com/browse/playlist/{uuid} o tidal.com/playlist/{uuid}
+         *   (mismo regex que tidal-dl-runner.py), o
+         * - un UUID pelado (ej. 1a3c9624-2097-4332-8f7f-ca8bcb17c27b).
+         * null si es texto normal (búsqueda por palabra clave).
+         */
+        fun extractPlaylistUuid(input: String): String? {
+            val s = input.trim()
+            PLAYLIST_URL_RE.find(s)?.let { return it.groupValues[1] }
+            if (PLAYLIST_UUID_RE.matches(s)) return s
+            return null
+        }
     }
 
     /** Último error de red/API (para mostrarlo en la UI). */
@@ -74,38 +93,80 @@ class TidalApiClient {
         val items = json.optJSONArray("items") ?: return emptyList()
         val out = ArrayList<SearchResult>(items.length())
         for (i in 0 until items.length()) {
-            val it = items.optJSONObject(i) ?: continue
-            if (!it.optBoolean("allowStreaming", false)) continue
-            val id = it.optLong("id")
-            if (id <= 0L) continue
-            val title = it.optString("title").orEmpty()
-            val artist = it.optString("artist").orEmpty().ifBlank {
-                // Algunos dispositivos devuelven "artists" (contribuyentes).
-                val artists = it.optJSONArray("artists")
-                if (artists != null && artists.length() > 0) {
-                    artists.optJSONObject(0)?.optString("name").orEmpty()
-                } else ""
-            }
-            val album = it.optJSONObject("album")
-            val albumTitle = album?.optString("title").orEmpty()
-            val coverId = album?.optString("cover").orEmpty()
-            val coverUrl = if (coverId.isNotBlank()) {
-                "$IMAGES_BASE/${coverId.replace('/', '-')}/640x640.jpg"
-            } else null
-            out.add(
-                SearchResult(
-                    trackId = id,
-                    title = title.ifBlank { "Track $id" },
-                    artist = artist.ifBlank { "Desconocido" },
-                    album = albumTitle,
-                    durationSec = it.optInt("duration", 0),
-                    coverUrl = coverUrl,
-                    allowStreaming = true
-                )
-            )
+            parseTrackItem(items.optJSONObject(i))?.let { out.add(it) }
         }
         Log.i(TAG, "searchTracks('$query'): ${out.size} resultados")
         return out
+    }
+
+    /**
+     * Pistas de una playlist por UUID, con paginación limit/offset
+     * (mismos parámetros que tidal-dl-runner.py:
+     * GET /v1/playlists/{uuid}/items?countryCode=…&limit=100&offset=… y
+     * totalNumberOfItems para el corte).
+     */
+    fun fetchPlaylistTracks(
+        session: TidalAuthManager.Session,
+        playlistUuid: String,
+        maxItems: Int = 1000
+    ): List<SearchResult> {
+        lastError = null
+        val out = ArrayList<SearchResult>()
+        var offset = 0
+        try {
+            while (offset < maxItems) {
+                val url = "$API_BASE/playlists/$playlistUuid/items" +
+                    "?countryCode=${session.countryCode}&limit=100&offset=$offset"
+                val json = getJson(url, session) ?: break
+                val items = json.optJSONArray("items") ?: break
+                val batchCount = items.length()
+                if (batchCount == 0) break
+                for (i in 0 until batchCount) {
+                    parseTrackItem(items.optJSONObject(i))?.let { out.add(it) }
+                    if (out.size >= maxItems) break
+                }
+                val total = json.optInt("totalNumberOfItems", -1)
+                offset += batchCount
+                if (batchCount < 100) break
+                if (total > 0 && offset >= total) break
+            }
+        } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            Log.w(TAG, "fetchPlaylistTracks falló", t)
+        }
+        Log.i(TAG, "fetchPlaylistTracks($playlistUuid): ${out.size} pistas")
+        return out
+    }
+
+    /** Mapea un item de track (search/playlist) a [SearchResult]; null si no es descargable. */
+    private fun parseTrackItem(it: org.json.JSONObject?): SearchResult? {
+        it ?: return null
+        if (!it.optBoolean("allowStreaming", false)) return null
+        val id = it.optLong("id")
+        if (id <= 0L) return null
+        val title = it.optString("title").orEmpty()
+        val artist = it.optString("artist").orEmpty().ifBlank {
+            // Algunos dispositivos devuelven "artists" (contribuyentes).
+            val artists = it.optJSONArray("artists")
+            if (artists != null && artists.length() > 0) {
+                artists.optJSONObject(0)?.optString("name").orEmpty()
+            } else ""
+        }
+        val album = it.optJSONObject("album")
+        val albumTitle = album?.optString("title").orEmpty()
+        val coverId = album?.optString("cover").orEmpty()
+        val coverUrl = if (coverId.isNotBlank()) {
+            "$IMAGES_BASE/${coverId.replace('/', '-')}/640x640.jpg"
+        } else null
+        return SearchResult(
+            trackId = id,
+            title = title.ifBlank { "Track $id" },
+            artist = artist.ifBlank { "Desconocido" },
+            album = albumTitle,
+            durationSec = it.optInt("duration", 0),
+            coverUrl = coverUrl,
+            allowStreaming = true
+        )
     }
 
     /**

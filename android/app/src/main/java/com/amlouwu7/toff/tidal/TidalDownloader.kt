@@ -83,7 +83,8 @@ class TidalDownloader(
         val session = auth.validSession()
             ?: return Result(
                 false, null, null, requestedQuality, "—", false,
-                "Sesión TIDAL no válida: inicia sesión PKCE o importa auth.json"
+                "Sesión TIDAL no válida: " +
+                    (auth.lastSessionError ?: "inicia sesión PKCE o importa auth.json")
             )
 
         onProgress(Progress("info", 0))

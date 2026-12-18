@@ -52,16 +52,34 @@ class LibraryRepository(private val context: Context) {
         private const val MIN_DURATION_MS = 15_000L
     }
 
+    /** Conteos del último escaneo MediaStore, visibles en la UI (sin logcat). */
+    data class ScanStats(
+        val totalRows: Int,
+        val excludedByPath: Int,
+        val excludedShort: Int,
+        val rowErrors: Int,
+        val queryError: String?
+    )
+
+    /** Resultado del escaneo: pistas + conteos de diagnóstico. */
+    data class ScanResult(val tracks: List<Track>, val stats: ScanStats)
+
     /**
      * Escanea la biblioteca completa vía MediaStore (orden alfabético).
      * Null-safe: DATA/DURATION/ etc. NULL no descartan la fila; cualquier
      * error por fila se registra y se continúa.
      */
-    fun scanMediaStore(limit: Int = 5000): List<Track> {
+    fun scanMediaStore(limit: Int = 5000): List<Track> =
+        scanMediaStoreWithStats(limit).tracks
+
+    /** Como [scanMediaStore] pero expone los conteos para el diagnóstico en pantalla. */
+    fun scanMediaStoreWithStats(limit: Int = 5000): ScanResult {
         val out = ArrayList<Track>()
         var total = 0
         var excludedPath = 0
         var excludedShort = 0
+        var rowErrors = 0
+        var queryError: String? = null
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.TITLE,
@@ -125,19 +143,29 @@ class LibraryRepository(private val context: Context) {
                         )
                     } catch (row: Throwable) {
                         // Una fila mala nunca debe vaciar el escaneo completo.
+                        rowErrors++
                         Log.w(TAG, "fila omitida", row)
                     }
                 }
             }
         } catch (t: Throwable) {
+            queryError = "${t.javaClass.simpleName}: ${t.message}"
             Log.w(TAG, "scanMediaStore: query falló (¿permiso READ_MEDIA_AUDIO?)", t)
         }
+        val stats = ScanStats(
+            totalRows = total,
+            excludedByPath = excludedPath,
+            excludedShort = excludedShort,
+            rowErrors = rowErrors,
+            queryError = queryError
+        )
         Log.i(
             TAG,
             "scanMediaStore: filas=$total excluidasRuta=$excludedPath " +
-                "cortas=<15s:$excludedShort conservadas=${out.size}"
+                "cortas=<15s:$excludedShort erroresFila=$rowErrors " +
+                "conservadas=${out.size} queryError=$queryError"
         )
-        return out
+        return ScanResult(out, stats)
     }
 
     /**
