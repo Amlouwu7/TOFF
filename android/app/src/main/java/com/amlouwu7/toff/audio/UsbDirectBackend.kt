@@ -241,11 +241,6 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                 return false
             }
             connection = conn
-            if (!claimAudioInterfaces(conn, dev)) {
-                lastError = "claimInterface falló (¿interfaz de micropfono / ocupada?)"
-                AudioOutputDiagnostics.note(lastError!!)
-                return false
-            }
             val blob = fetchConfigDescriptor(conn, dev)
             if (blob == null || blob.isEmpty()) {
                 lastError = "GET_DESCRIPTOR(config) falló"
@@ -253,6 +248,11 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                 return false
             }
             descBlob = blob
+            if (!claimAudioInterfaces(conn, dev)) {
+                lastError = "claimInterface falló (¿interfaz de micropfono / ocupada?)"
+                AudioOutputDiagnostics.note(lastError!!)
+                return false
+            }
             val fd = conn.fileDescriptor
             if (fd < 0) {
                 lastError = "fileDescriptor inválido ($fd)"
@@ -503,8 +503,8 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
             val header = ByteArray(9)
             val r = conn.controlTransfer(
                 0x80, /* USB_DIR_IN | USB_TYPE_STANDARD */
-                0x09, /* USB_REQ_GET_DESCRIPTOR */
-                (0x02 shl 8) or configValue, /* wValue: DT_CONFIG<<8 | index */
+                0x06, /* USB_REQ_GET_DESCRIPTOR */
+                0x0200, /* wValue: DT_CONFIG<<8 | index 0 */
                 0, header, header.size, 1000
             )
             if (r < 9) return null
@@ -513,7 +513,7 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
             // 2) blob completo.
             val blob = ByteArray(totalLen)
             val r2 = conn.controlTransfer(
-                0x80, 0x09, (0x02 shl 8) or configValue, 0, blob, blob.size, 1000
+                0x80, 0x06, 0x0200, 0, blob, blob.size, 1000
             )
             if (r2 <= 0) return null
             if (r2 < totalLen) blob.copyOf(r2) else blob

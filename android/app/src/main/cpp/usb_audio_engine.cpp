@@ -46,7 +46,8 @@
 #define REQ_GET_CUR 0x01
 #define CT_AUDIO 0x01  /* control selector: Audio Clock (Sample Freq) */
 #define CT_FEATURE 0x02 /* (reservado) */
-#define FU_MASTER_VOLUME 0x01 /* control selector: Feature Unit Master Volume */
+#define FU_MUTE_CONTROL 0x01 /* control selector: Feature Unit Mute */
+#define FU_MASTER_VOLUME 0x02 /* control selector: Feature Unit Volume */
 
 namespace {
 
@@ -164,7 +165,7 @@ static int ctrl_transfer(Engine *e, int bRequest, int wValue, int wIndex,
     ct.timeout = 1000;
     ct.data = data;
     int r = ioctl(e->fd, USBDEVFS_CONTROL, &ct);
-    if (r != 0) atomic_store(&e->lastErrno, errno);
+    if (r < 0) atomic_store(&e->lastErrno, errno);
     return r;
 }
 
@@ -181,7 +182,7 @@ static int ctrl_transfer_in(Engine *e, int bRequest, int wValue, int wIndex,
     ct.timeout = 1000;
     ct.data = data;
     int r = ioctl(e->fd, USBDEVFS_CONTROL, &ct);
-    if (r != 0) atomic_store(&e->lastErrno, errno);
+    if (r < 0) atomic_store(&e->lastErrno, errno);
     return r;
 }
 
@@ -194,7 +195,7 @@ static int set_sample_rate(Engine *e, int rate) {
         buf[1] = (uint8_t)((rate >> 8) & 0xFF);
         buf[2] = (uint8_t)((rate >> 16) & 0xFF);
         buf[3] = (uint8_t)((rate >> 24) & 0xFF);
-        wValue = (CT_AUDIO << 8) | (e->clockSourceId & 0xFF);
+        wValue = (CT_AUDIO << 8) | 0; /* CN=0; clockSourceId va en wIndex */
         dataLen = 4;
     } else {
         /* UAC1: endpoint OUT, 3 bytes LE */
@@ -206,11 +207,12 @@ static int set_sample_rate(Engine *e, int rate) {
     }
     /* wIndex: UAC2 -> interfaz AudioControl (el Clock Source vive ahí);
      * UAC1 -> interfaz AudioStreaming (el control apunta al endpoint OUT). */
+    int iface = e->audioControlIface >= 0 ? e->audioControlIface : e->ifaceNumber;
     int wIndex = e->isUac2
-        ? (e->audioControlIface >= 0 ? e->audioControlIface : e->ifaceNumber)
+        ? (((e->clockSourceId & 0xFF) << 8) | (iface & 0xFF))
         : e->ifaceNumber;
     int r = ctrl_transfer(e, REQ_SET_CUR, wValue, wIndex, buf, dataLen);
-    if (r != 0) {
+    if (r < 0) {
         LOGW("set_sample_rate(%d) SET_CUR falló errno=%d (%s) [wIndex=%d]",
              rate, errno, strerror(errno), wIndex);
         return -1;
@@ -233,16 +235,18 @@ static int fu_set_volume(Engine *e, int percent) {
     if (percent >= 100) {
         /* 0 dB = sin atenuación (bit-perfect). */
         uint8_t buf[2] = {0, 0};
-        int wValue = (FU_MASTER_VOLUME << 8) | (e->featureUnitId & 0xFF);
-        int wIndex = e->audioControlIface >= 0 ? e->audioControlIface : e->ifaceNumber;
+        int wValue = (FU_MASTER_VOLUME << 8) | 0;
+        int fuIface = e->audioControlIface >= 0 ? e->audioControlIface : e->ifaceNumber;
+        int wIndex = ((e->featureUnitId & 0xFF) << 8) | (fuIface & 0xFF);
         return ctrl_transfer(e, REQ_SET_CUR, wValue, wIndex, buf, 2);
     }
     int db_x256 = (-(100 - percent)) * 256 / 2; /* 0% -> -12800 (-50 dB) */
     uint8_t buf[2];
     buf[0] = (uint8_t)(db_x256 & 0xFF);
     buf[1] = (uint8_t)((db_x256 >> 8) & 0xFF);
-    int wValue = (FU_MASTER_VOLUME << 8) | (e->featureUnitId & 0xFF);
-    int wIndex = e->audioControlIface >= 0 ? e->audioControlIface : e->ifaceNumber;
+    int wValue = (FU_MASTER_VOLUME << 8) | 0;
+    int fuIface = e->audioControlIface >= 0 ? e->audioControlIface : e->ifaceNumber;
+    int wIndex = ((e->featureUnitId & 0xFF) << 8) | (fuIface & 0xFF);
     return ctrl_transfer(e, REQ_SET_CUR, wValue, wIndex, buf, 2);
 }
 
@@ -470,7 +474,7 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     e->epInFeedback = alt.epInFeedbackAddress;
     e->maxPacketSize = alt.epOutMaxPacket;
     /* bmAttributes: bits0-1 tipo transferencia (01=iso), bit2 = sync (0=async). */
-    e->isAsync = ((alt.epOutAttr >> 2) & 1) == 0;
+    e->isAsync = ((alt.epOutAttr >> 2) & 0x03) == 0x01;
 
     int capBits = alt.bitResolution > 0 ? alt.bitResolution : 16;
     e->fmt = capBits >= 32 ? TOFF_FMT_S32_LE : (capBits >= 24 ? TOFF_FMT_S24_3LE : TOFF_FMT_S16_LE);
@@ -482,11 +486,11 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     /* Heurística FS/HS: un EP isócrono FS tiene wMaxPacketSize <= 1023; en HS
      * puede llegar hasta 3072 (3 transacciones/microframe). En FS el periodo
      * base es 1 ms (bInterval en ms); en HS es 125 µs por microframe. */
-    e->isHighSpeed = (e->maxPacketSize > 1023);
+    e->isHighSpeed = (e->isUac2 || e->maxPacketSize > 1023);
     if (e->isHighSpeed) {
-        /* HS: bInterval cuenta microframes de 125 µs. Usamos el valor literal
-         * del descriptor (número de microframes por paquete). */
-        e->microframeUs = 125 * bInterval;
+        /* HS: 2^(bInterval - 1) microframes de 125 µs. */
+        int shift = (bInterval > 0 && bInterval <= 16) ? (bInterval - 1) : 0;
+        e->microframeUs = 125 * (1 << shift);
     } else {
         /* FS: bInterval en ms (1 => 1000 µs). */
         e->microframeUs = 1000 * bInterval;
