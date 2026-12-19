@@ -88,6 +88,33 @@ class TidalApiClient {
     }
 
     /**
+     * Búsqueda cruda de candidatas FLAC (para el flujo de alternativa cuando
+     * el track original no entrega .flac). Mismo endpoint que [searchTracks]
+     * pero parsea a [TidalParsers.FlacCandidate] (incluye audioMode y
+     * mediaMetadata.tags de forma defensiva) para que
+     * [TidalParsers.rankFlacAlternatives] filtre y ordene.
+     */
+    fun searchFlacCandidates(
+        session: TidalAuthManager.Session,
+        query: String,
+        limit: Int = 15
+    ): List<TidalParsers.FlacCandidate> {
+        lastError = null
+        lastHttpCode = 0
+        val q = URLEncoder.encode(query.trim(), "UTF-8")
+        val url = "$API_BASE/search/tracks?query=$q&limit=$limit" +
+            "&countryCode=${session.countryCode}"
+        val json = getJson(url, session) ?: return emptyList()
+        val items = json.optJSONArray("items") ?: return emptyList()
+        val out = ArrayList<TidalParsers.FlacCandidate>(items.length())
+        for (i in 0 until items.length()) {
+            TidalParsers.parseFlacCandidate(items.optJSONObject(i))?.let { out.add(it) }
+        }
+        Log.i(TAG, "searchFlacCandidates('$query'): ${out.size} candidatas")
+        return out
+    }
+
+    /**
      * Pista individual por ID (desde URL tidal.com/(browse/)track/{id}[/u]).
      * GET /v1/tracks/{id}?countryCode=… devuelve el objeto track directo.
      * Devuelve 0 o 1 resultados; en fallo, [lastError] con el detalle real.

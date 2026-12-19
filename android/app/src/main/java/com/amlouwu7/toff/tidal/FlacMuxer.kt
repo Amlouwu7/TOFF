@@ -82,21 +82,39 @@ object FlacMuxer {
         return sr in 8000..384000
     }
 
+    /** Resultado del remux con el motivo exacto si falla (para diagnóstico). */
+    data class RemuxOutcome(val flac: ByteArray?, val reason: String?) {
+        val ok: Boolean get() = flac != null
+    }
+
+    fun remuxFlacFromFmp4(data: ByteArray): ByteArray? = remuxDetailed(data).flac
+
     /**
-     * Remux FLAC-in-fMP4 → .flac nativo. Extrae el STREAMINFO de la caja dfLa
-     * (dentro de moov) y los frames FLAC de las cajas mdat, y escribe la
-     * cabecera nativa "fLaC" + bloque STREAMINFO (marcado como último) + frames.
+     * Remux FLAC-in-fMP4/MP4 → .flac nativo, con motivo exacto de fallo.
      *
-     * Devuelve null si no es fiablemente remuxeable (sin dfLa, sin frames,
-     * sync inválido, STREAMINFO implausible o resultado vacío/truncado): el
-     * downloader entonces NO guarda nada .m4a y cae al siguiente paso.
+     * El STREAMINFO se localiza por SCAN del patrón de bloque metadata
+     * (blockType==0, length==34) en TODO el fichero, por lo que es inmune al
+     * anidamiento exacto (stsd→dfLa, o stsd→fLaC(28B)→dfLa(4B)→STREAMINFO).
+     * Los frames se colectan de TODAS las cajas mdat en orden (size 0/1/normal).
      */
-    fun remuxFlacFromFmp4(data: ByteArray): ByteArray? {
-        val streamInfo = findDflaStreamInfo(data) ?: return null
-        val frames = collectMdatPayloads(data) ?: return null
-        if (frames.isEmpty()) return null
-        if (!hasFlacFrameSync(frames, 0)) return null
-        if (!isPlausibleStreamInfo(streamInfo)) return null
+    fun remuxDetailed(data: ByteArray): RemuxOutcome {
+        if (data.isEmpty()) return RemuxOutcome(null, "entrada vacía")
+        val streamInfo = findStreamInfo(data)
+            ?: return RemuxOutcome(null, "no se halló STREAMINFO (bloque metadata tipo 0 len 34)")
+        if (!isPlausibleStreamInfo(streamInfo)) {
+            return RemuxOutcome(null, "STREAMINFO hallado pero implausible")
+        }
+        val frames = collectMdatPayloads(data)
+            ?: return RemuxOutcome(null, "no se halló ninguna caja mdat")
+        if (frames.isEmpty()) return RemuxOutcome(null, "mdat(s) sin frames")
+        if (!hasFlacFrameSync(frames, 0)) {
+            val b0 = frames[0].toInt() and 0xFF
+            val b1 = frames[1].toInt() and 0xFF
+            return RemuxOutcome(
+                null,
+                "sync de frame inválido: %02X %02X (esperado FFF8/FFF9, sync 0x3FFE)".format(b0, b1)
+            )
+        }
 
         val out = ByteArrayOutputStream()
         out.write(FLAC_MAGIC)
@@ -108,29 +126,49 @@ object FlacMuxer {
         out.write(frames)
 
         val result = out.toByteArray()
-        // Debe empezar por fLaC y tener datos de frame reales (no truncado).
-        if (result.size <= 4 + 4 + 34) return null
-        if (!isFlacMagic(result)) return null
-        if (!hasFlacFrameSync(result, 4 + 4 + 34)) return null
-        return result
+        if (result.size <= 4 + 4 + 34) return RemuxOutcome(null, "salida truncada (sin frames)")
+        if (!isFlacMagic(result)) return RemuxOutcome(null, "salida sin magic fLaC")
+        if (!hasFlacFrameSync(result, 4 + 4 + 34)) {
+            return RemuxOutcome(null, "sección de frames sin sync tras cabecera")
+        }
+        return RemuxOutcome(result, null)
     }
 
-    // --- Recorrido de cajas MP4 (fMP4: init moov + segmentos moof/mdat) ---
+    // --- Localización del STREAMINFO por scan (robusto al anidamiento) ---
+
+    /**
+     * Busca el bloque metadata STREAMINFO en todo [data]: cabecera de 4 bytes
+     * con blockType==0 (byte0 & 0x7F == 0; el bit 7 es el last-flag) y length
+     * == 34 (0x00 0x00 0x22 big-endian), seguida de 34 bytes plausibles.
+     * Cubre dfLa con o sin FullBox(4B) delante y cualquier contenedor
+     * (stsd→dfLa o stsd→fLaC→dfLa). Devuelve los 34 bytes de STREAMINFO.
+     */
+    private fun findStreamInfo(data: ByteArray): ByteArray? {
+        val need = 4 + 34
+        var i = 0
+        val limit = data.size - need
+        while (i <= limit) {
+            val b0 = data[i].toInt() and 0xFF
+            if ((b0 and 0x7F) == 0 &&
+                data[i + 1] == 0.toByte() &&
+                data[i + 2] == 0.toByte() &&
+                data[i + 3] == 0x22.toByte()
+            ) {
+                val cand = data.copyOfRange(i + 4, i + need)
+                if (isPlausibleStreamInfo(cand)) return cand
+            }
+            i++
+        }
+        return null
+    }
+
+    // --- Recorrido de cajas MP4 (para mdat; fMP4: init moov + moof/mdat) ---
 
     private val CONTAINERS = setOf(
         "moov", "trak", "mdia", "minf", "stbl", "udta", "edts", "moof", "traf", "dinf", "mvex"
     )
 
-    private fun findDflaStreamInfo(data: ByteArray): ByteArray? {
-        var result: ByteArray? = null
-        walkBoxes(data, 0, data.size) { type, payloadStart, payloadEnd ->
-            if (type == "dfLa" && result == null) {
-                result = extractStreamInfo(data, payloadStart, payloadEnd)
-            }
-        }
-        return result
-    }
-
+    /** Colecta el payload de TODAS las cajas mdat, en orden (init + segmentos). */
     private fun collectMdatPayloads(data: ByteArray): ByteArray? {
         val out = ByteArrayOutputStream()
         var found = false
@@ -144,18 +182,6 @@ object FlacMuxer {
             }
         }
         return if (found) out.toByteArray() else null
-    }
-
-    /** Busca un STREAMINFO de 34 bytes plausible dentro del payload de dfLa. */
-    private fun extractStreamInfo(data: ByteArray, payloadStart: Int, payloadEnd: Int): ByteArray? {
-        val maxStart = payloadEnd - 34
-        var off = payloadStart
-        while (off <= maxStart) {
-            val cand = data.copyOfRange(off, off + 34)
-            if (isPlausibleStreamInfo(cand)) return cand
-            off++
-        }
-        return null
     }
 
     private fun walkBoxes(
@@ -172,20 +198,25 @@ object FlacMuxer {
             var payloadStart = pos + 8
             val boxEnd: Int
             if (size == 1) {
+                // largesize de 64 bits
                 if (pos + 16 > end) break
                 val largesize = readInt64BE(data, pos + 8)
                 if (largesize <= 0L || largesize > Int.MAX_VALUE.toLong()) break
                 headerSize = 16
                 payloadStart = pos + 16
                 boxEnd = (pos + largesize).toInt()
+            } else if (size == 0) {
+                // size==0: la caja se extiende hasta el fin del fichero/contenedor
+                boxEnd = end
             } else {
                 boxEnd = pos + size
             }
-            if (size < headerSize || boxEnd > end || boxEnd <= pos) break
+            if (boxEnd > end || boxEnd <= pos) break
+            if (size != 0 && size < headerSize) break // tamaño inválido
             visit(type, payloadStart, boxEnd)
             when {
                 type == "stsd" ->
-                    // FullBox: version/flags(4) + entry_count(4) antes de las entradas
+                    // FullBox: version/flags(4) + entry_count(4) antes de las sample entries
                     walkBoxes(data, payloadStart + 8, boxEnd, visit)
                 CONTAINERS.contains(type) ->
                     walkBoxes(data, payloadStart, boxEnd, visit)

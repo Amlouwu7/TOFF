@@ -202,4 +202,164 @@ object TidalParsers {
             else -> value.toString()
         }
     }
+
+    // --- Candidatos FLAC y ranking de alternativas (puros, testeables) ---
+
+    /** Candidato de pista para una búsqueda de alternativa FLAC. */
+    data class FlacCandidate(
+        val trackId: Long,
+        val title: String,
+        val artist: String,
+        val durationSec: Int,
+        val audioMode: String?,
+        val qualityTags: List<String>
+    )
+
+    private val BENIGN_SUFFIXES = listOf(
+        "remastered", "remaster", "album version", "original version", "mono", "stereo"
+    )
+    private val REJECTED_WORDS = listOf(
+        "live", "instrumental", "karaoke", "remix", "sped up", "spedup", "slowed", "acoustic"
+    )
+
+    /**
+     * Parsea un item de /v1/search/tracks a [FlacCandidate]. Extrae de forma
+     * defensiva audioMode y mediaMetadata.tags (si la API los incluye); null si
+     * no es una pista válida.
+     */
+    fun parseFlacCandidate(item: JSONObject?): FlacCandidate? {
+        item ?: return null
+        val id = item.optLong("id")
+        if (id <= 0L) return null
+        val title = extractName(item.opt("title"))
+        if (title.isBlank()) return null
+        val artist = extractArtist(item)
+        // audioMode (puede no venir en búsqueda)
+        val audioMode = item.optString("audioMode").ifBlank { null }
+        // mediaMetadata.tags (puede no venir)
+        val tags = ArrayList<String>()
+        val mm = item.optJSONObject("mediaMetadata")
+        val tagArr = mm?.optJSONArray("tags")
+        if (tagArr != null) {
+            for (i in 0 until tagArr.length()) {
+                val t = tagArr.optString(i)
+                if (t.isNotBlank()) tags.add(t)
+            }
+        }
+        // allowStreaming explícitamente false → no es descargable
+        if (item.has("allowStreaming") && !item.optBoolean("allowStreaming")) return null
+        return FlacCandidate(
+            trackId = id,
+            title = title,
+            artist = artist,
+            durationSec = item.optInt("duration", 0),
+            audioMode = audioMode,
+            qualityTags = tags
+        )
+    }
+
+    /**
+     * Normaliza texto para comparar: minúsculas, sin acentos (NFD + quitar
+     * marcas combinantes), sin signos de puntuación (→ espacio) y espacios
+     * colapsados.
+     */
+    fun normalizeText(s: String): String {
+        var t = s.trim().lowercase()
+        t = java.text.Normalizer.normalize(t, java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{Mn}+"), "")
+        t = t.replace(Regex("[^a-z0-9 ]"), " ")
+        t = t.replace(Regex("\\s+"), " ").trim()
+        return t
+    }
+
+    /**
+     * Filtra y ordena candidatas de alternativa FLAC para [originalId]:
+     *  - excluye el track ID original y los Atmos/spatial;
+     *  - exige coincidencia de artista principal y de título (normalizados,
+     *    tolerando sufijos benignos como remastered/album version, pero
+     *    rechazando live/instrumental/karaoke/remix/sped up/slowed/acoustic si
+     *    el título original no contiene esa palabra);
+     *  - tolerancia de duración ±5 s (si ambas > 0);
+     *  - ordena por mejor calidad declarada (HIRES_LOSSLESS > LOSSLESS > resto,
+     *    vía mediaMetadata.tags), luego título exacto y menor diferencia de
+     *    duración.
+     */
+    fun rankFlacAlternatives(
+        originalId: Long,
+        originalTitle: String,
+        originalArtist: String,
+        originalDurationSec: Int,
+        candidates: List<FlacCandidate>
+    ): List<FlacCandidate> {
+        val oTitle = normalizeText(originalTitle)
+        val oArtist = normalizeText(mainArtist(originalArtist))
+        val oDur = originalDurationSec
+
+        val filtered = candidates.filter { c ->
+            if (c.trackId == originalId) return@filter false
+            if (isAtmosOrSpatial(c.audioMode)) return@filter false
+            val cTitle = normalizeText(c.title)
+            val cArtist = normalizeText(mainArtist(c.artist))
+            if (!artistsMatch(oArtist, cArtist)) return@filter false
+            if (!titlesMatch(oTitle, cTitle)) return@filter false
+            if (oDur > 0 && c.durationSec > 0 &&
+                kotlin.math.abs(oDur - c.durationSec) > 5
+            ) return@filter false
+            true
+        }
+
+        return filtered.sortedWith(
+            compareBy<FlacCandidate> { qualityTier(it.qualityTags) }
+                .thenBy { if (normalizeText(it.title) == oTitle) 0 else 1 }
+                .thenBy {
+                    if (oDur > 0 && it.durationSec > 0) {
+                        kotlin.math.abs(oDur - it.durationSec)
+                    } else Int.MAX_VALUE
+                }
+                .thenBy { it.trackId }
+        )
+    }
+
+    /** Artista principal: primer segmento antes de "," / "&" / " feat". */
+    private fun mainArtist(artist: String): String {
+        val a = artist.trim()
+        if (a.isBlank()) return ""
+        val cut = a.split(",", "&", " feat", " feat.", " featuring ")
+            .firstOrNull { it.isNotBlank() }?.trim()
+        return cut ?: a
+    }
+
+    private fun artistsMatch(o: String, c: String): Boolean {
+        if (o.isBlank() || c.isBlank()) return false
+        return o == c || o.contains(c) || c.contains(o)
+    }
+
+    private fun titlesMatch(oNorm: String, cNorm: String): Boolean {
+        // Palabras rechazadas: si la candidata las trae y la original no → fuera.
+        for (w in REJECTED_WORDS) {
+            val re = Regex("\\b" + Regex.escape(w) + "\\b")
+            if (re.containsMatchIn(cNorm) && !re.containsMatchIn(oNorm)) return false
+        }
+        return stripBenignAndNoise(oNorm) == stripBenignAndNoise(cNorm)
+    }
+
+    private fun stripBenignAndNoise(norm: String): String {
+        var t = norm
+        for (s in BENIGN_SUFFIXES) {
+            t = t.replace(Regex("\\b" + Regex.escape(s) + "\\b"), " ")
+        }
+        t = t.replace(Regex("\\b\\d{4}\\b"), " ") // años sueltos
+        return t.replace(Regex("\\s+"), " ").trim()
+    }
+
+    /** Tier de calidad declarada: 0 = hi-res, 1 = lossless, 2 = resto. */
+    private fun qualityTier(tags: List<String>): Int {
+        val t = tags.joinToString(" ").lowercase()
+        return when {
+            t.contains("hires") || t.contains("hi_res") || t.contains("hi-res") ||
+                t.contains("hi res") || t.contains("24bit") || t.contains("qa") -> 0
+            t.contains("lossless") -> 1
+            else -> 2
+        }
+    }
 }
