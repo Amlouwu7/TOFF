@@ -36,6 +36,7 @@ internal object PcmFormats {
         AudioFormat.ENCODING_PCM_16BIT -> 2
         AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
         AudioFormat.ENCODING_PCM_FLOAT -> 4
+        AudioFormat.ENCODING_PCM_32BIT -> 4
         else -> 2
     }
 }

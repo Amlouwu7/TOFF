@@ -14,7 +14,7 @@ import android.os.Build
  * [AudioOutputBackend.open], en cuyo caso el motor cae al siguiente nivel.
  */
 enum class OutputMode {
-    /** USB directo UAC1/UAC2 vía UsbManager/JNI (stub: aún no implementado). */
+    /** USB directo UAC1/UAC2 vía UsbManager + usbdevfs isócrono (NDK/JNI). */
     USB_BIT_PERFECT,
 
     /** Android 14+ (API 34): AudioMixerAttributes + MIXER_BEHAVIOR_BIT_PERFECT. */
@@ -67,6 +67,7 @@ data class PcmFormat(
             AudioFormat.ENCODING_PCM_16BIT -> 16
             AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
             AudioFormat.ENCODING_PCM_FLOAT -> 32
+            AudioFormat.ENCODING_PCM_32BIT -> 32
             else -> 0
         }
 
@@ -154,20 +155,19 @@ internal object UsbAudioDevices {
 }
 
 /**
- * Selección de backend en tiempo de ejecución (por pista, ya que el formato
- * puede cambiar entre pistas):
+ * Selección de backend "normal" en tiempo de ejecución (por pista):
  *
- * 1. [UsbDirectBackend] — USB directo UAC1/UAC2 (stub, siempre no disponible
- *    hasta la fase dedicada; se implementará con UsbManager + JNI).
- * 2. [Android14BitPerfectBackend] — Android 14+ con MIXER_BEHAVIOR_BIT_PERFECT.
- * 3. [AudioTrackBackend] — fallback funcional siempre disponible.
+ * 1. [Android14BitPerfectBackend] — Android 14+ con MIXER_BEHAVIOR_BIT_PERFECT.
+ * 2. [AudioTrackBackend] — fallback funcional siempre disponible.
+ *
+ * [UsbDirectBackend] (USB directo UAC1/UAC2, int32 bit-perfect vía dr_flac) NO
+ * se elige aquí: lo selecciona explícitamente [com.amlouwu7.toff.engine.PlaybackEngine]
+ * sólo cuando la pista es FLAC y hay DAC USB con permiso, porque exige un
+ * decodificador que entregue PCM int32 (FlacNativeDecoder), no MediaCodec.
  */
 object AudioBackendSelector {
 
     fun select(context: Context): AudioOutputBackend {
-        val usb = UsbDirectBackend()
-        if (usb.isAvailable()) return usb
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val bitPerfect = Android14BitPerfectBackend(context)
             if (bitPerfect.isAvailable()) return bitPerfect

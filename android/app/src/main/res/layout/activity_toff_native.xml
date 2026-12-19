@@ -29,6 +29,39 @@
         android:layout_height="wrap_content"
         android:background="#0A0A0A"
         android:orientation="horizontal"
+        android:paddingStart="6dp"
+        android:paddingEnd="6dp"
+        android:paddingTop="2dp"
+        android:paddingBottom="2dp">
+
+        <Button
+            android:id="@+id/btn_usb"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:background="#141414"
+            android:text="USB Direct"
+            android:textAllCaps="false"
+            android:textColor="#EEEEEE"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_usb_info"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:background="#141414"
+            android:text="Info USB"
+            android:textAllCaps="false"
+            android:textColor="#EEEEEE"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#0A0A0A"
+        android:orientation="horizontal"
         android:padding="6dp">
 
         <Button

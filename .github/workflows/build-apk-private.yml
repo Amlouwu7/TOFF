@@ -23,6 +23,14 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
 
+      - name: Install NDK & CMake (native build)
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          # Idempotente: si ya están instalados, es rápido. Se instala en
+          # $ANDROID_HOME (no en ~/.gradle), por lo que no rompe la caché de Gradle.
+          "$SDKMANAGER" "ndk;26.1.10909125" "cmake;3.22.1" >/dev/null 2>&1 || \
+          "$SDKMANAGER" "ndk;26.1.10909125" "cmake;3.22.1"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

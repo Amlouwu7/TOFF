@@ -2,11 +2,19 @@ package com.amlouwu7.toff
 
 import android.Manifest
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.graphics.Typeface
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -19,6 +27,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -28,6 +37,7 @@ import androidx.core.content.ContextCompat
 import com.amlouwu7.toff.audio.AudioBackendSelector
 import com.amlouwu7.toff.audio.AudioOutputDiagnostics
 import com.amlouwu7.toff.audio.OutputMode
+import com.amlouwu7.toff.audio.UsbDirectBackend
 import com.amlouwu7.toff.engine.PlaybackEngine
 import com.amlouwu7.toff.library.LibraryRepository
 import com.amlouwu7.toff.library.Track
@@ -114,6 +124,43 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Detección en caliente de DAC USB (sin intent-filter en el manifest): al
+     * conectar/desconectar un dispositivo de audio USB refresca el estado. El
+     * permiso se pide con el botón «USB Direct» (la primera vez se persiste;
+     * tras ello, reconectar lo activa automáticamente).
+     */
+    private val usbReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    val dev = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+                    if (dev != null && hasAudioClass(dev)) {
+                        runOnUiThread {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "DAC USB conectado — toca «USB Direct» si aún no tiene permiso",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            refreshStatus()
+                        }
+                    }
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    runOnUiThread { refreshStatus() }
+                }
+            }
+        }
+    }
+
+    private fun hasAudioClass(dev: UsbDevice): Boolean = try {
+        (0 until dev.interfaceCount).any { i ->
+            dev.getInterface(i)?.interfaceClass == UsbConstants.USB_CLASS_AUDIO
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
     private val treePicker = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -183,6 +230,8 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btn_rescan).setOnClickListener { scanLibrary() }
         findViewById<Button>(R.id.btn_folder).setOnClickListener { openFolderPicker() }
         findViewById<Button>(R.id.btn_tidal).setOnClickListener { showTidalDialog() }
+        findViewById<Button>(R.id.btn_usb).setOnClickListener { onUsbDirectClicked() }
+        findViewById<Button>(R.id.btn_usb_info).setOnClickListener { onUsbInfoClicked() }
 
         trackList.setOnItemClickListener { _, _, position, _ ->
             service?.playFrom(tracks, position)
@@ -192,16 +241,108 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         bindService(Intent(this, ToffPlaybackService::class.java), connection, Context.BIND_AUTO_CREATE)
+        try {
+            val filter = IntentFilter().apply {
+                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(usbReceiver, filter)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onStop() {
         super.onStop()
+        try {
+            unregisterReceiver(usbReceiver)
+        } catch (_: Throwable) {
+        }
         if (bound) {
             service?.playbackEngine()?.removeListener(uiListener)
             unbindService(connection)
             bound = false
             service = null
         }
+    }
+
+    // ================= USB Direct (bit-perfect UAC1/UAC2) =================
+
+    /** Botón «USB Direct»: pide permiso USB la primera vez; informa del estado. */
+    private fun onUsbDirectClicked() {
+        val mgr = getSystemService(Context.USB_SERVICE) as? UsbManager
+        val dev = UsbDirectBackend.findAudioDevice(mgr)
+        if (dev == null) {
+            Toast.makeText(this, "No hay DAC USB de audio conectado", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!UsbDirectBackend.nativeAvailable) {
+            Toast.makeText(this, "Librería nativa USB no disponible (build sin NDK)", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (UsbDirectBackend.hasPermission(mgr, dev)) {
+            Toast.makeText(
+                this,
+                "USB Direct listo — se usará automáticamente al reproducir FLAC (Bit-Perfect)",
+                Toast.LENGTH_LONG
+            ).show()
+            refreshStatus()
+        } else {
+            UsbDirectBackend.requestPermission(this, dev) { granted ->
+                runOnUiThread {
+                    if (granted) {
+                        Toast.makeText(
+                            this,
+                            "Permiso USB concedido — USB Direct activo para FLAC",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        refreshStatus()
+                    } else {
+                        Toast.makeText(this, "Permiso USB denegado", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    /** Botón «Info USB»: volcado de descriptores + último error, copiable. */
+    private fun onUsbInfoClicked() {
+        val active = service?.playbackEngine()?.activeBackend
+        val dump = if (active is UsbDirectBackend) {
+            active.infoDump()
+        } else {
+            try {
+                UsbDirectBackend(this).infoDump()
+            } catch (_: Throwable) {
+                "No se pudo leer la información USB"
+            }
+        }
+        val scroll = ScrollView(this)
+        val tv = TextView(this).apply {
+            text = dump
+            typeface = Typeface.MONOSPACE
+            setTextSize(11f)
+            setPadding(24, 24, 24, 24)
+            setTextIsSelectable(true)
+        }
+        scroll.addView(tv)
+        AlertDialog.Builder(this)
+            .setTitle("Info USB")
+            .setView(scroll)
+            .setPositiveButton("Copiar") { _, _ ->
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("usb_info", dump))
+                    Toast.makeText(this, "Copiado al portapapeles", Toast.LENGTH_SHORT).show()
+                } catch (_: Throwable) {
+                    Toast.makeText(this, "No se pudo copiar", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cerrar", null)
+            .show()
     }
 
     override fun onRequestPermissionsResult(
@@ -346,14 +487,15 @@ class MainActivity : AppCompatActivity() {
         }
         sb.append(formatoLine).append('\n')
 
-        // Salida: modo + detalle + informe bit-perfect (se muestra cuando se
-        // cae a AudioTrack para ver el porqué sin logcat).
+        // Salida: modo + detalle + informe bit-perfect. Cuando NO hay USB
+        // Direct activo se muestra la nota (p. ej. el motivo exacto por el que
+        // se cayó de USB Direct a AudioTrack, con UAC/alt/EP/errno) sin logcat.
         val salida = StringBuilder()
         if (backend != null) {
             salida.append(AudioBackendSelector.modeLabel(backend.mode)).append(" — ").append(backend.detail)
-            if (backend.mode == OutputMode.STANDARD) {
+            if (backend.mode != OutputMode.USB_BIT_PERFECT) {
                 val bp = AudioOutputDiagnostics.bitPerfectReport
-                if (!bp.isNullOrBlank()) salida.append(" | BP: ").append(bp)
+                if (!bp.isNullOrBlank()) salida.append(" | nota: ").append(bp)
             }
         } else {
             salida.append("—")

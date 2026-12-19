@@ -14,6 +14,7 @@ import com.amlouwu7.toff.audio.AudioBackendSelector
 import com.amlouwu7.toff.audio.AudioOutputBackend
 import com.amlouwu7.toff.audio.AudioTrackBackend
 import com.amlouwu7.toff.audio.PcmFormat
+import com.amlouwu7.toff.audio.UsbDirectBackend
 import com.amlouwu7.toff.library.Track
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
@@ -463,6 +464,30 @@ class PlaybackEngine(private val context: Context) {
     // --- Creación / cierre de sesiones ---
 
     private fun createSession(sessionEpoch: Int, track: Track): Session? {
+        // --- Ruta USB Direct bit-perfect (sólo FLAC vía dr_flac, PCM int32) ---
+        // dr_flac entrega cada muestra int32 left-aligned (24/32-bit reales, sin
+        // truncar) que UsbDirectBackend empaqueta al formato exacto del DAC. Si
+        // falta el DAC, el permiso, la librería nativa o la pista no es FLAC, se
+        // cae limpiamente a la ruta MediaCodec de abajo.
+        if (FlacNativeDecoder.nativeAvailable) {
+            val usb = UsbDirectBackend(context)
+            if (usb.isAvailable()) {
+                val fn = FlacNativeDecoder()
+                if (fn.prepare(context, track.uri) && fn.awaitFormat()) {
+                    val fmt = fn.format
+                    if (fmt != null) {
+                        usb.sourceBitDepth = fn.sourceFormat?.bitsPerSample ?: fmt.bitsPerSample
+                        if (usb.open(fmt)) {
+                            return Session(sessionEpoch, track, fn, usb, fmt, fn.sourceFormat)
+                        }
+                        usb.close()
+                    }
+                }
+                fn.release()
+            }
+        }
+
+        // --- Ruta normal: MediaCodec + Android14BitPerfect / AudioTrack ---
         val dec = DecoderFactory.createFor(context, track.uri) ?: return null
         if (!dec.prepare(context, track.uri)) {
             dec.release()
@@ -470,7 +495,7 @@ class PlaybackEngine(private val context: Context) {
         }
         if (!dec.awaitFormat()) {
             dec.release()
-            return null
+ return null
         }
         val fmt = dec.format ?: run {
             dec.release()
