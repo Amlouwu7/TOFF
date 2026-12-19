@@ -63,6 +63,11 @@ class FlacNativeDecoder : AudioDecoder {
     private var channels = 0
     private var bitDepth = 0
 
+    /** Último motivo de fallo de [prepare]/[awaitFormat] (para «Info USB»). */
+    @Volatile
+    var lastError: String? = null
+        private set
+
     /** PCM de salida: int32 left-aligned (lo que consume UsbDirectBackend). */
     override val format: PcmFormat?
         get() = if (handle != 0L && sampleRate > 0 && channels > 0) {
@@ -80,17 +85,29 @@ class FlacNativeDecoder : AudioDecoder {
         }
 
     override fun prepare(context: Context, uri: Uri): Boolean {
-        if (!nativeAvailable) return false
+        if (!nativeAvailable) {
+            lastError = "libtoff_usb_audio no disponible"
+            return false
+        }
         release()
+        lastError = null
         return try {
             val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
-                ?: return false
+            if (descriptor == null) {
+                lastError = "openFileDescriptor devolvió null"
+                return false
+            }
             pfd = descriptor
             // getFd() devuelve el int fd subyacente (el FileDescriptor de Java no
             // lo expone). nativeOpenFd hace dup interno; el pfd se cierra en
             // [release] (native usa su propio dup para read/seek).
             val h = nativeOpenFd(descriptor.fd)
             if (h <= 0L) {
+                lastError = if (h == -2L) {
+                    "no es un FLAC válido (dr_flac err=-2)"
+                } else {
+                    "nativeOpenFd err=$h"
+                }
                 closePfd()
                 return false
             }
@@ -99,20 +116,25 @@ class FlacNativeDecoder : AudioDecoder {
             channels = nativeGetChannels(h)
             bitDepth = nativeGetBitDepth(h)
             if (sampleRate <= 0 || channels <= 0 || bitDepth <= 0) {
+                lastError = "STREAMINFO inválido (rate=$sampleRate ch=$channels bits=$bitDepth)"
                 release()
                 return false
             }
             frameBuf = IntArray(DECODE_FRAMES * channels)
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            lastError = "prepare: ${t.javaClass.simpleName}: ${t.message}"
             release()
             false
         }
     }
 
     /** El formato se conoce apenas tras [prepare] (dr_flac lee el STREAMINFO). */
-    override fun awaitFormat(timeoutMs: Long): Boolean =
-        handle != 0L && format != null
+    override fun awaitFormat(timeoutMs: Long): Boolean {
+        val ok = handle != 0L && format != null
+        if (!ok && lastError == null) lastError = "formato no disponible tras prepare"
+        return ok
+    }
 
     override fun decodeNext(dst: ByteArray): Int {
         val h = handle

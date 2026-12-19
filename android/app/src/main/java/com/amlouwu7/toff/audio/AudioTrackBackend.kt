@@ -116,15 +116,22 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
     override fun write(pcm: ByteArray, size: Int): Boolean {
         val t = track ?: return false
         if (size <= 0) return true
-        val data = if (targetEncoding != null) {
-            PcmConverter.convert(pcm, size, sourceEncoding, targetEncoding!!)
+        // Sin conversión se vuelca `pcm` TAL CUAL pero sólo `size` bytes: el
+        // buffer puede ser más grande que el chunk real (p.ej. pool/ByteArray
+        // reutilizado) y escribir data.size mandaría bytes de más al AudioTrack.
+        val data: ByteArray
+        val len: Int
+        if (targetEncoding != null) {
+            data = PcmConverter.convert(pcm, size, sourceEncoding, targetEncoding!!)
+            len = data.size
         } else {
-            pcm
+            data = pcm
+            len = size
         }
         return try {
             var off = 0
-            while (off < data.size) {
-                val w = t.write(data, off, data.size - off) // WRITE_BLOCKING
+            while (off < len) {
+                val w = t.write(data, off, len - off) // WRITE_BLOCKING
                 if (w <= 0) return false // ERROR_DEAD_OBJECT / invalid op
                 off += w
             }

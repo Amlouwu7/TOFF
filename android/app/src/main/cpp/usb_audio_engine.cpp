@@ -18,8 +18,10 @@
 #include <jni.h>
 #include <android/log.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -118,11 +120,50 @@ struct Engine {
     int getRateHz;   /* frecuencia que devolvió GET_CUR */
     int errUrb;      /* último errno/status de URB */
     int subslot;     /* bSubslotSize del alternate setting activo */
+    int lastMuteOk;  /* transmisiones Mute=0 aceptadas por el FU (0..3) */
+    int lastVolOk;   /* transmisiones Volume aceptadas por el FU (0..3) */
 
     ToffFrameAccumulator acc;
     double framesPerUrbExact;
     int framesPerUrbNominal;
 };
+
+/* Último error de nativeStart (visible en «Info USB» sin logcat). */
+static pthread_mutex_t g_startErrMutex = PTHREAD_MUTEX_INITIALIZER;
+static char g_lastStartError[768] = "—";
+
+static void set_start_error(const char *fmt, ...) {
+    char tmp[sizeof(g_lastStartError)];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    tmp[sizeof(tmp) - 1] = '\0';
+    pthread_mutex_lock(&g_startErrMutex);
+    memcpy(g_lastStartError, tmp, sizeof(g_lastStartError));
+    pthread_mutex_unlock(&g_startErrMutex);
+}
+
+/* Libera el pool de URBs (memoria compartida con el kernel mientras el fd esté
+ * abierto). SIEMPRE se llama DESPUÉS de close(e->fd): así usbfs ya mató y
+ * reapeó cualquier URB pendiente y el kernel no volverá a tocar estos buffers. */
+static void free_urbs(Engine *e) {
+    if (!e) return;
+    for (int i = 0; i < e->numUrbs; i++) {
+        Urb &u = e->urbs[i];
+        if (u.urbMem) {
+            free(u.urbMem);
+            u.urbMem = nullptr;
+            u.urb = nullptr;
+        }
+        if (u.buffer) {
+            free(u.buffer);
+            u.buffer = nullptr;
+        }
+        u.active = 0;
+    }
+    atomic_store(&e->urbActive, 0);
+}
 
 /* ---- Ring buffer SPSC lock-free (todo en SAMPLES int32, no en frames) ----
  * Un frame = channels muestras interleaved. ringCap es potencia de 2 y
@@ -263,29 +304,48 @@ static int set_sample_rate(Engine *e, int rate) {
 /* Control de un Feature Unit (UAC2): wValue = (ControlSelector << 8) |
  * ChannelNumber, wIndex = (EntityID << 8) | 0. Selectores: Mute=0x01,
  * Volume=0x02. Valor de volumen en 1/256 dB (signed LE). Best-effort: el
- * FreeDSP FU2 trae Mute en Ch0 y Volume por canal (Ch1/Ch2), SIN Master
- * Volume, así que se prueban varios canales y se ignoran los que el FU no tenga. */
+ * FreeDSP FU2 declara bmaControls(0)=0x03 (Mute+Volume Master) y Volume en
+ * Ch1/Ch2; se prueban Master y canales 1/2 ignorando los que el FU no tenga. */
 static int fu_set_ctrl(Engine *e, int selector, int channel, const uint8_t *val, int len) {
     if (e->featureUnitId <= 0) return -1;
     int wValue = (selector << 8) | (channel & 0xFF);
     int wIndex = ((e->featureUnitId & 0xFF) << 8) | 0;
-    return ctrl_transfer(e, RT_CLASS_IFACE_OUT, REQ_SET_CUR, wValue, wIndex,
-                         (uint8_t *)val, len);
+    int r = ctrl_transfer(e, RT_CLASS_IFACE_OUT, REQ_SET_CUR, wValue, wIndex,
+                          (uint8_t *)val, len);
+    if (r < 0) {
+        LOGW("FU(0x%02x) sel=0x%02x ch=%d falló r=%d errno=%d (%s)",
+             e->featureUnitId, selector, channel, r, errno, strerror(errno));
+    }
+    return r;
 }
 
 static int fu_set_volume(Engine *e, int percent) {
+    e->lastMuteOk = 0;
+    e->lastVolOk = 0;
     if (e->featureUnitId <= 0) return -1;
-    /* 1) Asegurar UNMUTE (Mute=0) para que el DAC no quede en silencio. */
+    /* 1) Asegurar UNMUTE (Mute=0) para que el DAC no quede en silencio:
+     *    Master (Ch0) y Ch1/Ch2; se cuentan los SET_CUR aceptados. */
     uint8_t unmute = 0;
-    fu_set_ctrl(e, FU_MUTE_CONTROL, 0, &unmute, 1);
+    int muteOk = 0;
+    for (int ch = 0; ch <= 2; ch++) {
+        if (fu_set_ctrl(e, FU_MUTE_CONTROL, ch, &unmute, 1) >= 0) muteOk++;
+    }
     /* 2) Volumen en 1/256 dB (0 = 0 dB = bit-perfect). 0% ~ -50 dB aprox. */
     int db_x256 = (percent >= 100) ? 0 : (-(100 - percent)) * 256 / 2;
     uint8_t buf[2];
     buf[0] = (uint8_t)(db_x256 & 0xFF);
     buf[1] = (uint8_t)((db_x256 >> 8) & 0xFF);
-    /* Master (Ch0) y Ch1/Ch2: el FU aplica el que tenga. */
-    for (int ch = 0; ch <= 2; ch++) fu_set_ctrl(e, FU_MASTER_VOLUME, ch, buf, 2);
-    return 0;
+    int volOk = 0;
+    for (int ch = 0; ch <= 2; ch++) {
+        if (fu_set_ctrl(e, FU_MASTER_VOLUME, ch, buf, 2) >= 0) volOk++;
+    }
+    e->lastMuteOk = muteOk;
+    e->lastVolOk = volOk;
+    LOGI("fu_set_volume(FU=%d, %d%%): muteOk=%d volOk=%d db_x256=%d",
+         e->featureUnitId, percent, muteOk, volOk, db_x256);
+    /* Ningún control aceptado => el DAC no tiene FU aplicable o está inaccesible:
+     * devolver error para que Kotlin no lo dé por aplicado en silencio. */
+    return (muteOk > 0 || volOk > 0) ? 0 : -1;
 }
 
 /* Reloj monotónico en segundos (double) para pacing por tiempo real. */
@@ -309,8 +369,11 @@ static void *iso_thread(void *arg) {
     const int pcmFrames = maxFramesPerUrb + 4;
     int32_t *pcm = (int32_t *)malloc((size_t)pcmFrames * e->channels * sizeof(int32_t));
     if (!pcm) {
-        atomic_store(&e->initDone, 1);
+        e->errUrb = ENOMEM;
+        atomic_fetch_add(&e->urbErrors, 1);
         atomic_store(&e->running, 0);
+        atomic_store(&e->stopRequested, 1);
+        atomic_store(&e->initDone, 1);
         return nullptr;
     }
     toff_acc_init(&e->acc);
@@ -329,7 +392,14 @@ static void *iso_thread(void *arg) {
          * recuperan gotFrames = gotSamples / channels para empaquetar/contar. */
         int wantFrames = toff_acc_take(&e->acc, tickFrames);
         if (wantFrames <= 0) wantFrames = 1; /* nunca URB vacío (evita paquetes de 0 bytes) */
-        int maxFrames = u.buffer_length / (bytesPerFrame > 0 ? bytesPerFrame : 1);
+        /* Tope por paquete redondeado a frames completos: si maxPacketSize no
+         * es múltiplo de bytesPerFrame, buffer_length/bytesPerFrame incluiría
+         * frames parciales y el reparto podría mandar > maxPacketSize y cortar
+         * un frame (truncar bytes). */
+        int maxPacketFrames = e->maxPacketSize / (bytesPerFrame > 0 ? bytesPerFrame : 1);
+        int maxFrames = maxPacketFrames * numPackets;
+        int bufFrames = u.buffer_length / (bytesPerFrame > 0 ? bytesPerFrame : 1);
+        if (maxFrames > bufFrames) maxFrames = bufFrames;
         if (wantFrames > maxFrames) wantFrames = maxFrames;
         if (wantFrames > pcmFrames) wantFrames = pcmFrames;
         int wantSamples = wantFrames * e->channels;
@@ -395,16 +465,27 @@ static void *iso_thread(void *arg) {
             atomic_fetch_add(&e->submitted, 1);
         }
     }
-    atomic_store(&e->initDone, 1); /* nativeStart ya puede evaluar el estado */
     if (!setupOk) {
+        /* No se liberan aquí los URBs: nativeStart verá urbActive==0 y tras
+         * join+close(fd) llama a free_urbs, de modo que nunca se libera
+         * memoria que el kernel aún referencia. IMPORTANTE: initDone se marca
+         * DESPUÉS del discard/urbActive=0; si se marcara antes, nativeStart
+         * podría leer urbActive>0 y devolver un handle ya muerto. */
         for (int i = 0; i < e->numUrbs; i++) {
-            free(e->urbs[i].urbMem); e->urbs[i].urbMem = nullptr; e->urbs[i].urb = nullptr;
-            free(e->urbs[i].buffer); e->urbs[i].buffer = nullptr;
+            Urb &u = e->urbs[i];
+            if (u.active && u.urb) {
+                ioctl(e->fd, USBDEVFS_DISCARDURB, u.urb);
+                u.active = 0;
+            }
         }
-        free(pcm);
+        atomic_store(&e->urbActive, 0);
         atomic_store(&e->running, 0);
+        atomic_store(&e->stopRequested, 1);
+        atomic_store(&e->initDone, 1);
+        free(pcm);
         return nullptr;
     }
+    atomic_store(&e->initDone, 1); /* nativeStart ya puede evaluar el estado */
 
     struct pollfd pfd;
     pfd.fd = e->fd;
@@ -415,7 +496,14 @@ static void *iso_thread(void *arg) {
         int pr = poll(&pfd, 1, 20);
         if (pr < 0) {
             if (errno == EINTR) continue;
+            /* Error fatal en poll: el motor MUERE. Sin esto running seguía a 1
+             * y nativeWrite aceptaba datos hacia un ring que ya nadie drenaba
+             * (silencio hasta llenar el ring y timeout). */
             atomic_fetch_add(&e->urbErrors, 1);
+            e->errUrb = errno;
+            LOGW("iso_thread: poll errno=%d (%s) — detiene motor", errno, strerror(errno));
+            atomic_store(&e->stopRequested, 1);
+            atomic_store(&e->running, 0);
             break;
         }
         /* Pasada 1: recolecta los URBs completados en este ciclo (non-blocking).
@@ -443,7 +531,16 @@ static void *iso_thread(void *arg) {
             }
             if (match && nDone < MAX_URBS) done[nDone++] = match;
         }
-        if (nDone == 0) continue;
+        if (nDone == 0) {
+            /* Sin URBs en vuelo (todos muertos por fallo de re-submit) no hay
+             * nada que esperar: salir y marcar el motor parado. */
+            if (atomic_load(&e->urbActive) <= 0) {
+                atomic_store(&e->stopRequested, 1);
+                atomic_store(&e->running, 0);
+                break;
+            }
+            continue;
+        }
         /* Pasada 2: reparte el tiempo REAL transcurrido entre los URBs
          * completados. El tick = sampleRate × dt / nDone da la tasa exacta
          * midiendo el periodo real del bus (independiente de FS/HS). */
@@ -454,6 +551,7 @@ static void *iso_thread(void *arg) {
         if (dt > 0.5) dt = 0.5; /* acota tras una parada (no acumular burst) */
         double tick = (double)e->sampleRate * dt / (double)nDone;
         for (int k = 0; k < nDone; k++) {
+            if (atomic_load(&e->stopRequested)) break;
             Urb &u = *done[k];
             refill(u, tick);
             if (ioctl(e->fd, USBDEVFS_SUBMITURB, u.urb) != 0) {
@@ -468,19 +566,19 @@ static void *iso_thread(void *arg) {
         }
     }
 
-    /* Stop: discard de URBs pendientes (nunca bloquear indefinidamente) */
+    /* Stop/error: discard de URBs pendientes (nunca bloquear indefinidamente).
+     * La memoria de los URBs la libera nativeStop/nativeStart DESPUÉS de
+     * close(fd) (free_urbs): el kernel ya no puede tocar buffers liberados. */
     for (int i = 0; i < e->numUrbs; i++) {
         Urb &u = e->urbs[i];
         if (u.active && u.urb) {
             ioctl(e->fd, USBDEVFS_DISCARDURB, u.urb);
             u.active = 0;
         }
-        free(u.urbMem);
-        u.urbMem = nullptr;
-        u.urb = nullptr;
-        free(u.buffer);
-        u.buffer = nullptr;
     }
+    atomic_store(&e->urbActive, 0);
+    atomic_store(&e->running, 0);
+    atomic_store(&e->stopRequested, 1);
     free(pcm);
     LOGI("iso_thread sale: underruns=%ld framesSent=%ld urbErrors=%ld",
          (long)atomic_load(&e->underruns), (long)atomic_load(&e->framesSent),
@@ -497,12 +595,24 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     JNIEnv *env, jobject thiz, jint fd, jbyteArray descBlob,
     jint sampleRate, jint channels, jint bitDepthSrc) {
     (void)thiz;
-    if (fd < 0 || sampleRate <= 0 || channels <= 0) return (jlong)-1;
+    if (fd < 0 || sampleRate <= 0 || channels <= 0) {
+        set_start_error("parámetros inválidos fd=%d rate=%d ch=%d bit=%d",
+                        fd, sampleRate, channels, bitDepthSrc);
+        return (jlong)-1;
+    }
 
     Engine *e = (Engine *)calloc(1, sizeof(Engine));
-    if (!e) return (jlong)-12;
+    if (!e) {
+        set_start_error("sin memoria (calloc Engine)");
+        return (jlong)-12;
+    }
     e->fd = dup(fd);
-    if (e->fd < 0) { free(e); return (jlong)-errno; }
+    if (e->fd < 0) {
+        int err = errno;
+        set_start_error("dup(fd=%d) falló errno=%d (%s)", fd, err, strerror(err));
+        free(e);
+        return (jlong)-err;
+    }
     e->sampleRate = sampleRate;
     e->channels = channels;
     e->bitDepthSrc = bitDepthSrc;
@@ -511,11 +621,14 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     jsize blen = env->GetArrayLength(descBlob);
     jbyte *b = env->GetByteArrayElements(descBlob, NULL);
     ToffUsbAudioInfo info;
-    toff_parse_uac((const uint8_t *)b, (int)blen, &info);
-    env->ReleaseByteArrayElements(descBlob, b, JNI_ABORT);
+    memset(&info, 0, sizeof(info));
+    if (b) toff_parse_uac((const uint8_t *)b, (int)blen, &info);
+    if (b) env->ReleaseByteArrayElements(descBlob, b, JNI_ABORT);
 
     if (!info.valid) {
         LOGE("nativeStart: sin interfaz AudioStreaming válida");
+        set_start_error("descriptor de config inválido (%d bytes): sin interfaz "
+                        "AudioStreaming OUT UAC1/UAC2 válida", (int)blen);
         close(e->fd); free(e);
         return (jlong)-2;
     }
@@ -525,10 +638,16 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     e->audioControlIface = info.audioControlIface;
 
     ToffUsbAltSetting alt;
+    memset(&alt, 0, sizeof(alt));
     int altIdx = toff_pick_alt(&info, sampleRate, channels, bitDepthSrc, &alt);
     if (altIdx < 0 || alt.epOutMaxPacket <= 0) {
         LOGE("nativeStart: sin alternate setting para %dHz/%dch/%dbit",
              sampleRate, channels, bitDepthSrc);
+        set_start_error("sin alternate setting para %dHz/%dch/%dbit "
+                        "(UAC%d alts=%d asOutIface=%d clock=%d fpu=%d)",
+                        sampleRate, channels, bitDepthSrc, info.isUac2 ? 2 : 1,
+                        info.altCount, info.asOutIface, info.clockSourceId,
+                        info.featureUnitId);
         close(e->fd); free(e);
         return (jlong)-3;
     }
@@ -586,7 +705,11 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     if (ringSamples < 8192) ringSamples = 8192;
     e->ringCap = ring_capacity(ringSamples);
     e->ringBuf = (int32_t *)calloc(e->ringCap, sizeof(int32_t));
-    if (!e->ringBuf) { close(e->fd); free(e); return (jlong)-12; }
+    if (!e->ringBuf) {
+        set_start_error("sin memoria para ring buffer (%u muestras)", e->ringCap);
+        close(e->fd); free(e);
+        return (jlong)-12;
+    }
     atomic_init(&e->ringRead, 0);
     atomic_init(&e->ringWrite, 0);
     atomic_init(&e->running, 1);
@@ -620,8 +743,10 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     /* Fija la frecuencia (best-effort) */
     set_sample_rate(e, sampleRate);
 
-    if (pthread_create(&e->isoThread, NULL, iso_thread, e) != 0) {
-        LOGE("nativeStart: pthread_create falló");
+    int prc = pthread_create(&e->isoThread, NULL, iso_thread, e);
+    if (prc != 0) {
+        LOGE("nativeStart: pthread_create falló error=%d (%s)", prc, strerror(prc));
+        set_start_error("pthread_create falló error=%d (%s)", prc, strerror(prc));
         free(e->ringBuf); close(e->fd); free(e);
         return (jlong)-13;
     }
@@ -634,11 +759,20 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     if (urbActive <= 0) {
         LOGE("nativeStart: 0/%d URBs activos transmitando (urbErrors=%ld errUrb=%d) — aborta",
              e->numUrbs, (long)atomic_load(&e->urbErrors), e->errUrb);
+        set_start_error(
+            "0/%d URBs isocronos activos (urbErrors=%ld errUrb=%d errSetIf=%d "
+            "errSetRate=%d errGetRate=%d) iface=%d alt=%d ep=0x%02x mp=%d "
+            "EP reclamado? revisa claimAudioInterfaces",
+            e->numUrbs, (long)atomic_load(&e->urbErrors), e->errUrb,
+            e->errSetIf, e->errSetRate, e->errGetRate, e->ifaceNumber,
+            e->altSetting, e->epOut, e->maxPacketSize);
         atomic_store(&e->stopRequested, 1);
         atomic_store(&e->running, 0);
-        pthread_join(e->isoThread, NULL); /* el hilo libera sus URBs al salir */
-        free(e->ringBuf);
+        pthread_join(e->isoThread, NULL);
         close(e->fd);
+        e->fd = -1;
+        free_urbs(e); /* ya tras close(fd): el kernel no referencia estos buffers */
+        free(e->ringBuf);
         free(e);
         return (jlong)-14;
     }
@@ -695,32 +829,44 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeGetDetail(JNIEnv *env, jobje
     const char *fmtName = (e->fmt == TOFF_FMT_S16_LE) ? "S16_LE"
                         : (e->fmt == TOFF_FMT_S24_3LE) ? "S24_3LE" : "S32_LE";
     uint32_t ringFill = (atomic_load(&e->ringWrite) - atomic_load(&e->ringRead)) & (e->ringCap - 1);
-    char buf[640];
+    char buf[1024];
     snprintf(buf, sizeof(buf),
              "UAC%d %s @ %dHz %dbit/%dch subslot=%d mp=%d bi=%d %s %s alt=%d EP=0x%02x fb=%d "
-             "asIface=%d acIface=%d cs=%d fpu=%d | errSetIf=%d errSetRate=%d errGetRate=%d "
-             "getRate=%dHz errUrb=%d | frames=%ld underruns=%ld urbErr=%ld "
-             "urbSubmitted=%d/%d sub=%ld reap=%ld ringFill=%u",
+             "asIface=%d acIface=%d cs=%d fpu=%d muteOk=%d volOk=%d | errSetIf=%d errSetRate=%d "
+             "errGetRate=%d getRate=%dHz errUrb=%d | frames=%ld underruns=%ld urbErr=%ld "
+             "urbSubmitted=%d/%d sub=%ld reap=%ld ringFill=%u run=%d",
              e->isUac2 ? 2 : 1, fmtName, e->sampleRate, e->sampleBytes * 8, e->channels,
              e->subslot, e->maxPacketSize, e->bInterval,
              e->isHighSpeed ? "HS" : "FS", e->isAsync ? "async" : "sync/adapt",
              e->altSetting, e->epOut, e->epInFeedback,
              e->ifaceNumber, e->audioControlIface, e->clockSourceId, e->featureUnitId,
+             e->lastMuteOk, e->lastVolOk,
              e->errSetIf, e->errSetRate, e->errGetRate, e->getRateHz, e->errUrb,
              (long)atomic_load(&e->framesSent), (long)atomic_load(&e->underruns),
              (long)atomic_load(&e->urbErrors),
              atomic_load(&e->urbActive), e->numUrbs,
              (long)atomic_load(&e->submitted),
-             (long)atomic_load(&e->reaped), ringFill);
+             (long)atomic_load(&e->reaped), ringFill, atomic_load(&e->running));
+    return env->NewStringUTF(buf);
+}
+JNIEXPORT jstring JNICALL
+Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeGetLastStartError(JNIEnv *env, jobject) {
+    char buf[sizeof(g_lastStartError)];
+    pthread_mutex_lock(&g_startErrMutex);
+    memcpy(buf, g_lastStartError, sizeof(buf));
+    pthread_mutex_unlock(&g_startErrMutex);
+    buf[sizeof(buf) - 1] = '\0';
     return env->NewStringUTF(buf);
 }
 JNIEXPORT jboolean JNICALL
 Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeSetVolume(JNIEnv *env, jobject, jlong handle, jfloat percent) {
     (void)env; Engine *e = (Engine *)(intptr_t)handle;
     if (!e) return JNI_FALSE;
-    int p = (int)(percent * 100.0f);
-    if (p < 0) p = 0;
-    if (p > 100) p = 100;
+    /* Redondea (no trunca): 73/100f*100f puede dar 72.99999 -> 72%. */
+    float pct = percent * 100.0f;
+    if (!(pct >= 0.0f)) pct = 0.0f; /* también atrapa NaN */
+    if (pct > 100.0f) pct = 100.0f;
+    int p = (int)(pct + 0.5f);
     return fu_set_volume(e, p) == 0 ? JNI_TRUE : JNI_FALSE;
 }
 JNIEXPORT void JNICALL
@@ -732,6 +878,9 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStop(JNIEnv *env, jobject, j
     atomic_store(&e->running, 0);
     pthread_join(e->isoThread, NULL); /* join total antes de cerrar el fd */
     if (e->fd >= 0) { close(e->fd); e->fd = -1; }
+    /* Cerrar el fd antes de liberar URBs: usbfs mata/reapea los URBs en vuelo
+     * de forma síncrona; liberar antes era un use-after-free potencial. */
+    free_urbs(e);
     free(e->ringBuf);
     free(e);
 }

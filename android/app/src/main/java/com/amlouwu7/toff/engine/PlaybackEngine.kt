@@ -481,6 +481,19 @@ class PlaybackEngine(private val context: Context) {
                             return Session(sessionEpoch, track, fn, usb, fmt, fn.sourceFormat)
                         }
                         usb.close()
+                    } else {
+                        UsbDirectBackend.noteExternalFailure(
+                            "FlacNativeDecoder: formato nulo (${fn.lastError ?: "sin detalle"})"
+                        )
+                    }
+                } else {
+                    val err = fn.lastError ?: "prepare/awaitFormat falló"
+                    // Si la pista simplemente no es FLAC (p.ej. MP3/AAC), no es un
+                    // fallo de USB Direct: no se pisa el diagnóstico real.
+                    if (!err.contains("no es un FLAC")) {
+                        UsbDirectBackend.noteExternalFailure(
+                            "FlacNativeDecoder: $err (${track.displayName})"
+                        )
                     }
                 }
                 fn.release()

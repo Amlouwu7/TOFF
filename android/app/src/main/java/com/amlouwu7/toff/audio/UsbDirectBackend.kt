@@ -67,8 +67,10 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
 
     private var device: UsbDevice? = null
     private var connection: UsbDeviceConnection? = null
-    private val claimedIfaces = ArrayList<Int>()
+    private val claimedIfaces = ArrayList<UsbInterface>()
+    @Volatile
     private var handle: Long = 0L
+    private val handleLock = Any()
     private var descBlob: ByteArray? = null
 
     // --- JNI (com.amlouwu7.toff.audio.UsbDirectBackend) ---
@@ -82,6 +84,7 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     private external fun nativeGetUrbErrors(handle: Long): Long
     private external fun nativeGetClockRate(handle: Long): Int
     private external fun nativeGetDetail(handle: Long): String
+    private external fun nativeGetLastStartError(): String
     private external fun nativeSetVolume(handle: Long, percent: Float): Boolean
     private external fun nativeStop(handle: Long)
 
@@ -93,6 +96,43 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         @Volatile
         var nativeAvailable: Boolean = false
             private set
+
+        // --- Telemetría GLOBAL (companion): sobrevive a la instancia. El motor
+        // recrea UsbDirectBackend en cada pista y, tras un fallback a otro
+        // backend, la instancia anterior ya no existe; «Info USB» imprime estos
+        // espejos aunque handle == 0 para saber por qué falló o se cerró. ---
+
+        /** Último error de CUALQUIER instancia (sticky: no se limpia al reintentar). */
+        @Volatile
+        var lastOpenError: String? = null
+
+        /** Último nativeGetDetail() capturado (open OK, estado FINAL en close(),
+         *  o detalle de nativeStart si falló al arrancar). */
+        @Volatile
+        var lastNativeDetail: String = "—"
+
+        /** Resultado del último open()/close()/fallback: "open OK …",
+         *  "open falló: …", "write falló: …", "close(): …", "USB Direct no activo: …". */
+        @Volatile
+        var lastOpenEvent: String = "—"
+
+        /** Snapshot del resumen de [AudioOutputDiagnostics] en el último evento
+         *  USB (fallo/apertura): el fallback puede sobrescribir el global
+         *  compartido, pero «Info USB» conserva el estado real del USB. */
+        @Volatile
+        var lastDiagnostics: String = "—"
+
+        /**
+         * Registra un fallo ocurrido FUERA de [open] (p. ej. FlacNativeDecoder
+         * no pudo preparar un FLAC) para que «Info USB» muestre el motivo real
+         * aunque el backend activo sea el fallback.
+         */
+        fun noteExternalFailure(reason: String) {
+            lastOpenError = reason
+            lastOpenEvent = "USB Direct no activo: $reason"
+            AudioOutputDiagnostics.note(reason)
+            lastDiagnostics = AudioOutputDiagnostics.summary()
+        }
 
         init {
             nativeAvailable = try {
@@ -211,81 +251,95 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         return hasPermission(mgr, dev)
     }
 
+    /**
+     * Registra un fallo de [open]: espeja el error a la telemetría GLOBAL del
+     * companion (visible en «Info USB» incluso tras el fallback a otro backend)
+     * y lo anota en [AudioOutputDiagnostics]. Devuelve false para usarlo como
+     * `return` directo en cada ruta de fallo.
+     */
+    private fun failOpen(reason: String): Boolean {
+        lastError = reason
+        lastOpenError = reason
+        lastOpenEvent = "open falló: $reason"
+        AudioOutputDiagnostics.note(reason)
+        lastDiagnostics = AudioOutputDiagnostics.summary()
+        return false
+    }
+
     override fun open(format: PcmFormat): Boolean {
         close() // limpia estado previo (handle/conexión)
         lastError = null
-        if (!nativeAvailable) {
-            lastError = "librería nativa toff_usb_audio no disponible"
-            AudioOutputDiagnostics.note(lastError!!)
-            return false
-        }
-        val mgr = usbManager ?: run {
-            lastError = "UsbManager no disponible"
-            AudioOutputDiagnostics.note(lastError!!)
-            return false
-        }
-        val dev = findAudioDevice(mgr) ?: run {
-            lastError = "no hay DAC USB de audio conectado"
-            AudioOutputDiagnostics.note(lastError!!)
-            return false
-        }
+        if (!nativeAvailable) return failOpen("librería nativa toff_usb_audio no disponible")
+        val mgr = usbManager ?: return failOpen("UsbManager no disponible")
+        val dev = findAudioDevice(mgr) ?: return failOpen("no hay DAC USB de audio conectado")
         device = dev
         if (!hasPermission(mgr, dev)) {
-            lastError = "falta permiso USB — toca «USB Direct» para concederlo"
-            AudioOutputDiagnostics.note(lastError!!)
-            return false
+            return failOpen("falta permiso USB — toca «USB Direct» para concederlo")
         }
         return try {
-            val conn = mgr.openDevice(dev) ?: run {
-                lastError = "openDevice devolvió null"
-                AudioOutputDiagnostics.note(lastError!!)
-                return false
-            }
+            val conn = mgr.openDevice(dev) ?: return failOpen("openDevice devolvió null")
             connection = conn
             val blob = fetchConfigDescriptor(conn, dev)
-            if (blob == null || blob.isEmpty()) {
-                lastError = "GET_DESCRIPTOR(config) falló"
-                AudioOutputDiagnostics.note(lastError!!)
-                return false
-            }
+            if (blob == null || blob.isEmpty()) return failOpen("GET_DESCRIPTOR(config) falló")
             descBlob = blob
             if (!claimAudioInterfaces(conn, dev)) {
-                lastError = "claimInterface falló (¿interfaz de micropfono / ocupada?)"
-                AudioOutputDiagnostics.note(lastError!!)
-                return false
+                return failOpen("claimInterface falló (¿interfaz de micrófono / ocupada?)")
             }
             val fd = conn.fileDescriptor
-            if (fd < 0) {
-                lastError = "fileDescriptor inválido ($fd)"
-                AudioOutputDiagnostics.note(lastError!!)
-                return false
-            }
+            if (fd < 0) return failOpen("fileDescriptor inválido ($fd)")
             val h = nativeStart(fd, blob, format.sampleRate, format.channelCount, sourceBitDepth)
             if (h <= 0L) {
-                lastError = "nativeStart err=$h (sin alternate setting para " +
-                    "${format.sampleRate}Hz/${format.channelCount}ch/${sourceBitDepth}bit)"
-                AudioOutputDiagnostics.note(lastError!!)
-                return false
+                val nativeErr = try {
+                    nativeGetLastStartError()
+                } catch (_: Throwable) {
+                    null
+                }
+                if (!nativeErr.isNullOrBlank() && nativeErr != "—") {
+                    lastNativeDetail = nativeErr
+                }
+                return failOpen("nativeStart err=$h (${nativeErr ?: "sin alternate setting para " +
+                    "${format.sampleRate}Hz/${format.channelCount}ch/${sourceBitDepth}bit"})")
             }
-            handle = h
+            synchronized(handleLock) { handle = h }
+            // SIEMPRE se aplica volumen al abrir, también con 100%: fu_set_volume()
+            // envía UNMUTE (Mute=0) + 0 dB al Feature Unit. Algunos DAC (p.ej. el
+            // Moondrop FreeDSP 35d8:1496, FU id=2) arrancan muteados y sin este
+            // paso la reproducción es silencio con los URBs "viajando". En DACs
+            // sin Feature Unit devuelve false de forma benigna (no hay volumen HW).
+            val okVol = nativeSetVolume(h, volumePercent / 100f)
             val nd = nativeGetDetail(h)
             detail = "USB Direct (Bit-Perfect) — $nd • ${deviceName(dev)}"
-            if (volumePercent < 100) {
-                val ok = nativeSetVolume(h, volumePercent / 100f)
-                if (!ok) {
-                    lastError = "volumen HW no aplicado (${volumePercent}%)"
+            lastNativeDetail = nd
+            lastOpenEvent =
+                "open OK ${format.sampleRate}Hz/${format.channelCount}ch/${sourceBitDepth}bit"
+            AudioOutputDiagnostics.note("USB Direct activo: $nd")
+            if (!okVol) {
+                // Distinguir "DAC sin Feature Unit" (benigno: no hay volumen HW)
+                // de "FU presente pero ningún SET_CUR se aplicó": esto último
+                // DEBE quedar como error real en la telemetría (si no, el
+                // FreeDSP puede reproducir en silencio sin rastro).
+                val hasHwFu = Regex("\\bfpu=(\\d+)").find(nd)
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { it > 0 } == true
+                if (volumePercent < 100 || hasHwFu) {
+                    val msg = if (hasHwFu) {
+                        "volumen/unmute HW no aplicado (${volumePercent}%): $nd"
+                    } else {
+                        "volumen HW no aplicado (${volumePercent}%): $nd"
+                    }
+                    lastError = msg
+                    lastOpenError = msg
+                    lastOpenEvent = "open parcial: $msg"
+                    AudioOutputDiagnostics.append(msg)
+                } else {
+                    AudioOutputDiagnostics.append("sin Feature Unit / unmute HW no aplicable")
                 }
             }
-            AudioOutputDiagnostics.note("USB Direct activo: $nd")
+            lastDiagnostics = AudioOutputDiagnostics.summary()
             true
         } catch (se: SecurityException) {
-            lastError = "SecurityException: ${se.message}"
-            AudioOutputDiagnostics.note(lastError!!)
-            false
+            failOpen("SecurityException: ${se.message}")
         } catch (t: Throwable) {
-            lastError = "open: ${t.javaClass.simpleName}: ${t.message}"
-            AudioOutputDiagnostics.note(lastError!!)
-            false
+            failOpen("open: ${t.javaClass.simpleName}: ${t.message}")
         }
     }
 
@@ -313,12 +367,16 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
             }
             if (w < 0) {
                 lastError = "nativeWrite err=$w (motor parado)"
+                lastOpenError = lastError
+                lastOpenEvent = "write falló: $lastError"
                 return false
             }
             // w == 0: ring lleno momentáneamente; espera a que el iso drene.
             idleSpins++
             if (idleSpins > 600) { // ~600 ms sin progreso
                 lastError = "write timeout (ring lleno / DAC no drena)"
+                lastOpenError = lastError
+                lastOpenEvent = "write falló: $lastError"
                 return false
             }
             try {
@@ -336,29 +394,47 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     }
 
     override fun diagnostics(): String {
-        val h = handle
-        if (h == 0L) return lastError ?: "sin abrir"
-        return buildString {
-            append(nativeGetDetail(h))
-            append(" | underruns=").append(nativeGetUnderruns(h))
-            append(" frames=").append(nativeGetFramesSent(h))
-            append(" urbErr=").append(nativeGetUrbErrors(h))
-            append(" clock=").append(nativeGetClockRate(h)).append("Hz")
-            if (volumePercent < 100) append(" | vol=${volumePercent}% (ya NO bit-perfect)")
-            if (lastError != null) append(" | err=").append(lastError)
+        synchronized(handleLock) {
+            val h = handle
+            if (h == 0L) return lastError ?: "sin abrir"
+            return buildString {
+                append(nativeGetDetail(h))
+                append(" | underruns=").append(nativeGetUnderruns(h))
+                append(" frames=").append(nativeGetFramesSent(h))
+                append(" urbErr=").append(nativeGetUrbErrors(h))
+                append(" clock=").append(nativeGetClockRate(h)).append("Hz")
+                if (volumePercent < 100) append(" | vol=${volumePercent}% (ya NO bit-perfect)")
+                if (lastError != null) append(" | err=").append(lastError)
+            }
         }
     }
 
     /** Ajusta el volumen por hardware (Feature Unit). 100 = bit-perfect. */
     fun setVolume(percent: Int) {
         volumePercent = percent.coerceIn(0, 100)
-        val h = handle
-        if (h != 0L) {
-            try {
-                nativeSetVolume(h, volumePercent / 100f)
-            } catch (_: Throwable) {
+        synchronized(handleLock) {
+            val h = handle
+            if (h != 0L) {
+                try {
+                    nativeSetVolume(h, volumePercent / 100f)
+                } catch (_: Throwable) {
+                }
             }
         }
+    }
+
+    /**
+     * Telemetría GLOBAL del companion (sobrevive a close()/fallback): por qué
+     * falló o se cerró UsbDirectBackend la última vez, el último detalle del
+     * motor nativo y el diagnóstico de salida compartido. Se imprime en
+     * «Info USB» incluso con handle == 0.
+     */
+    private fun appendGlobalTelemetry(sb: StringBuilder) {
+        sb.append("lastOpenError: ").append(lastOpenError ?: "—").append('\n')
+        sb.append("lastOpen/close: ").append(lastOpenEvent).append('\n')
+        sb.append("lastNativeDetail: ").append(lastNativeDetail).append('\n')
+        sb.append("lastDiagnostics: ").append(lastDiagnostics).append('\n')
+        sb.append("diagnostics: ").append(AudioOutputDiagnostics.summary()).append('\n')
     }
 
     /**
@@ -376,7 +452,8 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         val dev = device ?: findAudioDevice(mgr)
         if (dev == null) {
             sb.append("sin dispositivo USB de audio conectado\n")
-            sb.append("lastError: ").append(lastError ?: "—").append('\n')
+            sb.append("lastError: ").append(lastError ?: lastOpenError ?: "—").append('\n')
+            appendGlobalTelemetry(sb)
             return sb.toString()
         }
         sb.append("dispositivo: ").append(deviceName(dev)).append('\n')
@@ -404,16 +481,21 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
             } catch (_: Throwable) {
             }
         }
-        sb.append("native: ").append(if (handle != 0L) {
-            try {
-                nativeGetDetail(handle)
-            } catch (_: Throwable) {
-                "motor activo (sin detalle)"
+        val nativeLine = synchronized(handleLock) {
+            val h = handle
+            if (h != 0L) {
+                try {
+                    nativeGetDetail(h)
+                } catch (_: Throwable) {
+                    "motor activo (sin detalle)"
+                }
+            } else {
+                "motor parado"
             }
-        } else {
-            "motor parado"
-        }).append('\n')
-        sb.append("lastError: ").append(lastError ?: "—").append('\n')
+        }
+        sb.append("native: ").append(nativeLine).append('\n')
+        sb.append("lastError: ").append(lastError ?: lastOpenError ?: "—").append('\n')
+        appendGlobalTelemetry(sb)
         // Blob de descriptores: caché de la sesión activa o lectura temporal.
         var blob = descBlob
         if (blob == null) {
@@ -438,20 +520,31 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     }
 
     override fun close() {
-        val h = handle
-        if (h != 0L) {
-            try {
-                nativeStop(h) // join hilo iso + close fd dup
-            } catch (_: Throwable) {
+        synchronized(handleLock) {
+            val h = handle
+            if (h != 0L) {
+                // Captura el estado FINAL del motor (frames/urbErr/urbSubmitted/
+                // errSetIf/...) antes de pararlo: «Info USB» lo mostrará como
+                // lastNativeDetail aunque la sesión ya no exista (fallback/cierre).
+                try {
+                    lastNativeDetail = nativeGetDetail(h)
+                } catch (_: Throwable) {
+                }
+                try {
+                    nativeStop(h) // join hilo iso + close fd dup
+                } catch (_: Throwable) {
+                }
+                handle = 0L
+                lastOpenEvent = "close(): sesión USB activa cerrada"
             }
-            handle = 0L
+            // Sin handle no se toca lastOpenEvent: conserva el último "open falló"
+            // (el fallback llama close() justo tras un open fallido).
         }
         val conn = connection
         if (conn != null) {
-            val dev = device
-            for (i in claimedIfaces) {
+            for (intf in claimedIfaces) {
                 try {
-                    dev?.getInterface(i)?.let { conn.releaseInterface(it) }
+                    conn.releaseInterface(intf)
                 } catch (_: Throwable) {
                 }
             }
@@ -469,11 +562,16 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     // --- internos ---
 
     /**
-     * Recla ONLY las interfaces necesarias para la reproducción: AudioControl
+     * Reclama SÓLO las interfaces necesarias para la reproducción: AudioControl
      * (subclass 0x01, controles de clock/volumen) y AudioStreaming OUT
      * (subclass 0x02 con endpoint isócrono OUT). SALTA el AudioStreaming IN
      * (micrófono) para no desacoplar/estorbar la interfaz de captura, y
      * deduplica por [UsbInterface.getId] (nunca reclamar el mismo id dos veces).
+     *
+     * CLAVE: [UsbDevice.getInterface] expone TODOS los alternate settings; el
+     * primer descriptor de una interfaz AS suele ser alt 0 (sin endpoints). El
+     * id se marca como visto SÓLO cuando el descriptor sirve (AS con EP OUT),
+     * para no saltarse alt 1/2/3 y dejar la interfaz AS OUT sin reclamar.
      */
     private fun claimAudioInterfaces(conn: UsbDeviceConnection, dev: UsbDevice): Boolean {
         var any = false
@@ -483,28 +581,26 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                 val intf = dev.getInterface(i) ?: continue
                 if (intf.interfaceClass != UsbConstants.USB_CLASS_AUDIO) continue
                 val id = intf.id
-                if (!seenIds.add(id)) continue // dedup por intf.id
+                if (seenIds.contains(id)) continue
                 val sub = intf.interfaceSubclass
-                if (sub == 0x01) {
-                    // AudioControl: se reclama (clock source + feature unit).
-                } else if (sub == 0x02) {
-                    // AudioStreaming: sólo si tiene endpoint OUT (reproducción).
-                    if (!hasOutEndpoint(intf)) {
-                        Log.i(TAG, "USB: AS iface id=$id sin EP OUT (micrófono) -> no se reclama")
-                        continue
-                    }
-                } else {
-                    continue // otra subclass (MIDI/vendor): no tocar
+                val want = when (sub) {
+                    0x01 -> true // AudioControl: clock source + feature unit
+                    0x02 -> hasOutEndpoint(intf) // AS: sólo con EP OUT (salida)
+                    else -> false // MIDI/vendor: no tocar
                 }
+                if (!want) continue
+                // Si este alt no sirve (p.ej. alt 0 sin EP OUT), NO se marca el
+                // id: el siguiente alt de la misma interfaz sí podrá reclamarse.
+                seenIds.add(id)
                 // force=true: desacopla snd-usb-audio y deja la interfaz en
                 // exclusive para usbdevfs (ioctls isócronos).
                 val ok = conn.claimInterface(intf, true)
                 if (ok) {
-                    claimedIfaces.add(i)
+                    claimedIfaces.add(intf)
                     any = true
                     Log.i(TAG, "USB: claimed iface id=$id sub=$sub alt=${intf.alternateSetting}")
                 } else {
-                    Log.w(TAG, "claimInterface(id=$id sub=$sub) falló")
+                    Log.w(TAG, "claimInterface(id=$id sub=$sub alt=${intf.alternateSetting}) falló")
                 }
             } catch (se: SecurityException) {
                 Log.w(TAG, "claimInterface SecurityException i=$i", se)

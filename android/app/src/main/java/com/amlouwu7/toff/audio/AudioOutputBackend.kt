@@ -46,6 +46,14 @@ object AudioOutputDiagnostics {
     fun reset() {
         bitPerfectReport = null
     }
+
+    /**
+     * Resumen legible de [bitPerfectReport] para volcados (p.ej. «Info USB» de
+     * [UsbDirectBackend], que lo imprime aunque el backend USB ya no esté
+     * activo): lo último anotado por el selector / backend de salida, o "—"
+     * si nada lo ha anotado todavía.
+     */
+    fun summary(): String = bitPerfectReport ?: "—"
 }
 
 /**
