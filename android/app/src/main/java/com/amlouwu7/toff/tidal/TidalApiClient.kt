@@ -58,7 +58,9 @@ class TidalApiClient {
         val audioQuality: String?,
         val audioMode: String?,
         val bitDepth: Int?,
-        val sampleRate: Int?
+        val sampleRate: Int?,
+        /** Códec declarado por la API (puede venir ausente; se deriva del manifest). */
+        val codec: String?
     )
 
     /**
@@ -254,7 +256,8 @@ class TidalApiClient {
             audioQuality = json.optString("audioQuality").ifBlank { audioQuality },
             audioMode = json.optString("audioMode").ifBlank { null },
             bitDepth = json.optInt("bitDepth", 0).takeIf { it > 0 },
-            sampleRate = json.optInt("sampleRate", 0).takeIf { it > 0 }
+            sampleRate = json.optInt("sampleRate", 0).takeIf { it > 0 },
+            codec = json.optString("codec").ifBlank { null }
         )
         Log.i(
             TAG,

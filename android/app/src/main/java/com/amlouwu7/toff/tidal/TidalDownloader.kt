@@ -8,29 +8,35 @@ import android.util.Xml
 import com.amlouwu7.toff.library.MediaStoreAudioWriter
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
-import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import kotlin.math.ceil
 
 /**
- * Descarga de pistas TIDAL en Kotlin nativo (Fase 2), soportando AMBOS
- * manifestMimeType que devuelve playbackinfopostpaywall:
+ * Descarga TIDAL en Kotlin nativo — REGLA DURA: SOLO .flac reales.
  *
- * - `application/vnd.tidal.bts`: el manifest (Base64, como siempre viene en la
- *   API) decodifica a un JSON con `urls[]`; se descarga la URL directa
- *   (FLAC o fMP4 según magic bytes).
- * - `application/dash+xml`: el manifest (también Base64) decodifica a un MPD
- *   que se parsea con XmlPullParser (SegmentTemplate @initialization + @media
- *   con $Number$/$Time$; el total de segmentos sale del SegmentTimeline S/@r o
- *   de duration×timescale vs mediaPresentationDuration) y se concatenan
- *   init + segmentos en un fMP4 válido (.m4a) o FLAC en bruto si aplica.
- *   Sin ffmpeg/NDK.
+ * El downloader NUNCA guarda .m4a/.mp4. Antes de tocar la carpeta final, el
+ * audio se baja/produce a un temporal en cacheDir y se valida que empiece por
+ * los magic bytes "fLaC" (0x66 0x4C 0x61 0x43). Si no es FLAC, se borra el
+ * temporal y se intenta el siguiente paso de la cascada; si nada produce FLAC,
+ * se OMITE la descarga sin escribir nada.
  *
- * La calidad se reporta SIEMPRE con los valores reales que devuelve la API
- * (audioQuality/bitDepth/sampleRate) + el códec sniffado del contenedor; si
- * hubo degradación (pedido vs usado vs devuelto por la API) se señala
- * explícitamente. Nunca degrada en silencio.
+ * Cascada FLAC-only (TidalParsers.flacCascadeFor):
+ *  - Paso 1 (MAX): HI_RES_LOSSLESS.
+ *      * BTS con flujo FLAC real (magic "fLaC") → se guarda .flac (máxima calidad).
+ *      * DASH-MPD con códec FLAC dentro de fMP4 → remux a .flac nativo en Kotlin
+ *        puro (STREAMINFO de dfLa + frames de mdat, cabecera "fLaC"), validado.
+ *        Si no es fiable o el códec no es flac → NO se guarda .m4a, paso 2.
+ *  - Paso 2: LOSSLESS (BTS) verificado "fLaC". Si se usa tras fallar HI_RES, se
+ *    reporta la degradación Δ con bitDepth/sampleRate reales.
+ *  - Paso 3: si nada entrega .flac válido → se omite y se reporta
+ *    "omitida (solo .m4a: {audioQuality}/{codec})".
+ *
+ * Se descartan manifestos/pistas Atmos (DOLBY_ATMOS/SONY_360RA, ac-4/ec-3/mha1)
+ * y códecs AAC/mp4a. La calidad se reporta siempre con los valores REALES de la
+ * API; nunca se degrada en silencio.
  */
 class TidalDownloader(
     private val context: Context,
@@ -63,15 +69,9 @@ class TidalDownloader(
         const val Q_HIGH = "HIGH"
         const val Q_LOW = "LOW"
 
-        /** Cadena de fallback SOLO ante error duro de API; siempre se reporta. */
-        private val FALLBACKS = mapOf(
-            Q_HIRESS to listOf(Q_LOSSLESS, Q_HIGH, Q_LOW),
-            Q_LOSSLESS to listOf(Q_HIGH, Q_LOW),
-            Q_HIGH to listOf(Q_LOW),
-            Q_LOW to emptyList()
-        )
-
         private const val MAX_INIT_BYTES = 8 * 1024 * 1024
+        private const val MAX_DASH_BYTES = 600L * 1024 * 1024
+        private const val MB = 1024L * 1024L
     }
 
     fun download(
@@ -87,49 +87,305 @@ class TidalDownloader(
                     (auth.lastSessionError ?: "inicia sesión PKCE o importa auth.json")
             )
 
-        onProgress(Progress("info", 0))
-        val chain = ArrayList<String>().apply {
-            add(requestedQuality)
-            FALLBACKS[requestedQuality]?.let { addAll(it) }
-        }.distinct()
+        val cascade = TidalParsers.flacCascadeFor(requestedQuality)
+        val firstQ = cascade.first()
+        var lastRejectedQ: String? = null
+        var lastCodec: String? = null
+        var lastApiErr: String? = null
 
-        var info: TidalApiClient.PlaybackInfo? = null
-        var usedQuality = requestedQuality
-        var lastErr: String? = null
-        for (q in chain) {
-            info = api.getPlaybackInfo(session, track.trackId, q)
-            if (info != null) {
-                usedQuality = q
-                break
+        for (q in cascade) {
+            onProgress(Progress("info", 0))
+            val info = api.getPlaybackInfo(session, track.trackId, q)
+            if (info == null) {
+                lastApiErr = api.lastError
+                Log.w(TAG, "calidad $q: API sin manifest (${api.lastError})")
+                continue
             }
-            lastErr = api.lastError
-            Log.w(TAG, "calidad $q rechazada: $lastErr")
+            // Descartar Atmos / spatial (no es estéreo FLAC).
+            if (TidalParsers.isAtmosOrSpatial(info.audioMode)) {
+                lastRejectedQ = info.audioQuality ?: q
+                lastCodec = info.codec ?: "atmos"
+                Log.i(TAG, "calidad $q: descartada por audioMode Atmos/spatial (${info.audioMode})")
+                continue
+            }
+            // Producir un .flac real en temporal (BTS magic o remux DASH); nunca .m4a.
+            val temp = tryProduceFlac(session, info, onProgress)
+            if (temp != null) {
+                val fileName = MediaStoreAudioWriter.cleanFileName(track.artist, track.title, "flac")
+                val save = saveFlacToDest(temp, fileName, safTreeUri)
+                temp.delete()
+                if (!save.success) {
+                    return Result(false, null, null, requestedQuality, "—", false, save.message)
+                }
+                val degraded = (q != firstQ)
+                return okResult(info, track, q, requestedQuality, degraded, save, fileName)
+            }
+            // Esta calidad no entregó .flac; registrar lo rechazado y seguir.
+            lastRejectedQ = info.audioQuality ?: q
+            lastCodec = info.codec ?: codecFromManifest(info) ?: "m4a"
+            Log.i(TAG, "calidad $q: no entregó .flac (codec=${lastCodec}); siguiente paso")
         }
-        if (info == null) {
-            return Result(
+
+        // Nada en la cascada produjo .flac → OMITIR, no escribir nada en disco.
+        return if (lastRejectedQ == null && lastApiErr != null) {
+            Result(
                 false, null, null, requestedQuality, "—", false,
-                "La API rechazó las calidades probadas (${chain.joinToString()}). " +
-                    "Último error: ${lastErr ?: "desconocido"}"
+                "La API rechazó las calidades (${cascade.joinToString()}). Último error: $lastApiErr"
+            )
+        } else {
+            Result(
+                false, null, null, requestedQuality, "—", false,
+                "omitida (solo .m4a: ${lastRejectedQ ?: "?"}/${lastCodec ?: "?"})"
             )
         }
+    }
 
-        // El campo `manifest` viene SIEMPRE en Base64 (para .bts y para DASH),
-        // igual que asume tidal-dl-runner.py. Se ramifica por contenido.
-        val content = decodeManifest(info.manifestRaw)
-        if (content == null) {
-            return fail(info, track, usedQuality, requestedQuality,
-                "manifest no decodificable (mime=${info.manifestMimeType})")
-        }
+    // --- Producción de FLAC (temporal validado) ---
+
+    private fun tryProduceFlac(
+        session: TidalAuthManager.Session,
+        info: TidalApiClient.PlaybackInfo,
+        onProgress: (Progress) -> Unit
+    ): File? {
+        val content = decodeManifest(info.manifestRaw) ?: return null
         val head = content.trimStart()
         return when {
-            head.startsWith("{") ->
-                downloadBtsJson(session, content, info, track, usedQuality, requestedQuality, safTreeUri, onProgress)
-            head.startsWith("<") ->
-                downloadDash(session, content, info, track, usedQuality, requestedQuality, safTreeUri, onProgress)
-            else ->
-                fail(info, track, usedQuality, requestedQuality,
-                    "manifest desconocido (mime=${info.manifestMimeType}): ${head.take(120)}")
+            head.startsWith("{") -> tryBtsFlac(session, content, onProgress)
+            head.startsWith("<") -> tryDashFlac(session, content, onProgress)
+            else -> null
         }
+    }
+
+    /** BTS: URL directa; solo se acepta si el flujo empieza por "fLaC". */
+    private fun tryBtsFlac(
+        session: TidalAuthManager.Session,
+        jsonContent: String,
+        onProgress: (Progress) -> Unit
+    ): File? {
+        val urls = try {
+            JSONObject(jsonContent).optJSONArray("urls")
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        var url: String? = null
+        for (i in 0 until urls.length()) {
+            val u = urls.optString(i)
+            if (u.isNotBlank()) {
+                url = u
+                break
+            }
+        }
+        url ?: return null
+        return downloadStreamToTempIfFlac(session, url, onProgress)
+    }
+
+    /**
+     * Descarga una URL directa a un temporal SOLO si sus primeros 4 bytes son
+     * "fLaC". Si no (m4a/aac), aborta sin crear/escribir nada y devuelve null.
+     */
+    private fun downloadStreamToTempIfFlac(
+        session: TidalAuthManager.Session,
+        url: String,
+        onProgress: (Progress) -> Unit
+    ): File? {
+        val conn = try {
+            api.openWithRedirects(url, session)
+        } catch (_: Throwable) {
+            return null
+        }
+        var temp: File? = null
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            val input = conn.inputStream
+            val total = conn.contentLengthLong.coerceAtLeast(0L)
+
+            // Magic bytes ANTES de crear el temporal: si no es FLAC, rechazar.
+            val head = ByteArray(4)
+            if (!readN(input, head, 4)) return null
+            if (!FlacMuxer.isFlacMagic(head)) return null // m4a/aac → reject, no se escribe
+
+            temp = File(context.cacheDir, "toff_dl_${System.nanoTime()}.tmp")
+            var done = 0L
+            var lastPct = -1
+            var lastReportedBytes = 0L
+            temp.outputStream().use { out ->
+                out.write(head)
+                done += 4
+                val buf = ByteArray(32768)
+                while (true) {
+                    val r = input.read(buf)
+                    if (r <= 0) break
+                    out.write(buf, 0, r)
+                    done += r
+                    if (total > 0) {
+                        val pct = ((done * 100) / total).toInt().coerceIn(0, 100)
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            onProgress(Progress("descarga", pct, done, total))
+                        }
+                    } else if (done - lastReportedBytes >= MB) {
+                        lastReportedBytes = done
+                        onProgress(Progress("descarga", -1, done, 0))
+                    }
+                }
+            }
+            val t = temp
+            if (t == null || !FlacMuxer.validateFlacFile(t)) {
+                temp?.delete()
+                return null
+            }
+            return t
+        } catch (_: Throwable) {
+            temp?.delete()
+            return null
+        } finally {
+            try {
+                conn.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** DASH: solo códec FLAC; remux a .flac nativo validado, o null. */
+    private fun tryDashFlac(
+        session: TidalAuthManager.Session,
+        mpdXml: String,
+        onProgress: (Progress) -> Unit
+    ): File? {
+        val plan = try {
+            parseDash(mpdXml)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        if (plan.segmentCount <= 0L) return null
+        // FLAC-only: códec explícitamente no-FLAC (aac/ac-4/ec-3/mha1/…) → rechazar.
+        if (plan.codecs != null && !TidalParsers.codecsLooksFlac(plan.codecs)) return null
+
+        val fmp4 = downloadDashToBytes(session, plan, onProgress) ?: return null
+        val flac = FlacMuxer.remuxFlacFromFmp4(fmp4) ?: return null
+
+        var temp: File? = null
+        try {
+            temp = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
+            temp.outputStream().use { it.write(flac) }
+            if (!FlacMuxer.validateFlacFile(temp)) {
+                temp.delete()
+                return null
+            }
+            return temp
+        } catch (_: Throwable) {
+            temp?.delete()
+            return null
+        }
+    }
+
+    /** Descarga init + segmentos DASH a un blob fMP4 en memoria (con tope). */
+    private fun downloadDashToBytes(
+        session: TidalAuthManager.Session,
+        plan: DashPlan,
+        onProgress: (Progress) -> Unit
+    ): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        var total = 0L
+
+        if (!plan.initTemplate.isNullOrBlank()) {
+            val initUrl = resolveUrl(plan.baseUrl, expandTemplate(plan.initTemplate, plan))
+                ?: return null
+            val initBytes = try {
+                fetchBytes(session, initUrl, MAX_INIT_BYTES)
+            } catch (_: Throwable) {
+                return null
+            }
+            if (initBytes.isEmpty()) return null
+            total += initBytes.size
+            if (total > MAX_DASH_BYTES) return null
+            out.write(initBytes)
+        }
+
+        val mediaTemplate = plan.mediaTemplate ?: return null
+        val segCount = plan.segmentCount.toInt()
+        for (i in 0 until segCount) {
+            val number = plan.startNumber + i
+            val time = if (i < plan.timelineTs.size) plan.timelineTs[i].toString() else "0"
+            val segUrl = resolveUrl(
+                plan.baseUrl,
+                expandTemplate(mediaTemplate, plan)
+                    .replace("\$Number\$", number.toString())
+                    .replace("\$Time\$", time)
+            ) ?: return null
+            val stream = try {
+                fetchStream(session, segUrl)
+            } catch (_: Throwable) {
+                return null
+            }
+            stream.use { s ->
+                val buf = ByteArray(32768)
+                while (true) {
+                    val r = s.read(buf)
+                    if (r <= 0) break
+                    total += r
+                    if (total > MAX_DASH_BYTES) return null
+                    out.write(buf, 0, r)
+                }
+            }
+            onProgress(Progress("dash", ((i + 1) * 100 / segCount.coerceAtLeast(1)).coerceIn(0, 100)))
+        }
+        return out.toByteArray()
+    }
+
+    private fun saveFlacToDest(
+        temp: File,
+        fileName: String,
+        safTreeUri: Uri?
+    ): MediaStoreAudioWriter.SaveResult {
+        return try {
+            FileInputStream(temp).use { input ->
+                MediaStoreAudioWriter.saveAudio(context, input, fileName, "audio/flac", safTreeUri)
+            }
+        } catch (t: Throwable) {
+            MediaStoreAudioWriter.SaveResult(
+                false, null, null,
+                "Error al guardar: ${t.javaClass.simpleName}: ${t.message}"
+            )
+        }
+    }
+
+    private fun okResult(
+        info: TidalApiClient.PlaybackInfo,
+        track: TidalApiClient.SearchResult,
+        usedQ: String,
+        requestedQ: String,
+        degraded: Boolean,
+        save: MediaStoreAudioWriter.SaveResult,
+        fileName: String
+    ): Result {
+        val realQuality = buildString {
+            append(info.audioQuality ?: usedQ)
+            append(" • FLAC")
+            info.bitDepth?.let { append(" $it-bit") }
+            info.sampleRate?.let { append("/${it}Hz") }
+        }
+        val warnings = ArrayList<String>()
+        if (degraded) {
+            warnings.add("⚠ calidad: $requestedQ → $usedQ (la superior no entregó .flac)")
+        }
+        val msg = buildString {
+            append("Descargado: $fileName ($realQuality)")
+            if (save.message.isNotBlank()) append(" — ${save.message}")
+            if (warnings.isNotEmpty()) append("\n").append(warnings.joinToString("\n"))
+        }
+        Log.i(TAG, msg)
+        return Result(true, save.uri, fileName, requestedQ, realQuality, degraded, msg)
+    }
+
+    private fun codecFromManifest(info: TidalApiClient.PlaybackInfo): String? {
+        val content = decodeManifest(info.manifestRaw) ?: return info.codec
+        if (content.trimStart().startsWith("<")) {
+            val m = Regex("codecs=\"([^\"]+)\"").find(content)
+            return m?.groupValues?.get(1) ?: info.codec
+        }
+        return info.codec
     }
 
     private fun decodeManifest(raw: String): String? {
@@ -144,100 +400,17 @@ class TidalDownloader(
         return if (t.startsWith("{") || t.startsWith("<")) t else null
     }
 
-    // --- application/vnd.tidal.bts (JSON con urls[]) ---
-
-    private fun downloadBtsJson(
-        session: TidalAuthManager.Session,
-        jsonContent: String,
-        info: TidalApiClient.PlaybackInfo,
-        track: TidalApiClient.SearchResult,
-        usedQuality: String,
-        requestedQuality: String,
-        safTreeUri: Uri?,
-        onProgress: (Progress) -> Unit
-    ): Result {
-        val urls = try {
-            JSONObject(jsonContent).optJSONArray("urls")
-        } catch (_: Throwable) {
-            null
+    private fun readN(input: InputStream, dst: ByteArray, n: Int): Boolean {
+        var off = 0
+        while (off < n) {
+            val r = input.read(dst, off, n - off)
+            if (r <= 0) return false
+            off += r
         }
-        if (urls == null || urls.length() == 0) {
-            return fail(info, track, usedQuality, requestedQuality,
-                "manifest .bts sin urls[]: ${jsonContent.take(160)}")
-        }
-        var streamUrl: String? = null
-        for (i in 0 until urls.length()) {
-            val u = urls.optString(i)
-            if (u.isNotBlank()) {
-                streamUrl = u
-                break
-            }
-        }
-        if (streamUrl == null) {
-            return fail(info, track, usedQuality, requestedQuality, "manifest .bts con urls vacías")
-        }
-        return downloadDirect(session, streamUrl, info, track, usedQuality, requestedQuality, safTreeUri, onProgress)
+        return true
     }
 
-    /** Descarga una URL directa con sniffing de magic bytes y guardado sin root. */
-    private fun downloadDirect(
-        session: TidalAuthManager.Session,
-        url: String,
-        info: TidalApiClient.PlaybackInfo,
-        track: TidalApiClient.SearchResult,
-        usedQuality: String,
-        requestedQuality: String,
-        safTreeUri: Uri?,
-        onProgress: (Progress) -> Unit
-    ): Result {
-        onProgress(Progress("descarga", 0))
-        val conn = try {
-            api.openWithRedirects(url, session)
-        } catch (t: Throwable) {
-            return fail(info, track, usedQuality, requestedQuality, "Error abriendo stream: ${t.message}")
-        }
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                return fail(info, track, usedQuality, requestedQuality,
-                    "HTTP $code al descargar el stream")
-            }
-            val total = conn.contentLengthLong.coerceAtLeast(0L)
-            val input = conn.inputStream
-            // Primeros bytes para snifflar el contenedor (fLaC vs ftyp/styp).
-            val head = ByteArray(16)
-            var headLen = 0
-            while (headLen < head.size) {
-                val r = input.read(head, headLen, head.size - headLen)
-                if (r <= 0) break
-                headLen += r
-            }
-            val sniff = SniffResult.sniff(head, headLen, url)
-            val fileName = MediaStoreAudioWriter.cleanFileName(track.artist, track.title, sniff.ext)
-            val source = ProgressInputStream(
-                PrefixedInputStream(head, headLen, input),
-                total,
-                onProgress
-            )
-            val save = MediaStoreAudioWriter.saveAudio(
-                context, source, fileName, sniff.mime, safTreeUri
-            )
-            if (!save.success) {
-                return fail(info, track, usedQuality, requestedQuality, save.message)
-            }
-            return ok(info, track, usedQuality, requestedQuality, save, sniff, fileName)
-        } catch (t: Throwable) {
-            return fail(info, track, usedQuality, requestedQuality,
-                "Descarga directa falló: ${t.javaClass.simpleName}: ${t.message}")
-        } finally {
-            try {
-                conn.disconnect()
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    // --- application/dash+xml (MPD + segmentos) ---
+    // --- Parseo DASH / MPD ---
 
     private data class DashPlan(
         val baseUrl: String?,
@@ -247,110 +420,21 @@ class TidalDownloader(
         val repId: String,
         val bandwidth: String,
         val segmentCount: Long,
-        val timelineTs: List<Long>
+        val timelineTs: List<Long>,
+        val codecs: String?
     )
 
-    private fun downloadDash(
-        session: TidalAuthManager.Session,
-        mpdXml: String,
-        info: TidalApiClient.PlaybackInfo,
-        track: TidalApiClient.SearchResult,
-        usedQuality: String,
-        requestedQuality: String,
-        safTreeUri: Uri?,
-        onProgress: (Progress) -> Unit
-    ): Result {
-        val plan = try {
-            parseDash(mpdXml)
-        } catch (t: Throwable) {
-            Log.w(TAG, "parseDash falló", t)
-            null
-        }
-        if (plan == null || plan.segmentCount <= 0L) {
-            return fail(info, track, usedQuality, requestedQuality,
-                "MPD DASH no parseable o sin segmentos determinables")
-        }
-        if (plan.mediaTemplate.isNullOrBlank()) {
-            return fail(info, track, usedQuality, requestedQuality, "MPD sin SegmentTemplate/@media")
-        }
-
-        // 1) Segmento de inicialización (en memoria; suele ser <200 KB).
-        var initBytes = ByteArray(0)
-        if (!plan.initTemplate.isNullOrBlank()) {
-            val initUrl = resolveUrl(plan.baseUrl, expandTemplate(plan.initTemplate, plan))
-                ?: return fail(info, track, usedQuality, requestedQuality,
-                    "no se pudo resolver la URL de inicialización: ${plan.initTemplate}")
-            initBytes = try {
-                fetchBytes(session, initUrl, MAX_INIT_BYTES)
-            } catch (t: Throwable) {
-                return fail(info, track, usedQuality, requestedQuality,
-                    "Error descargando init: ${t.message}")
-            }
-            if (initBytes.isEmpty()) {
-                return fail(info, track, usedQuality, requestedQuality, "init vacío")
-            }
-        }
-
-        // 2) Sniff del contenedor (fLaC → FLAC en bruto; ftyp/styp → fMP4).
-        val sniff = if (initBytes.isNotEmpty()) {
-            SniffResult.sniff(initBytes, initBytes.size, null)
-        } else {
-            SniffResult("m4a", "audio/mp4", "fMP4(?)")
-        }
-        val fileName = MediaStoreAudioWriter.cleanFileName(track.artist, track.title, sniff.ext)
-
-        // 3) Partes: init (memoria) + streams de segmentos (perezosos).
-        val parts = ArrayList<() -> InputStream?>()
-        if (initBytes.isNotEmpty()) {
-            parts.add { ByteArrayInputStream(initBytes) }
-        }
-        for (i in 0 until plan.segmentCount) {
-            val number = plan.startNumber + i
-            val time = if (i < plan.timelineTs.size) {
-                plan.timelineTs[i.toInt()].toString()
-            } else "0"
-            val segUrl = resolveUrl(
-                plan.baseUrl,
-                expandTemplate(plan.mediaTemplate, plan)
-                    .replace("\$Number\$", number.toString())
-                    .replace("\$Time\$", time)
-            )
-            if (segUrl == null) {
-                return fail(info, track, usedQuality, requestedQuality,
-                    "no se pudo resolver la URL del segmento $number")
-            }
-            parts.add {
-                try {
-                    fetchStream(session, segUrl)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "segmento $number falló", t)
-                    null
-                }
-            }
-        }
-        val totalParts = parts.size
-        val concat = SequentialInputStream(parts) { done ->
-            onProgress(Progress("dash", (done * 100 / totalParts.coerceAtLeast(1)).coerceIn(0, 100)))
-        }
-
-        onProgress(Progress("guardando", -1))
-        val save = MediaStoreAudioWriter.saveAudio(context, concat, fileName, sniff.mime, safTreeUri)
-        if (!save.success) {
-            return fail(info, track, usedQuality, requestedQuality, save.message)
-        }
-        return ok(info, track, usedQuality, requestedQuality, save, sniff, fileName)
-    }
-
-    /** Parsea el MPD (XmlPullParser nativo) y determina init + nº de segmentos. */
     private fun parseDash(mpdXml: String): DashPlan? {
         val parser = Xml.newPullParser()
-        parser.setInput(ByteArrayInputStream(mpdXml.toByteArray(Charsets.UTF_8)), null)
+        parser.setInput(java.io.ByteArrayInputStream(mpdXml.toByteArray(Charsets.UTF_8)), null)
 
         var baseUrl: String? = null
         var lastTag = ""
-        var inAudioSet = true // TIDAL música: un único AdaptationSet de audio
+        var inAudioSet = true
         var repId = ""
         var bandwidth = "0"
+        var repCodecs: String? = null
+        var setCodecs: String? = null
         var initTemplate: String? = null
         var mediaTemplate: String? = null
         var startNumber = 1L
@@ -374,12 +458,16 @@ class TidalDownloader(
                         "AdaptationSet" -> {
                             val m = parser.getAttributeValue(null, "mimeType").orEmpty()
                             if (m.isNotBlank()) inAudioSet = m.contains("audio", ignoreCase = true)
+                            setCodecs = parser.getAttributeValue(null, "codecs")?.ifBlank { null }
+                                ?: setCodecs
                         }
                         "Representation" -> {
                             if (inAudioSet) {
                                 repId = parser.getAttributeValue(null, "id").orEmpty()
                                 bandwidth = parser.getAttributeValue(null, "bitrate").orEmpty()
                                     .ifBlank { "0" }
+                                repCodecs = parser.getAttributeValue(null, "codecs")
+                                    ?.ifBlank { null } ?: repCodecs
                             }
                         }
                         "SegmentTemplate" -> {
@@ -416,7 +504,6 @@ class TidalDownloader(
             event = parser.next()
         }
 
-        // Total de segmentos: timeline (Σ S/@r + 1) o duration×timescale vs duración.
         val count: Long = when {
             timelineTs.isNotEmpty() -> timelineTs.size.toLong()
             segDurationTs > 0 && timescale > 0 && presDurationSec > 0.0 ->
@@ -433,7 +520,8 @@ class TidalDownloader(
             repId = repId,
             bandwidth = bandwidth,
             segmentCount = count,
-            timelineTs = timelineTs
+            timelineTs = timelineTs,
+            codecs = repCodecs ?: setCodecs
         )
     }
 
@@ -496,210 +584,6 @@ class TidalDownloader(
             conn.disconnect()
             throw IOException("HTTP $code en $url")
         }
-        return conn.inputStream // el consumidor cierra cada parte al agotarla
-    }
-
-    // --- Sniffing de contenedor ---
-
-    private data class SniffResult(val ext: String, val mime: String, val codec: String) {
-        companion object {
-            fun sniff(head: ByteArray, headLen: Int, url: String?): SniffResult {
-                if (headLen >= 4) {
-                    if (head[0] == 'f'.code.toByte() && head[1] == 'L'.code.toByte() &&
-                        head[2] == 'a'.code.toByte() && head[3] == 'C'.code.toByte()
-                    ) {
-                        return SniffResult("flac", "audio/flac", "FLAC")
-                    }
-                    if (headLen >= 8) {
-                        val boxType = String(head, 4, 4, Charsets.US_ASCII)
-                        if (boxType == "ftyp" || boxType == "styp" || boxType == "moov" ||
-                            boxType == "mdat" || boxType == "wide"
-                        ) {
-                            return SniffResult("m4a", "audio/mp4", "fMP4")
-                        }
-                    }
-                }
-                // Sin magic reconocible: intento por extensión de URL.
-                val fromUrl = url?.substringBefore('?')?.substringAfterLast('.', "")?.lowercase()
-                return when (fromUrl) {
-                    "flac" -> SniffResult("flac", "audio/flac", "FLAC(?)")
-                    "m4a", "mp4" -> SniffResult("m4a", "audio/mp4", "fMP4(?)")
-                    else -> SniffResult("m4a", "audio/mp4", "¿?")
-                }
-            }
-        }
-    }
-
-    // --- Results ---
-
-    private fun ok(
-        info: TidalApiClient.PlaybackInfo,
-        track: TidalApiClient.SearchResult,
-        usedQuality: String,
-        requestedQuality: String,
-        save: MediaStoreAudioWriter.SaveResult,
-        sniff: SniffResult,
-        fileName: String
-    ): Result {
-        val realQuality = buildString {
-            append(info.audioQuality ?: usedQuality)
-            append(" • ").append(sniff.codec)
-            info.bitDepth?.let { append(" $it-bit") }
-            info.sampleRate?.let { append("/${it}Hz") }
-        }
-        val warnings = ArrayList<String>()
-        if (usedQuality != requestedQuality) {
-            warnings.add("⚠ calidad degradada: $requestedQuality → $usedQuality")
-        }
-        val apiQ = info.audioQuality
-        if (apiQ != null && !apiQ.equals(usedQuality, ignoreCase = true)) {
-            warnings.add("⚠ la API devolvió $apiQ en vez de $usedQuality")
-        }
-        val degraded = warnings.isNotEmpty()
-        val msg = buildString {
-            append("Descargado: $fileName")
-            append(" ($realQuality)")
-            if (save.message.isNotBlank()) append(" — ${save.message}")
-            if (warnings.isNotEmpty()) append("\n").append(warnings.joinToString("\n"))
-        }
-        Log.i(TAG, msg)
-        return Result(true, save.uri, fileName, requestedQuality, realQuality, degraded, msg)
-    }
-
-    private fun fail(
-        info: TidalApiClient.PlaybackInfo,
-        track: TidalApiClient.SearchResult,
-        usedQuality: String,
-        requestedQuality: String,
-        message: String
-    ): Result {
-        Log.w(TAG, "falló descarga (${track.title}): $message")
-        return Result(
-            false, null, null, requestedQuality,
-            info.audioQuality ?: "—", usedQuality != requestedQuality, message
-        )
-    }
-
-    // --- Streams ---
-
-    /** Prepende bytes ya leídos (head sniffado) ante un stream subyacente. */
-    private class PrefixedInputStream(
-        private val head: ByteArray,
-        private val headLen: Int,
-        private val inner: InputStream
-    ) : InputStream() {
-        private var headPos = 0
-
-        override fun read(): Int {
-            if (headPos < headLen) return head[headPos++].toInt() and 0xFF
-            return inner.read()
-        }
-
-        override fun read(b: ByteArray, off: Int, len: Int): Int {
-            if (headPos < headLen) {
-                val n = minOf(len, headLen - headPos)
-                System.arraycopy(head, headPos, b, off, n)
-                headPos += n
-                return n
-            }
-            return inner.read(b, off, len)
-        }
-
-        override fun available(): Int = (headLen - headPos).coerceAtLeast(0) + inner.available()
-    }
-
-    /** Reporta progreso hacia onProgress con total conocido o por MB. */
-    private class ProgressInputStream(
-        private val inner: InputStream,
-        private val total: Long,
-        private val onProgress: (Progress) -> Unit
-    ) : InputStream() {
-        private var done = 0L
-        private var lastPct = -1
-        private var lastReportBytes = 0L
-
-        override fun read(): Int {
-            val b = inner.read()
-            if (b >= 0) count(1)
-            return b
-        }
-
-        override fun read(b: ByteArray, off: Int, len: Int): Int {
-            val n = inner.read(b, off, len)
-            if (n > 0) count(n)
-            return n
-        }
-
-        private fun count(n: Int) {
-            done += n
-            if (total > 0) {
-                val pct = ((done * 100) / total).toInt().coerceIn(0, 100)
-                if (pct != lastPct) {
-                    lastPct = pct
-                    onProgress(Progress("descarga", pct, done, total))
-                }
-            } else if (done - lastReportBytes >= 1024 * 1024) {
-                lastReportBytes = done
-                onProgress(Progress("descarga", -1, done, 0))
-            }
-        }
-    }
-
-    /**
-     * Concatena partes de forma perezosa (init en memoria + streams de
-     * segmentos), reportando progreso cuando termina cada parte. Si una parte
-     * falla, lanza IOException (el guardado aborta con error claro; nunca se
-     * escribe un archivo truncado en silencio).
-     */
-    private class SequentialInputStream(
-        private val parts: List<() -> InputStream?>,
-        private val onPartDone: (Int) -> Unit
-    ) : InputStream() {
-        private var current: InputStream? = null
-        private var idx = 0
-        private var completed = 0
-
-        override fun read(): Int {
-            val b = ByteArray(1)
-            val n = read(b, 0, 1)
-            return if (n <= 0) -1 else b[0].toInt() and 0xFF
-        }
-
-        override fun read(b: ByteArray, off: Int, len: Int): Int {
-            while (true) {
-                val c = current
-                if (c != null) {
-                    val n = try {
-                        c.read(b, off, len)
-                    } catch (_: Throwable) {
-                        -1
-                    }
-                    if (n > 0) return n
-                    completeCurrentPart()
-                    continue
-                }
-                if (idx >= parts.size) return -1
-                val next = try {
-                    parts[idx]()
-                } catch (_: Throwable) {
-                    null
-                }
-                idx++
-                if (next == null) {
-                    throw IOException("fallo la parte $idx de ${parts.size} (segmento no disponible)")
-                }
-                current = next
-            }
-        }
-
-        private fun completeCurrentPart() {
-            completed++
-            onPartDone(completed)
-            try {
-                current?.close()
-            } catch (_: Throwable) {
-            }
-            current = null
-        }
+        return conn.inputStream
     }
 }

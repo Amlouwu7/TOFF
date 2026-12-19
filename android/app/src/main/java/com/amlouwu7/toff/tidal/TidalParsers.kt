@@ -128,6 +128,43 @@ object TidalParsers {
         return if (plain.startsWith("{") || plain.startsWith("[")) "" else plain
     }
 
+    // --- Filtrado Atmos/AAC y cascada FLAC-only (puros, testeables) ---
+
+    /**
+     * audioMode Atmos/spatial (DOLBY_ATMOS, SONY_360RA, AC-4, …) → no es
+     * estéreo FLAC y debe descartarse. STEREO/MONO/ausente → false.
+     */
+    fun isAtmosOrSpatial(audioMode: String?): Boolean {
+        if (audioMode.isNullOrBlank()) return false
+        val m = audioMode.uppercase()
+        return m.contains("ATMOS") || m.contains("360") || m.contains("SPATIAL") ||
+            m.contains("AC4") || m.contains("AC-4")
+    }
+
+    /** ¿El string de codecs DASH indica FLAC? */
+    fun codecsLooksFlac(codecs: String?): Boolean {
+        if (codecs.isNullOrBlank()) return false
+        return codecs.lowercase().contains("flac")
+    }
+
+    /** ¿Codec DASH conocido NO-FLAC (AAC/mp4a, AC-4, EC-3, MHA1, ALAC, …)? */
+    fun codecsKnownNonFlac(codecs: String?): Boolean {
+        if (codecs.isNullOrBlank()) return false
+        val c = codecs.lowercase().replace(".", "").replace("-", "")
+        val nonFlac = listOf("mp4a", "ac4", "ac3", "ec3", "mha1", "alac", "opus", "vorbis", "mp3")
+        return nonFlac.any { c.contains(it) }
+    }
+
+    /**
+     * Cascada FLAC-only: el tier pedido con fallback a LOSSLESS (el piso
+     * FLAC). AAC (HIGH/LOW) está prohibido → se mapea al piso LOSSLESS.
+     * HI_RES_LOSSLESS → [HI_RES_LOSSLESS, LOSSLESS].
+     */
+    fun flacCascadeFor(requestedQuality: String): List<String> = when (requestedQuality) {
+        "HI_RES_LOSSLESS" -> listOf("HI_RES_LOSSLESS", "LOSSLESS")
+        else -> listOf("LOSSLESS")
+    }
+
     /**
      * Extrae un nombre legible de cualquier valor JSON. Nunca devuelve JSON
      * crudo: objetos/arrays con "name"/"title" se resuelven a ese campo, y un
