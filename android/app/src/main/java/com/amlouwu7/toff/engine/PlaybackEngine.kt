@@ -78,6 +78,9 @@ class PlaybackEngine(private val context: Context) {
         private set
     @Volatile var currentFormat: PcmFormat? = null
         private set
+    /** Formato REAL de origen (STREAMINFO del FLAC); null si se desconoce. */
+    @Volatile var currentSourceFormat: PcmFormat? = null
+        private set
     @Volatile var activeBackend: AudioOutputBackend? = null
         private set
     @Volatile var currentIndex: Int = -1
@@ -90,7 +93,8 @@ class PlaybackEngine(private val context: Context) {
         val track: Track,
         val decoder: AudioDecoder,
         val backend: AudioOutputBackend,
-        val format: PcmFormat
+        val format: PcmFormat,
+        val sourceFormat: PcmFormat?
     )
 
     @Volatile private var session: Session? = null
@@ -199,6 +203,7 @@ class PlaybackEngine(private val context: Context) {
         currentIndex = -1
         currentTrack = null
         currentFormat = null
+        currentSourceFormat = null
         activeBackend = null
         positionMs = 0L
         durationMs = 0L
@@ -286,6 +291,7 @@ class PlaybackEngine(private val context: Context) {
                     eosPending = false
                     decodeErrorMessage = null
                     currentFormat = newSession.format
+                    currentSourceFormat = newSession.sourceFormat
                     activeBackend = newSession.backend
                     currentTrack = newSession.track
                     durationMs = newSession.track.durationMs.coerceAtLeast(0L)
@@ -482,7 +488,7 @@ class PlaybackEngine(private val context: Context) {
             }
             be = fallback
         }
-        return Session(sessionEpoch, track, dec, be, fmt)
+        return Session(sessionEpoch, track, dec, be, fmt, dec.sourceFormat)
     }
 
     private fun onTrackFinished() {

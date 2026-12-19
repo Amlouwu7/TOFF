@@ -13,26 +13,25 @@ import androidx.annotation.RequiresApi
 /**
  * Bit-perfect nativo de Android 14+ (API 34): "preferred mixer attributes".
  *
- * Flujo (el mismo que documenta Google en "Improve audio playback"):
- * 1. [AudioManager.getSupportedMixerAttributes] sobre el DAC USB para conocer
- *    las combinaciones formato/behavior que expone el HAL.
- * 2. Si alguna tiene [AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT], el
- *    backend está disponible.
- * 3. Al abrir una pista se busca el atributo soportado cuyo [AudioFormat]
- *    coincida EXACTAMENTE con el formato PCM del decodificador
- *    (sample rate + encoding + channel mask). `AudioMixerAttributes` no tiene
- *    constructor público, así que no se puede inventar una combinación: o el
- *    DAC la declara, o esta ruta no es bit-perfect para esa pista.
- * 4. [AudioManager.setPreferredMixerAttributes] (requiere
- *    Manifest.permission.MODIFY_AUDIO_SETTINGS) + AudioTrack con el mismo
- *    formato y `setPreferredDevice(dac)`.
+ * Flujo:
+ * 1. [AudioManager.getSupportedMixerAttributes] sobre el DAC USB. Se guarda un
+ *    RESUMEN corto (dispositivo, total de atributos y entradas
+ *    MIXER_BEHAVIOR_BIT_PERFECT con encoding@sampleRate) en
+ *    [AudioOutputDiagnostics], visible en "Salida:" aunque se caiga a
+ *    [AudioTrackBackend] — sin depender de logcat.
+ * 2. [isAvailable]: true solo si hay DAC USB y al menos una entrada BP.
+ * 3. [open]: se busca una entrada BP que coincida EXACTO (encoding+rate+mask)
+ *    con el PCM del decodificador; si no, una que coincida por
+ *    sampleRate+channelMask y se ADAPTA el PCM a ese AudioFormat exacto del DAC
+ *    (vía [PcmConverter]) — `AudioMixerAttributes` no tiene constructor público,
+ *    así que no se puede inventar una combinación. Se llama a
+ *    [AudioManager.setPreferredMixerAttributes] (USAGE_MEDIA + CONTENT_TYPE_MUSIC)
+ *    y se registra el resultado exacto (true/false o excepción).
+ * 4. [close]/cambio de pista: [AudioManager.clearPreferredMixerAttributes].
  *
- * Si el HAL devuelve vacío, no hay DAC, o el formato de la pista no está
- * declarado, [isAvailable]/[open] devuelven false limpiamente y el motor cae
- * a [AudioTrackBackend] (fallback).
- *
- * Nota: la ruta BIT_PERFECT es opt-in del OEM (el resto de preferred mixer
- * attributes es obligatorio en Android 14, BIT_PERFECT no).
+ * Si no hay DAC, el HAL no expone BP, o ninguna entrada BP casa con la pista,
+ * se devuelve false limpiamente y el motor cae a [AudioTrackBackend] (fallback),
+ * dejando el motivo exacto en [AudioOutputDiagnostics].
  */
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 class Android14BitPerfectBackend(private val context: Context) : AudioOutputBackend {
@@ -51,6 +50,10 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
     private var usedAttrs: AudioAttributes? = null
     private var usedDevice: AudioDeviceInfo? = null
 
+    // Conversión del PCM al encoding exacto que declara el DAC (si difiere).
+    private var convSource: Int = AudioFormat.ENCODING_PCM_16BIT
+    private var convTarget: Int? = null
+
     // Guardados para diagnostics()
     private var bufferBytes: Int = 0
     private var bytesPerSecond: Long = 1
@@ -59,20 +62,38 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
     private var diagEncoding: Int = 0
 
     override fun isAvailable(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            AudioOutputDiagnostics.note("API<34 (requiere Android 14)")
+            return false
+        }
         return try {
-            val dev = UsbAudioDevices.findUsbOutput(context) ?: return false
-            val am = audioManager ?: return false
+            val dev = UsbAudioDevices.findUsbOutput(context)
+            if (dev == null) {
+                AudioOutputDiagnostics.note("USB=ninguno")
+                return false
+            }
+            val am = audioManager ?: run {
+                AudioOutputDiagnostics.note("AudioManager nulo")
+                return false
+            }
             val list = am.getSupportedMixerAttributes(dev)
-            val hasBitPerfect = list.any {
+            val bpEntries = list.filter {
                 it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT
             }
-            if (!hasBitPerfect) return false // HAL sin puerto bit-perfect → fallback limpio
+            val bpSummary = bpEntries.joinToString(",") { shortFmt(it.format) }
+            val base = "USB=${UsbAudioDevices.describeDevice(dev)} " +
+                "total=${list.size} BP=[${bpSummary.ifBlank { "ninguno" }}]"
+            AudioOutputDiagnostics.note(base)
+            if (bpEntries.isEmpty()) {
+                AudioOutputDiagnostics.append("sin BP → fallback AudioTrack")
+                return false
+            }
             usbDevice = dev
             supported = list
             detail = "Bit-Perfect (Android 14) → ${UsbAudioDevices.describeDevice(dev)}"
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            AudioOutputDiagnostics.note("isAvailable excepción ${t.javaClass.simpleName}: ${t.message}")
             false
         }
     }
@@ -84,46 +105,75 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
         val am = audioManager ?: return false
         return try {
             val mask = PcmFormats.channelMaskFor(format.channelCount)
+            val bpEntries = supported.filter {
+                it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT
+            }
             val wanted = AudioFormat.Builder()
                 .setEncoding(format.pcmEncoding)
                 .setSampleRate(format.sampleRate)
                 .setChannelMask(mask)
                 .build()
 
-            // Coincidencia exacta entre el formato del decodificador y lo que
-            // declara el DAC como bit-perfect. Sin coincidencia no hay ruta
-            // bit-perfect honesta para esta pista.
-            val match = supported.firstOrNull {
-                it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT &&
-                    it.format == wanted
-            } ?: return false
+            // 1) Coincidencia EXACTA (encoding+rate+mask) → bit-perfect sin convertir.
+            // 2) Si no, match por rate+mask y se adapta el PCM al AudioFormat del DAC.
+            val match = bpEntries.firstOrNull { it.format == wanted }
+                ?: bpEntries.firstOrNull {
+                    it.format.sampleRate == format.sampleRate &&
+                        it.format.channelMask == mask
+                }
+            if (match == null) {
+                AudioOutputDiagnostics.append(
+                    "sin BP para ${format.sampleRate}Hz/mask=$mask " +
+                        "(BP=[${bpEntries.joinToString(",") { shortFmt(it.format) }}])"
+                )
+                return false
+            }
+
+            val targetFormat = match.format
+            val targetEncoding = targetFormat.encoding
+            val targetRate = targetFormat.sampleRate
+            val targetMask = targetFormat.channelMask
 
             val mediaAttrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build()
-            if (!am.setPreferredMixerAttributes(mediaAttrs, dev, match)) return false
+            val setOk = try {
+                am.setPreferredMixerAttributes(mediaAttrs, dev, match)
+            } catch (t: Throwable) {
+                AudioOutputDiagnostics.append(
+                    "setPreferredMixerAttributes excepción ${t.javaClass.simpleName}: ${t.message}"
+                )
+                false
+            }
+            if (!setOk) {
+                AudioOutputDiagnostics.append("setPreferredMixerAttributes=false")
+                return false
+            }
             usedAttrs = mediaAttrs
             usedDevice = dev
+            AudioOutputDiagnostics.append("setPref=true → ${shortFmt(targetFormat)}")
 
-            val minBuf = AudioTrack.getMinBufferSize(format.sampleRate, mask, format.pcmEncoding)
-            if (minBuf <= 0) return false
+            // Adaptar el PCM al encoding exacto del DAC si difiere del del decoder.
+            convSource = format.pcmEncoding
+            convTarget = if (targetEncoding != format.pcmEncoding) targetEncoding else null
 
-            // Buffer anti-underrun: al menos 6x el mínimo y ~300 ms de PCM.
-            val frameBytes = maxOf(1, format.bytesPerFrame)
-            bytesPerSecond = format.sampleRate.toLong() * frameBytes
+            val minBuf = AudioTrack.getMinBufferSize(targetRate, targetMask, targetEncoding)
+            if (minBuf <= 0) {
+                AudioOutputDiagnostics.append("minBuf<=0 para ${shortFmt(targetFormat)}")
+                return false
+            }
+            val frameBytes = maxOf(1, format.channelCount * PcmFormats.bytesPerSample(targetEncoding))
+            bytesPerSecond = targetRate.toLong() * frameBytes
             val ms300 = (bytesPerSecond * 300L / 1000L).toInt()
             bufferBytes = maxOf(minBuf * 6, ms300)
             diagChannels = format.channelCount
-            diagSampleRate = format.sampleRate
-            diagEncoding = format.pcmEncoding
+            diagSampleRate = targetRate
+            diagEncoding = targetEncoding
 
-            // El formato de reproducción debe ser idéntico al del atributo de
-            // mixer (requisito de la API). setPreferredDevice es método de
-            // instancia de AudioTrack (no del Builder).
             val built = AudioTrack.Builder()
                 .setAudioAttributes(mediaAttrs)
-                .setAudioFormat(match.format)
+                .setAudioFormat(targetFormat)
                 .setBufferSizeInBytes(bufferBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
@@ -131,25 +181,30 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
             built.setPreferredDevice(dev)
             track = built.apply { play() }
 
-            detail = "Bit-Perfect (Android 14) → ${UsbAudioDevices.describeDevice(dev)} • ${format.describe()}"
+            val convNote = if (convTarget != null) " conv<-${encodingName(convSource)}" else ""
+            detail = "Bit-Perfect (Android 14) → ${UsbAudioDevices.describeDevice(dev)} • " +
+                "${encodingName(targetEncoding)}@${targetRate}$convNote"
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            AudioOutputDiagnostics.append("open excepción ${t.javaClass.simpleName}: ${t.message}")
             track = null
             false
         }
     }
 
-    /**
-     * En la ruta bit-perfect no se convierte nada: el PCM llega del
-     * decodificador tal cual (open() ya garantizó formato exacto).
-     */
+    /** Convierte el PCM al encoding exacto del DAC si hiciera falta; luego vuelca. */
     override fun write(pcm: ByteArray, size: Int): Boolean {
         val t = track ?: return false
         if (size <= 0) return true
+        val data = if (convTarget != null) {
+            PcmConverter.convert(pcm, size, convSource, convTarget!!)
+        } else {
+            pcm
+        }
         return try {
             var off = 0
-            while (off < size) {
-                val w = t.write(pcm, off, size - off)
+            while (off < data.size) {
+                val w = t.write(data, off, data.size - off)
                 if (w <= 0) return false
                 off += w
             }
@@ -175,15 +230,8 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
         } catch (_: Throwable) {
             -1
         }
-        val encName = when (diagEncoding) {
-            AudioFormat.ENCODING_PCM_16BIT -> "16bit"
-            AudioFormat.ENCODING_PCM_24BIT_PACKED -> "24bit"
-            AudioFormat.ENCODING_PCM_FLOAT -> "float"
-            AudioFormat.ENCODING_PCM_8BIT -> "8bit"
-            AudioFormat.ENCODING_PCM_32BIT -> "32bit"
-            else -> "enc$diagEncoding"
-        }
-        return "ch=$diagChannels ${diagSampleRate}Hz $encName bit-perfect buf=${bufMs}ms underruns=$underruns"
+        return "ch=$diagChannels ${diagSampleRate}Hz ${encodingName(diagEncoding)} " +
+            "bit-perfect buf=${bufMs}ms underruns=$underruns"
     }
 
     override fun close() {
@@ -196,6 +244,7 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
         } catch (_: Throwable) {
         }
         track = null
+        // Limpia/resetea las mixer attributes al detener o cambiar de pista.
         try {
             val a = usedAttrs
             val d = usedDevice
@@ -206,5 +255,19 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
         }
         usedAttrs = null
         usedDevice = null
+        convTarget = null
+    }
+
+    /** Formato corto para el resumen BP: "24p@96000", "float@44100", "32@96000". */
+    private fun shortFmt(f: AudioFormat): String =
+        "${encodingName(f.encoding)}@${f.sampleRate}"
+
+    private fun encodingName(enc: Int): String = when (enc) {
+        AudioFormat.ENCODING_PCM_16BIT -> "16"
+        AudioFormat.ENCODING_PCM_24BIT_PACKED -> "24p"
+        AudioFormat.ENCODING_PCM_FLOAT -> "float"
+        AudioFormat.ENCODING_PCM_8BIT -> "8"
+        AudioFormat.ENCODING_PCM_32BIT -> "32"
+        else -> "enc$enc"
     }
 }

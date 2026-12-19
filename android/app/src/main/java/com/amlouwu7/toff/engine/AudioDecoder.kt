@@ -17,6 +17,14 @@ interface AudioDecoder {
     /** Formato PCM de salida. Válido tras [prepare] + [awaitFormat]. */
     val format: PcmFormat?
 
+    /**
+     * Formato REAL de origen leído de la cabecera del archivo (p. ej. el
+     * STREAMINFO de un FLAC: bitDepth/sampleRate/canales verdaderos). null si
+     * el decodificador no lo conoce. Sirve para diagnosticar si el PCM salió
+     * truncado respecto al archivo.
+     */
+    val sourceFormat: PcmFormat? get() = null
+
     /** Prepara el decodificador para el content URI dado. true = listo. */
     fun prepare(context: Context, uri: Uri): Boolean
 

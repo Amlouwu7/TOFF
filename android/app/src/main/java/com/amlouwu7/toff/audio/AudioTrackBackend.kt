@@ -33,6 +33,7 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
     private var track: AudioTrack? = null
     private var sourceEncoding: Int = AudioFormat.ENCODING_PCM_16BIT
     private var targetEncoding: Int? = null // no-null = conversión necesaria
+    private var playedEncoding: Int = AudioFormat.ENCODING_PCM_16BIT
 
     // Guardados para diagnostics()
     private var bufferBytes: Int = 0
@@ -46,16 +47,26 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
         close()
         return try {
             val native = PcmFormats.nativeEncodingFor(format.pcmEncoding)
-            val encoding = native ?: AudioFormat.ENCODING_PCM_16BIT
-            targetEncoding = if (native == null) encoding else null
+            val encoding: Int
+            if (native != null) {
+                // 8/16/24-packed/float: AudioTrack lo soporta nativo → sin conversión.
+                encoding = native
+                targetEncoding = null
+            } else {
+                // Alta precisión no nativa (p. ej. 32-bit int): convertir a FLOAT
+                // (preserva >=24-bit de mantisa) en vez de truncar a 16-bit.
+                encoding = AudioFormat.ENCODING_PCM_FLOAT
+                targetEncoding = encoding
+            }
             sourceEncoding = format.pcmEncoding
+            playedEncoding = encoding
 
             val mask = PcmFormats.channelMaskFor(format.channelCount)
             val minBuf = AudioTrack.getMinBufferSize(format.sampleRate, mask, encoding)
             if (minBuf <= 0) return false
 
-            // Buffer anti-underrun: al menos 6x el mínimo y ~300 ms de PCM.
-            val frameBytes = maxOf(1, format.bytesPerFrame)
+            // Buffer anti-underrun con el encoding que SUENA en AudioTrack.
+            val frameBytes = maxOf(1, format.channelCount * PcmFormats.bytesPerSample(encoding))
             bytesPerSecond = format.sampleRate.toLong() * frameBytes
             val ms300 = (bytesPerSecond * 300L / 1000L).toInt()
             bufferBytes = maxOf(minBuf * 6, ms300)
@@ -139,16 +150,18 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
         } catch (_: Throwable) {
             -1
         }
-        val encName = when (sourceEncoding) {
-            AudioFormat.ENCODING_PCM_16BIT -> "16bit"
-            AudioFormat.ENCODING_PCM_24BIT_PACKED -> "24bit"
-            AudioFormat.ENCODING_PCM_FLOAT -> "float"
-            AudioFormat.ENCODING_PCM_8BIT -> "8bit"
-            AudioFormat.ENCODING_PCM_32BIT -> "32bit"
-            else -> "enc$sourceEncoding"
-        }
-        val conv = if (targetEncoding != null) "+conv" else ""
-        return "ch=$diagChannels ${diagSampleRate}Hz $encName$conv buf=${bufMs}ms underruns=$underruns"
+        val playedName = encodingName(playedEncoding)
+        val convNote = if (targetEncoding != null) " conv<-${encodingName(sourceEncoding)}" else ""
+        return "ch=$diagChannels ${diagSampleRate}Hz $playedName$convNote buf=${bufMs}ms underruns=$underruns"
+    }
+
+    private fun encodingName(enc: Int): String = when (enc) {
+        AudioFormat.ENCODING_PCM_16BIT -> "16bit"
+        AudioFormat.ENCODING_PCM_24BIT_PACKED -> "24bit"
+        AudioFormat.ENCODING_PCM_FLOAT -> "float"
+        AudioFormat.ENCODING_PCM_8BIT -> "8bit"
+        AudioFormat.ENCODING_PCM_32BIT -> "32bit"
+        else -> "enc$enc"
     }
 
     override fun close() {

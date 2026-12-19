@@ -26,6 +26,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.amlouwu7.toff.audio.AudioBackendSelector
+import com.amlouwu7.toff.audio.AudioOutputDiagnostics
+import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.engine.PlaybackEngine
 import com.amlouwu7.toff.library.LibraryRepository
 import com.amlouwu7.toff.library.Track
@@ -321,6 +323,7 @@ class MainActivity : AppCompatActivity() {
         val eng = svc.playbackEngine()
         val track = eng.currentTrack
         val fmt = eng.currentFormat
+        val src = eng.currentSourceFormat
         val backend = eng.activeBackend
         val stateStr = when (eng.state) {
             PlaybackEngine.State.PLAYING -> "▶ REPRODUCIENDO"
@@ -330,10 +333,33 @@ class MainActivity : AppCompatActivity() {
         val sb = StringBuilder()
         sb.append(stateStr).append('\n')
         sb.append(track?.let { "♪ $it" } ?: "Sin pista activa").append('\n')
-        sb.append("Formato: ").append(fmt?.describe() ?: "—").append('\n')
-        sb.append("Salida: ").append(
-            backend?.let { "${AudioBackendSelector.modeLabel(it.mode)} — ${it.detail}" } ?: "—"
-        )
+
+        // Formato: real de origen (STREAMINFO del FLAC) vs PCM que suena, con
+        // aviso de truncado si el PCM perdió bits respecto al archivo.
+        val formatoLine = if (src != null) {
+            val srcBits = src.bitsPerSample
+            val pcmBits = fmt?.bitsPerSample ?: 0
+            val trunc = if (pcmBits in 1 until srcBits) " [truncado por codec]" else ""
+            "Fuente: ${src.describe()} | PCM: ${fmt?.describe() ?: "—"}$trunc"
+        } else {
+            "PCM: ${fmt?.describe() ?: "—"}"
+        }
+        sb.append(formatoLine).append('\n')
+
+        // Salida: modo + detalle + informe bit-perfect (se muestra cuando se
+        // cae a AudioTrack para ver el porqué sin logcat).
+        val salida = StringBuilder()
+        if (backend != null) {
+            salida.append(AudioBackendSelector.modeLabel(backend.mode)).append(" — ").append(backend.detail)
+            if (backend.mode == OutputMode.STANDARD) {
+                val bp = AudioOutputDiagnostics.bitPerfectReport
+                if (!bp.isNullOrBlank()) salida.append(" | BP: ").append(bp)
+            }
+        } else {
+            salida.append("—")
+        }
+        sb.append("Salida: ").append(salida)
+
         // Diagnóstico anti-cortes en vivo: ch/Hz/encoding reales, buffer en ms
         // y conteo de underruns de hardware (getUnderrunCount()).
         val diag = backend?.diagnostics()

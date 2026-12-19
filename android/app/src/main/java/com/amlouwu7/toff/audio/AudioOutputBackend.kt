@@ -25,6 +25,30 @@ enum class OutputMode {
 }
 
 /**
+ * Diagnóstico de salida compartido entre el selector / backends y la UI, para
+ * poder mostrar en "Salida:" el porqué de no usar bit-perfect (dispositivo USB,
+ * total de mixerAttributes, entradas MIXER_BEHAVIOR_BIT_PERFECT y resultado
+ * exacto de setPreferredMixerAttributes) sin depender de logcat.
+ */
+object AudioOutputDiagnostics {
+    @Volatile
+    var bitPerfectReport: String? = null
+        private set
+
+    fun note(msg: String) {
+        bitPerfectReport = msg
+    }
+
+    fun append(msg: String) {
+        bitPerfectReport = (bitPerfectReport?.let { "$it · " } ?: "").plus(msg)
+    }
+
+    fun reset() {
+        bitPerfectReport = null
+    }
+}
+
+/**
  * Formato PCM de salida de un decodificador.
  *
  * [pcmEncoding] usa las constantes [android.media.AudioFormat] estándar
