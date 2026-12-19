@@ -196,15 +196,22 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
     override fun write(pcm: ByteArray, size: Int): Boolean {
         val t = track ?: return false
         if (size <= 0) return true
-        val data = if (convTarget != null) {
-            PcmConverter.convert(pcm, size, convSource, convTarget!!)
+        // Sin conversión se vuelca `pcm` TAL CUAL: lo útil es `size` bytes, no
+        // `pcm.size` (el buffer puede ser una pool más grande que el frame real
+        // y volcar data.size mandaría basura al final de cada write).
+        val data: ByteArray
+        val len: Int
+        if (convTarget != null) {
+            data = PcmConverter.convert(pcm, size, convSource, convTarget!!)
+            len = data.size
         } else {
-            pcm
+            data = pcm
+            len = size
         }
         return try {
             var off = 0
-            while (off < data.size) {
-                val w = t.write(data, off, data.size - off)
+            while (off < len) {
+                val w = t.write(data, off, len - off)
                 if (w <= 0) return false
                 off += w
             }

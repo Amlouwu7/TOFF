@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.util.Log
@@ -467,60 +468,103 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
 
     // --- internos ---
 
+    /**
+     * Recla ONLY las interfaces necesarias para la reproducción: AudioControl
+     * (subclass 0x01, controles de clock/volumen) y AudioStreaming OUT
+     * (subclass 0x02 con endpoint isócrono OUT). SALTA el AudioStreaming IN
+     * (micrófono) para no desacoplar/estorbar la interfaz de captura, y
+     * deduplica por [UsbInterface.getId] (nunca reclamar el mismo id dos veces).
+     */
     private fun claimAudioInterfaces(conn: UsbDeviceConnection, dev: UsbDevice): Boolean {
         var any = false
+        val seenIds = HashSet<Int>()
         for (i in 0 until dev.interfaceCount) {
             try {
                 val intf = dev.getInterface(i) ?: continue
                 if (intf.interfaceClass != UsbConstants.USB_CLASS_AUDIO) continue
+                val id = intf.id
+                if (!seenIds.add(id)) continue // dedup por intf.id
+                val sub = intf.interfaceSubclass
+                if (sub == 0x01) {
+                    // AudioControl: se reclama (clock source + feature unit).
+                } else if (sub == 0x02) {
+                    // AudioStreaming: sólo si tiene endpoint OUT (reproducción).
+                    if (!hasOutEndpoint(intf)) {
+                        Log.i(TAG, "USB: AS iface id=$id sin EP OUT (micrófono) -> no se reclama")
+                        continue
+                    }
+                } else {
+                    continue // otra subclass (MIDI/vendor): no tocar
+                }
                 // force=true: desacopla snd-usb-audio y deja la interfaz en
                 // exclusive para usbdevfs (ioctls isócronos).
                 val ok = conn.claimInterface(intf, true)
                 if (ok) {
                     claimedIfaces.add(i)
                     any = true
+                    Log.i(TAG, "USB: claimed iface id=$id sub=$sub alt=${intf.alternateSetting}")
                 } else {
-                    Log.w(TAG, "claimInterface(iface=$i cls=${intf.interfaceClass}) falló")
+                    Log.w(TAG, "claimInterface(id=$id sub=$sub) falló")
                 }
             } catch (se: SecurityException) {
-                Log.w(TAG, "claimInterface SecurityException iface=$i", se)
+                Log.w(TAG, "claimInterface SecurityException i=$i", se)
             } catch (t: Throwable) {
-                Log.w(TAG, "claimInterface iface=$i", t)
+                Log.w(TAG, "claimInterface i=$i", t)
             }
         }
         return any
     }
 
+    /** ¿Tiene la interfaz algún endpoint OUT (dirección con bit7=0)? */
+    private fun hasOutEndpoint(intf: UsbInterface): Boolean = try {
+        (0 until intf.endpointCount).any { j ->
+            val ep = intf.getEndpoint(j) ?: return@any false
+            ep.direction != UsbConstants.USB_DIR_IN
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * Lee el blob completo del descriptor de configuración. Usa el valor de
+     * configuración REAL (dev.getConfiguration(0).id, normalmente 1); si el
+     * dispositivo no responde (algunos DAC son laxos y sólo contestan al índice
+     * 0), reintenta con índice 0. GET_DESCRIPTOR no requiere claimInterface.
+     */
     private fun fetchConfigDescriptor(conn: UsbDeviceConnection, dev: UsbDevice): ByteArray? {
         return try {
-            // Índice de configuración (la mayoría de DACs USB tienen una sola, id=1).
             val configValue = try {
                 if (dev.configurationCount > 0) dev.getConfiguration(0)?.id ?: 1 else 1
             } catch (_: Throwable) {
                 1
             }
-            // 1) cabecera de 9 bytes -> wTotalLength (bytes 2..3 LE).
-            val header = ByteArray(9)
-            val r = conn.controlTransfer(
-                0x80, /* USB_DIR_IN | USB_TYPE_STANDARD */
-                0x06, /* USB_REQ_GET_DESCRIPTOR */
-                0x0200, /* wValue: DT_CONFIG<<8 | index 0 */
-                0, header, header.size, 1000
-            )
-            if (r < 9) return null
-            val totalLen = ((header[3].toInt() and 0xFF) shl 8) or (header[2].toInt() and 0xFF)
-            if (totalLen <= 9 || totalLen > 4096) return null
-            // 2) blob completo.
-            val blob = ByteArray(totalLen)
-            val r2 = conn.controlTransfer(
-                0x80, 0x06, 0x0200, 0, blob, blob.size, 1000
-            )
-            if (r2 <= 0) return null
-            if (r2 < totalLen) blob.copyOf(r2) else blob
+            for (idx in intArrayOf(configValue, 0)) {
+                val blob = readConfigWith(conn, (0x02 shl 8) or (idx and 0xFF))
+                if (blob != null) return blob
+            }
+            null
         } catch (t: Throwable) {
             Log.w(TAG, "fetchConfigDescriptor", t)
             null
         }
+    }
+
+    /** GET_DESCRIPTOR(CONFIGURATION, wValue): cabecera 9B -> wTotalLength -> blob. */
+    private fun readConfigWith(conn: UsbDeviceConnection, wValue: Int): ByteArray? {
+        val header = ByteArray(9)
+        val r = conn.controlTransfer(
+            0x80, /* USB_DIR_IN | USB_TYPE_STANDARD */
+            0x06, /* USB_REQ_GET_DESCRIPTOR */
+            wValue, /* DT_CONFIG<<8 | configIndex */
+            0, header, header.size, 1000
+        )
+        if (r < 9) return null
+        val totalLen = ((header[3].toInt() and 0xFF) shl 8) or (header[2].toInt() and 0xFF)
+        if (totalLen <= 9 || totalLen > 4096) return null
+        val blob = ByteArray(totalLen)
+        val r2 = conn.controlTransfer(0x80, 0x06, wValue, 0, blob, blob.size, 1000)
+        if (r2 <= 0) return null
+        return if (r2 < totalLen) blob.copyOf(r2) else blob
     }
 
     private fun deviceName(dev: UsbDevice): String {

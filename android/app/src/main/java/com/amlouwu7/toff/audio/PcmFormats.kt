@@ -80,9 +80,12 @@ object PcmConverter {
                 AudioFormat.ENCODING_PCM_16BIT ->
                     inBuf.getShort(base).toFloat() / 32768f
                 AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                    // and 0xFF en los 3 bytes: Byte de Kotlin es signed y sin
+                    // enmascarar, b1/b2 >= 0x80 se sign-extendan y corrompen
+                    // la muestra (p. ej. 0xFF -> 0xFFFFFFFF en vez de 0xFF).
                     val b0 = src[base].toInt() and 0xFF
-                    val b1 = src[base + 1].toInt()
-                    val b2 = src[base + 2].toInt()
+                    val b1 = src[base + 1].toInt() and 0xFF
+                    val b2 = src[base + 2].toInt() and 0xFF
                     var v = (b2 shl 16) or (b1 shl 8) or b0
                     if (v and 0x800000 != 0) v = v or -0x1000000 // sign-extend 24→32
                     v / 8388608f

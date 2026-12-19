@@ -96,11 +96,15 @@ static inline int toff_acc_take(ToffFrameAccumulator *a, double framesPerTickExa
 
 /* Un alternate setting de audio streaming OUT con su FORMAT_TYPE. */
 typedef struct {
+    int ifaceNumber;         /* bInterfaceNumber de la interfaz dueña del alt
+                              * (se usa tal cual en USBDEVFS_SETINTERFACE) */
     int altSetting;          /* bAlternateSetting (>0 para streaming) */
     int formatType;          /* 1=PCM */
-    int channels;            /* bNrChannels (de AS_GENERAL/FORMAT)    */
+    int channels;            /* bNrChannels (UAC1 FORMAT_TYPE d4; 2 si no hay) */
     int subframeSize;        /* bSubframeSize (UAC1) / bSubslotSize (UAC2) */
     int bitResolution;       /* bBitResolution (16/24/32)             */
+    int samFreqType;         /* UAC1: 0=continuo (discreteRates[0..1]=rango),
+                              * n>0 = n frecuencias discretas; UAC2: 0     */
     int discreteRates[8];    /* frecuencias discretas (UAC1), 0 si no hay */
     int discreteRateCount;
     int epOutAddress;        /* dirección del endpoint isócrono OUT   */
@@ -114,11 +118,14 @@ typedef struct {
     int valid;
     int isUac2;              /* protocol 0x20 (UAC2) vs 0x00 (UAC1) */
     int audioControlIface;   /* nº de interfaz AudioControl, -1 si no */
-    int clockSourceId;       /* bClockID del Clock Source (UAC2), 0 si no */
-    int featureUnitId;       /* bUnitID del Feature Unit (volumen), 0 si no */
-    int featureHasVolume;    /* el Feature Unit expone control de volumen */
+    int clockSourceId;       /* bClockID del Clock Source de la ruta OUT, 0 si no */
+    int featureUnitId;       /* bUnitID del Feature Unit de la ruta OUT, 0 si no */
+    int featureHasVolume;    /* el Feature Unit OUT expone control de volumen */
     int featureHasMute;
-    int streamingIface;      /* nº de interfaz AudioStreaming OUT, -1 si no */
+    int featureMuteChannel;  /* canal del FU OUT que tiene Mute (-1 si desconocido) */
+    int streamingIface;      /* nº de interfaz AudioStreaming OUT, -1 si no (= asOutIface) */
+    int asOutIface;          /* interfaz AudioStreaming con EP isócrono OUT, -1 si no */
+    int asTerminalLink;      /* bTerminalLink del AS OUT (IT de entrada de la ruta) */
     int streamingSubclass;   /* 0x02 (AudioStreaming) */
     ToffUsbAltSetting alts[8];
     int altCount;
