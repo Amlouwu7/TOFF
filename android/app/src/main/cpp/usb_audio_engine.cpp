@@ -30,6 +30,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h> /* setpriority: prioridad del hilo isócrono */
 #include "third_party/toff_usbdevfs.h"
 
 #include "toff_pure.h"
@@ -126,6 +127,16 @@ struct Engine {
     ToffFrameAccumulator acc;
     double framesPerUrbExact;
     int framesPerUrbNominal;
+
+    /* Cadencia EXACTA por paquete iso (framesPerUrbExact / numPackets) y su
+     * acumulador fraccional persistente: el reparto por paquete no depende del
+     * reloj de pared (44.1 kHz => 44/45 alternados siempre en el mismo patrón).
+     * fpuMinSent/fpuMaxSent: min/max de frames por URB enviados (diagnóstico
+     * «Info USB»: a 96 kHz debe clavarse en 192/192 sin jitter). */
+    double framesPerPacketExact;
+    double packetAcc;
+    int fpuMinSent;
+    int fpuMaxSent;
 };
 
 /* Último error de nativeStart (visible en «Info USB» sin logcat). */
@@ -189,6 +200,11 @@ static int ring_push(Engine *e, const int32_t *src, int samples) {
             waited++;
         }
         if ((uint32_t)samples > ring_free(e)) samples = (int)ring_free(e);
+        /* Nunca partir un frame por la mitad: el recorte por ring lleno baja a
+         * múltiplo de channels (un frame a medias desalinearía TODO el stream:
+         * ruido/click hasta el siguiente seek). Si free < 1 frame, devuelve 0 y
+         * el writer reintenta cuando el iso drene. */
+        if (e->channels > 1) samples -= samples % e->channels;
         if (samples <= 0) return 0;
     }
     uint32_t w = atomic_load_explicit(&e->ringWrite, memory_order_relaxed);
@@ -348,21 +364,18 @@ static int fu_set_volume(Engine *e, int percent) {
     return (muteOk > 0 || volOk > 0) ? 0 : -1;
 }
 
-/* Reloj monotónico en segundos (double) para pacing por tiempo real. */
-static double nowSec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-}
-
 /* ---- Hilo isócrono ---- */
 static void *iso_thread(void *arg) {
     Engine *e = static_cast<Engine *>(arg);
+    /* Prioridad de planificación alta (best-effort: sin root el kernel suele
+     * denegarla con EPERM y se ignora el resultado). Reduce la latencia de
+     * poll()/REAPURBNDELAY y con ello el jitter entre URBs. */
+    (void)setpriority(PRIO_PROCESS, 0, -16);
     const int bytesPerFrame = e->bytesPerFrame > 0 ? e->bytesPerFrame : 1;
     const int framesPerUrb = e->framesPerUrbNominal;
     /* pcm no se rige por el nominal (puede fallar la estimación FS/HS): se
      * dimensiona por la capacidad real del URB (numPackets × maxPacket /
-     * bytesPerFrame) para que el tick por tiempo real nunca se tope de menos. */
+     * bytesPerFrame) para que la cadencia exacta nunca se tope de menos. */
     int maxFramesPerUrb = (ISO_PACKETS_PER_URB * e->maxPacketSize) / bytesPerFrame;
     if (maxFramesPerUrb < framesPerUrb) maxFramesPerUrb = framesPerUrb;
     if (maxFramesPerUrb < 1) maxFramesPerUrb = 1;
@@ -380,13 +393,16 @@ static void *iso_thread(void *arg) {
 
     /* Empaqueta los frames del tick (en el ring viajan SAMPLES = frames ×
      * channels) al buffer del URB y reparte la carga entre los paquetes iso.
-     * `tickFrames` es cuántos frames "tocan" este tick: en el submit inicial
-     * = framesPerUrb (lead-in); en el bucle = sampleRate × (segundos reales
-     * desde el refill anterior), lo que hace el pacing INDEPENDIENTE de FS/HS
-     * (se mide el periodo real del bus). El acumulador fraccional da la tasa
+     * `tickFrames` es la cadencia EXACTA por URB según el bus
+     * (e->framesPerUrbExact = sampleRate × numPackets × periodo, p. ej. 192
+     * frames a 96 kHz HS con interval=1): el DAC isócrono drena a ritmo fijo
+     * de bus, así que el tamaño de cada URB debe ser CONSTANTE; medir el
+     * reloj de pared sólo trasladaba el jitter del planificador al tamaño de
+     * cada URB (audio entrecortado). El acumulador fraccional da la tasa
      * exacta sin drift (44.1 kHz => 44/45 frames alternados). */
     auto refill = [&](Urb &u, double tickFrames) {
-        const int numPackets = u.numPackets > 0 ? u.numPackets : ISO_PACKETS_PER_URB;
+        const int numPackets = (u.numPackets > 0 && u.numPackets <= ISO_PACKETS_PER_URB)
+                                   ? u.numPackets : ISO_PACKETS_PER_URB;
         /* El acumulador y el URB razonan en FRAMES; el ring en SAMPLES
          * (frames × channels). Se extraen wantFrames*channels muestras y se
          * recuperan gotFrames = gotSamples / channels para empaquetar/contar. */
@@ -411,12 +427,40 @@ static void *iso_thread(void *arg) {
         }
         int gotFrames = gotSamples / e->channels;
         toff_pack_frames(pcm, gotFrames, e->channels, e->fmt, u.buffer, u.buffer_length);
-        /* Reparte `gotFrames` frames entre numPackets paquetes (resto a los primeros). */
-        int perPacket = gotFrames / numPackets;
-        int rem = gotFrames - perPacket * numPackets;
+        /* Reparte gotFrames frames entre numPackets paquetes con cadencia
+         * EXACTA por paquete (acumulador fraccional persistente sobre
+         * framesPerPacketExact): 44.1 kHz => 44/45 en el mismo patrón siempre,
+         * sin depender del total variable de cada URB. La suma se reconcilia
+         * con gotFrames para que los lengths cubran EXACTAMENTE los bytes que
+         * toff_pack_frames escribió (sin frames huérfanos al final). */
+        int fp[ISO_PACKETS_PER_URB];
+        int sumFp = 0;
         for (int p = 0; p < numPackets; p++) {
-            int fp = perPacket + (p < rem ? 1 : 0);
-            int len = fp * bytesPerFrame;
+            double v = e->packetAcc + e->framesPerPacketExact;
+            int f = (int)v; /* floor (v >= 0) */
+            if (f < 0) f = 0;
+            if (f > maxPacketFrames) { f = maxPacketFrames; e->packetAcc = 0.0; }
+            else e->packetAcc = v - (double)f;
+            fp[p] = f;
+            sumFp += f;
+        }
+        int diff = gotFrames - sumFp;
+        while (diff > 0) { /* faltan frames: +1 a los primeros con hueco */
+            int added = 0;
+            for (int p = 0; p < numPackets && diff > 0; p++) {
+                if (fp[p] < maxPacketFrames) { fp[p]++; diff--; added = 1; }
+            }
+            if (!added) break; /* sin hueco (no debería ocurrir: got <= maxFrames) */
+        }
+        while (diff < 0) { /* sobran: -1 desde los últimos con frames */
+            int removed = 0;
+            for (int p = numPackets - 1; p >= 0 && diff < 0; p--) {
+                if (fp[p] > 0) { fp[p]--; diff++; removed = 1; }
+            }
+            if (!removed) break;
+        }
+        for (int p = 0; p < numPackets; p++) {
+            int len = fp[p] * bytesPerFrame;
             if (len > e->maxPacketSize) len = e->maxPacketSize;
             u.urb->iso_frame_desc[p].length = (unsigned int)len;
             u.urb->iso_frame_desc[p].actual_length = 0;
@@ -424,6 +468,8 @@ static void *iso_thread(void *arg) {
         }
         u.urb->status = 0;
         u.urb->actual_length = 0;
+        if (e->fpuMinSent <= 0 || gotFrames < e->fpuMinSent) e->fpuMinSent = gotFrames;
+        if (gotFrames > e->fpuMaxSent) e->fpuMaxSent = gotFrames;
         atomic_fetch_add(&e->framesSent, gotFrames);
     };
 
@@ -451,7 +497,7 @@ static void *iso_thread(void *arg) {
             u.urb->iso_frame_desc[p].actual_length = 0;
             u.urb->iso_frame_desc[p].status = 0;
         }
-        refill(u, (double)framesPerUrb); /* lead-in nominal */
+        refill(u, e->framesPerUrbExact); /* lead-in exacto: stream constante desde el 1er URB */
         if (ioctl(e->fd, USBDEVFS_SUBMITURB, u.urb) != 0) {
             /* El URB NO queda activo: nativeStart lo comprueba (urbActive==0)
              * y aborta en vez de aparentar reproducción en silencio. */
@@ -490,7 +536,6 @@ static void *iso_thread(void *arg) {
     struct pollfd pfd;
     pfd.fd = e->fd;
     pfd.events = POLLIN;
-    double tLast = nowSec();
 
     while (atomic_load(&e->running) && !atomic_load(&e->stopRequested)) {
         int pr = poll(&pfd, 1, 20);
@@ -541,19 +586,16 @@ static void *iso_thread(void *arg) {
             }
             continue;
         }
-        /* Pasada 2: reparte el tiempo REAL transcurrido entre los URBs
-         * completados. El tick = sampleRate × dt / nDone da la tasa exacta
-         * midiendo el periodo real del bus (independiente de FS/HS). */
-        double now = nowSec();
-        double dt = now - tLast;
-        tLast = now;
-        if (dt <= 0.0) dt = 0.0005;
-        if (dt > 0.5) dt = 0.5; /* acota tras una parada (no acumular burst) */
-        double tick = (double)e->sampleRate * dt / (double)nDone;
+        /* Pasada 2: cadencia CONSTANTE por URB (framesPerUrbExact). El DAC
+         * isócrono drena a ritmo fijo de bus (125 µs/paquete en HS,
+         * bInterval=1); calcular el tick con el reloj de pared sólo inyectaba
+         * el jitter del planificador en el tamaño de cada URB (audio
+         * entrecortado). toff_acc_take mantiene la tasa exacta sin drift para
+         * tasas no enteras (44.1/88.2 kHz) con su acumulador fraccional. */
         for (int k = 0; k < nDone; k++) {
             if (atomic_load(&e->stopRequested)) break;
             Urb &u = *done[k];
-            refill(u, tick);
+            refill(u, e->framesPerUrbExact);
             if (ioctl(e->fd, USBDEVFS_SUBMITURB, u.urb) != 0) {
                 atomic_fetch_add(&e->urbErrors, 1);
                 e->errUrb = errno;
@@ -698,6 +740,7 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     e->framesPerUrbNominal = (int)((double)sampleRate * (microPerUrb * e->microframeUs) / 1e6);
     if (e->framesPerUrbNominal <= 0) e->framesPerUrbNominal = 1;
     e->framesPerUrbExact = (double)sampleRate * (microPerUrb * e->microframeUs) / 1e6;
+    e->framesPerPacketExact = e->framesPerUrbExact / (double)ISO_PACKETS_PER_URB;
 
     /* El ring guarda MUESTRAS int32 (frames × canales interleaved): capacidad
      * ~0.5 s de samples (>= ringFrames * channels), potencia de 2. */
@@ -834,7 +877,7 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeGetDetail(JNIEnv *env, jobje
              "UAC%d %s @ %dHz %dbit/%dch subslot=%d mp=%d bi=%d %s %s alt=%d EP=0x%02x fb=%d "
              "asIface=%d acIface=%d cs=%d fpu=%d muteOk=%d volOk=%d | errSetIf=%d errSetRate=%d "
              "errGetRate=%d getRate=%dHz errUrb=%d | frames=%ld underruns=%ld urbErr=%ld "
-             "urbSubmitted=%d/%d sub=%ld reap=%ld ringFill=%u run=%d",
+             "fpuMin=%d fpuMax=%d urbSubmitted=%d/%d sub=%ld reap=%ld ringFill=%u run=%d",
              e->isUac2 ? 2 : 1, fmtName, e->sampleRate, e->sampleBytes * 8, e->channels,
              e->subslot, e->maxPacketSize, e->bInterval,
              e->isHighSpeed ? "HS" : "FS", e->isAsync ? "async" : "sync/adapt",
@@ -844,6 +887,7 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeGetDetail(JNIEnv *env, jobje
              e->errSetIf, e->errSetRate, e->errGetRate, e->getRateHz, e->errUrb,
              (long)atomic_load(&e->framesSent), (long)atomic_load(&e->underruns),
              (long)atomic_load(&e->urbErrors),
+             e->fpuMinSent, e->fpuMaxSent,
              atomic_load(&e->urbActive), e->numUrbs,
              (long)atomic_load(&e->submitted),
              (long)atomic_load(&e->reaped), ringFill, atomic_load(&e->running));
