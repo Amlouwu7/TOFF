@@ -9,8 +9,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.media.MediaMetadataRetriever
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
@@ -22,12 +20,13 @@ import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import com.amlouwu7.toff.audio.AudioBackendSelector
 import com.amlouwu7.toff.audio.AudioOutputBackend
+import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.audio.PcmFormat
 import com.amlouwu7.toff.engine.PlaybackEngine
 import com.amlouwu7.toff.library.LibraryRepository
 import com.amlouwu7.toff.library.Track
+import com.amlouwu7.toff.media.CoverArtManager
 
 /**
  * Servicio de reproducción (Fase 1, sin root).
@@ -49,14 +48,20 @@ class ToffPlaybackService : Service() {
         const val ACTION_PREV = "com.amlouwu7.toff.action.PREV"
         const val ACTION_STOP = "com.amlouwu7.toff.action.STOP"
         const val ACTION_RESYNC_LIBRARY = "com.amlouwu7.toff.action.RESYNC_LIBRARY"
+        const val ACTION_VOL_DOWN = "com.amlouwu7.toff.action.VOL_DOWN"
+        const val ACTION_VOL_UP = "com.amlouwu7.toff.action.VOL_UP"
+        const val ACTION_VOL_RESET = "com.amlouwu7.toff.action.VOL_RESET"
     }
 
     private val channelId = "toff_playback"
+    private val volumeChannelId = "toff_dac_volume"
     private val notifId = 1301
+    private val notifVolId = 1302
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var engine: PlaybackEngine
     private lateinit var repository: LibraryRepository
+    private lateinit var coverManager: CoverArtManager
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var mediaSession: MediaSessionCompat
 
@@ -70,12 +75,15 @@ class ToffPlaybackService : Service() {
         override fun onTrackStarted(track: Track, format: PcmFormat?, backend: AudioOutputBackend?) {
             // Already on main thread (engine dispatches there).
             durationOverrideMs = 0L
+            cachedArt = null
             loadArtAsync(track)
             refreshNotification(force = true)
+            refreshVolumeNotification()
         }
 
         override fun onStateChanged(playing: Boolean) {
             refreshNotification(force = true)
+            refreshVolumeNotification()
         }
 
         override fun onPosition(positionMs: Long, durationMs: Long) {
@@ -106,6 +114,7 @@ class ToffPlaybackService : Service() {
         }
 
         repository = LibraryRepository(this)
+        coverManager = CoverArtManager(this)
         engine = PlaybackEngine(this)
         engine.addListener(engineListener)
 
@@ -142,6 +151,7 @@ class ToffPlaybackService : Service() {
         }
 
         createChannel()
+        createVolumeChannel()
         val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         } else 0
@@ -151,6 +161,7 @@ class ToffPlaybackService : Service() {
             buildNotification("TOFF", "Motor de reproducción nativo", "", "stop", 0L, 0L, null),
             fgType
         )
+        refreshVolumeNotification()
         Thread({ resyncLibrary() }, "ToffLibraryScan").start()
     }
 
@@ -164,6 +175,21 @@ class ToffPlaybackService : Service() {
                 stopSelf()
             }
             ACTION_RESYNC_LIBRARY -> resyncLibrary()
+            ACTION_VOL_DOWN -> {
+                engine.adjustHardwareVolume(-5)
+                refreshNotification(force = true)
+                refreshVolumeNotification()
+            }
+            ACTION_VOL_UP -> {
+                engine.adjustHardwareVolume(5)
+                refreshNotification(force = true)
+                refreshVolumeNotification()
+            }
+            ACTION_VOL_RESET -> {
+                engine.setHardwareVolume(50)
+                refreshNotification(force = true)
+                refreshVolumeNotification()
+            }
         }
         return START_NOT_STICKY
     }
@@ -173,6 +199,13 @@ class ToffPlaybackService : Service() {
     // --- API for bound clients (MainActivity) ---
 
     fun playbackEngine(): PlaybackEngine = engine
+
+    /** Recarga la carátula de la pista actual (p. ej. tras un lote de carátulas). */
+    fun refreshArtworkForCurrent() {
+        val track = engine.currentTrack ?: return
+        coverManager.invalidate(track)
+        loadArtAsync(track, force = true)
+    }
 
     fun playFrom(list: List<Track>, index: Int) {
         engine.setQueue(list)
@@ -190,7 +223,7 @@ class ToffPlaybackService : Service() {
             val list = repository.scanMediaStore()
             mainHandler.post {
                 engine.setQueue(list)
-                engine.playAt(0)
+                engine.playFirst()
             }
         }.start()
     }
@@ -212,17 +245,41 @@ class ToffPlaybackService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
     }
 
+    private fun createVolumeChannel() {
+        val ch = NotificationChannel(
+            volumeChannelId,
+            "TOFF Volumen del DAC",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            setShowBadge(false)
+            description = "Controles rápidos de volumen hardware (0-100 %, 100 % = 0 dB)"
+        }
+        getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+    }
+
     private fun effectiveDurationMs(): Long {
         val trackDur = engine.currentTrack?.durationMs ?: 0L
         return maxOf(trackDur, durationOverrideMs)
     }
 
+    /** "24-bit / 96 kHz • Bit-Perfect" (o AudioTrack) para la notificación. */
     private fun audioBadge(): String {
-        val fmt = engine.currentFormat
-        val backend = engine.activeBackend
-        val fmtStr = fmt?.describe() ?: "sin formato"
-        val modeStr = AudioBackendSelector.modeLabel(backend?.mode)
-        return "$fmtStr • $modeStr"
+        val src = engine.currentSourceFormat ?: engine.currentFormat
+        val bits = src?.bitsPerSample ?: 0
+        val rate = src?.sampleRate ?: 0
+        val bitStr = if (bits > 0) "$bits-bit" else "—"
+        val rateStr = when {
+            rate <= 0 -> "— kHz"
+            rate % 1000 == 0 -> "${rate / 1000} kHz"
+            else -> String.format("%.1f", rate / 1000.0) + " kHz"
+        }
+        val modeStr = when (engine.activeBackend?.mode) {
+            OutputMode.USB_BIT_PERFECT -> "Bit-Perfect"
+            OutputMode.ANDROID14_BIT_PERFECT -> "Bit-Perfect"
+            OutputMode.STANDARD -> "AudioTrack"
+            null -> "—"
+        }
+        return "$bitStr / $rateStr • $modeStr"
     }
 
     private fun refreshNotification(force: Boolean) {
@@ -245,10 +302,8 @@ class ToffPlaybackService : Service() {
         val artist = track?.artist?.takeIf { it.isNotBlank() } ?: "TOFF"
         val album = track?.album.orEmpty()
         val badge = audioBadge()
-        val sub = if (track == null) badge else {
-            val baseSub = if (album.isNotEmpty()) "$artist • $album" else artist
-            "$baseSub | $badge"
-        }
+        // Formato de la captura toff_4: "Artista • 24-bit / 96 kHz • Bit-Perfect".
+        val sub = if (track == null) badge else "$artist • $badge"
 
         val durationMs = effectiveDurationMs()
         val elapsedMs = engine.positionMs
@@ -263,11 +318,12 @@ class ToffPlaybackService : Service() {
                 buildNotification(title, sub, album, stateStr, durationMs, elapsedMs, cachedArt)
             )
         }
-        updateMediaSession(title, sub, album, stateStr, durationMs, elapsedMs, cachedArt, metaChanged)
+        updateMediaSession(title, artist, sub, album, stateStr, durationMs, elapsedMs, cachedArt, metaChanged)
     }
 
     private fun updateMediaSession(
         title: String,
+        artist: String,
         sub: String,
         album: String,
         state: String,
@@ -281,8 +337,9 @@ class ToffPlaybackService : Service() {
             lastMetaTrack = track
             val mb = MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, sub)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artist)
                 .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, album)
+                .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, sub)
             if (durationMs > 0L) {
                 mb.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs)
             }
@@ -374,65 +431,55 @@ class ToffPlaybackService : Service() {
         return builder.build()
     }
 
-    private fun loadArtAsync(track: Track) {
-        Thread {
-            var art: Bitmap? = null
-            var dur = 0L
-            try {
-                val mmr = MediaMetadataRetriever()
-                try {
-                    contentResolver.openFileDescriptor(track.uri, "r")?.use { pfd ->
-                        mmr.setDataSource(pfd.fileDescriptor)
-                    }
-                    val pic = mmr.embeddedPicture
-                    if (pic != null && pic.isNotEmpty()) {
-                        art = decodeScaledBitmap(pic, 256)
-                    }
-                    dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                        ?.toLongOrNull() ?: 0L
-                } finally {
-                    try {
-                        mmr.release()
-                    } catch (_: Throwable) {
-                    }
-                }
-            } catch (_: Throwable) {
-            }
-            mainHandler.post {
-                if (engine.currentTrack === track) {
-                    cachedArt = art
-                    if (dur > 0L) durationOverrideMs = dur
-                    refreshNotification(force = true)
-                }
-            }
-        }.start()
+    /** Acción de volumen vía ToffActionReceiver (broadcast), como pide no-root. */
+    private fun actionReceiverIntent(action: String, req: Int): PendingIntent =
+        PendingIntent.getBroadcast(
+            this,
+            req,
+            Intent(this, ToffActionReceiver::class.java).setAction(action),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+    /**
+     * Notificación secundaria de volumen hardware del DAC (Vol -, 50 %, Vol +).
+     * 100 % = 0 dB bit-perfect; los pasos son de 5 % y llaman a
+     * UsbDirectBackend.setVolume() a través de PlaybackEngine.
+     */
+    private fun refreshVolumeNotification() {
+        val vol = engine.hardwareVolumePercent
+        val openIntent = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val n = NotificationCompat.Builder(this, volumeChannelId)
+            .setSmallIcon(R.drawable.ic_toff_notif)
+            .setContentTitle("Volumen DAC: $vol%")
+            .setContentText(
+                if (vol == 100) "Bit-Perfect hardware • 100% = 0 dB"
+                else "Control hardware DAC • pasos de 5% (100% = 0 dB)"
+            )
+            .setContentIntent(openIntent)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addAction(0, "Vol -", actionReceiverIntent("VOL_DOWN", 11))
+            .addAction(0, "50%", actionReceiverIntent("VOL_RESET", 12))
+            .addAction(0, "Vol +", actionReceiverIntent("VOL_UP", 13))
+            .build()
+        getSystemService(NotificationManager::class.java).notify(notifVolId, n)
     }
 
-    private fun decodeScaledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
-        return try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-            var sample = 1
-            while (bounds.outWidth / sample > maxDim * 2 || bounds.outHeight / sample > maxDim * 2) {
-                sample *= 2
+    private fun loadArtAsync(track: Track, force: Boolean = false) {
+        if (force) cachedArt = null
+        coverManager.load(track, force = force) { t, bmp ->
+            if (engine.currentTrack?.uri == t.uri) {
+                cachedArt = bmp
+                if (t.durationMs > 0L) durationOverrideMs = t.durationMs
+                refreshNotification(force = true)
             }
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }
-            val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
-            if (raw.width > maxDim || raw.height > maxDim) {
-                val scale = maxDim.toFloat() / maxOf(raw.width, raw.height).toFloat()
-                Bitmap.createScaledBitmap(
-                    raw,
-                    (raw.width * scale).toInt().coerceAtLeast(1),
-                    (raw.height * scale).toInt().coerceAtLeast(1),
-                    true
-                ).also { if (it !== raw) raw.recycle() }
-            } else raw
-        } catch (_: Throwable) {
-            null
         }
     }
 
@@ -442,6 +489,10 @@ class ToffPlaybackService : Service() {
         if (::mediaSession.isInitialized) {
             mediaSession.isActive = false
             mediaSession.release()
+        }
+        try {
+            getSystemService(NotificationManager::class.java).cancel(notifVolId)
+        } catch (_: Throwable) {
         }
         wakeLock?.let { if (it.isHeld) it.release() }
         super.onDestroy()

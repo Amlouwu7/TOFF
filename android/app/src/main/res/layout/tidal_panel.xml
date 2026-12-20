@@ -14,9 +14,10 @@
             android:id="@+id/tv_tidal_session"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:fontFamily="monospace"
             android:text="Sesión: …"
             android:textColor="#EEEEEE"
-            android:textSize="13sp" />
+            android:textSize="12sp" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -29,10 +30,11 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:background="#141414"
+                android:background="#20080C"
+                android:fontFamily="monospace"
                 android:text="Login PKCE"
                 android:textAllCaps="false"
-                android:textColor="#E50914"
+                android:textColor="#EB2337"
                 android:textSize="11sp" />
 
             <Button
@@ -40,7 +42,8 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:background="#141414"
+                android:background="#20080C"
+                android:fontFamily="monospace"
                 android:text="Importar auth.json"
                 android:textAllCaps="false"
                 android:textColor="#EEEEEE"
@@ -51,7 +54,8 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:background="#141414"
+                android:background="#20080C"
+                android:fontFamily="monospace"
                 android:text="Cerrar sesión"
                 android:textAllCaps="false"
                 android:textColor="#EEEEEE"
@@ -62,6 +66,7 @@
             android:id="@+id/et_tidal_client_id"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:fontFamily="monospace"
             android:hint="client_id (opcional; por defecto el de Android/tiddl)"
             android:inputType="text"
             android:textColor="#EEEEEE"
@@ -78,17 +83,19 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:fontFamily="monospace"
                 android:hint="Buscar canción, artista o álbum…"
                 android:inputType="text"
                 android:textColor="#EEEEEE"
                 android:textColorHint="#888888"
-                android:textSize="13sp" />
+                android:textSize="12sp" />
 
             <Button
                 android:id="@+id/btn_tidal_search"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:background="#141414"
+                android:background="#20080C"
+                android:fontFamily="monospace"
                 android:text="Buscar"
                 android:textAllCaps="false"
                 android:textColor="#EEEEEE"
@@ -98,16 +105,18 @@
         <Spinner
             android:id="@+id/sp_tidal_quality"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content" />
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace" />
 
         <TextView
             android:id="@+id/tv_tidal_progress"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
+            android:fontFamily="monospace"
             android:text=""
-            android:textColor="#E50914"
-            android:textSize="12sp" />
+            android:textColor="#EB2337"
+            android:textSize="11sp" />
 
         <LinearLayout
             android:id="@+id/ll_tidal_results"

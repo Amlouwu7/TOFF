@@ -1,10 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.TOFF" parent="Theme.AppCompat.NoActionBar">
-        <item name="android:windowBackground">#000000</item>
-        <item name="android:statusBarColor">#000000</item>
-        <item name="android:navigationBarColor">#000000</item>
-        <item name="colorPrimary">#E50914</item>
-        <item name="colorAccent">#E50914</item>
+        <item name="android:windowBackground">@color/toff_bg</item>
+        <item name="android:statusBarColor">@color/toff_bg</item>
+        <item name="android:navigationBarColor">@color/toff_bg</item>
+        <item name="android:colorBackground">@color/toff_bg</item>
+        <item name="android:textColorPrimary">@color/toff_text</item>
+        <item name="android:textColorSecondary">@color/toff_gray</item>
+        <item name="colorPrimary">@color/toff_red</item>
+        <item name="colorAccent">@color/toff_red</item>
+        <item name="android:fontFamily">monospace</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

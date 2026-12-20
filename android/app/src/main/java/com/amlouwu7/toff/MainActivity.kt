@@ -11,6 +11,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Typeface
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
@@ -21,13 +23,25 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.Editable
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
+import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -36,11 +50,14 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.amlouwu7.toff.audio.AudioBackendSelector
 import com.amlouwu7.toff.audio.AudioOutputDiagnostics
+import com.amlouwu7.toff.audio.PcmFormat
 import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.audio.UsbDirectBackend
 import com.amlouwu7.toff.engine.PlaybackEngine
 import com.amlouwu7.toff.library.LibraryRepository
 import com.amlouwu7.toff.library.Track
+import com.amlouwu7.toff.media.CoverArtManager
+import com.amlouwu7.toff.media.LyricsManager
 import com.amlouwu7.toff.tidal.AuthOutcome
 import com.amlouwu7.toff.tidal.TidalApiClient
 import com.amlouwu7.toff.tidal.TidalAuthManager
@@ -48,28 +65,91 @@ import com.amlouwu7.toff.tidal.TidalDownloader
 import com.amlouwu7.toff.tidal.TidalParsers
 
 /**
- * UI de prueba mínima (Fase 1): biblioteca local (MediaStore + SAF),
- * reproducción vía [ToffPlaybackService] (motor nativo, sin root) y estado
- * en vivo del formato PCM y del backend de salida realmente activo
- * (USB_BIT_PERFECT / ANDROID14_BIT_PERFECT / STANDARD).
- *
- * TerminalView/Alpine/tiddl ya no se usan (su limpieza definitiva queda para
- * la Fase 3/4; la dependencia terminal-view se conservará por ahora).
+ * UI nativa OLED Negro/Rojo fiel a las capturas originales (toff_1..4.png) y a
+ * alpine/toff_ui.py, sin root ni Python:
+ *  - Tarjeta Now Playing (carátula real o placeholder terminal, título/artista/
+ *    álbum, especificación de audio real y estado de cola).
+ *  - Seekbar interactiva, botones terminal con corchetes ([Rnd] [Lop] [Let]
+ *    [Sig] [/]), volumen hardware DAC en pasos de 5%.
+ *  - Área inferior con Biblioteca / Letras sincronizadas / Siguientes / Filtro.
+ *  - Utilidades no-root discretas en menú: USB Direct, Info USB, ↻, 📁, TIDAL,
+ *    descarga en lote de letras y carátulas.
  */
 class MainActivity : AppCompatActivity() {
+
+    private enum class ContentMode { LIBRARY, LYRICS, UPCOMING }
 
     private var service: ToffPlaybackService? = null
     private var bound = false
     private var tracks: List<Track> = emptyList()
+    private var filteredTracks: List<Track> = emptyList()
     private var scanning = false
     private var libraryInfo: String = ""
+    private var libraryDetail: String = ""
 
-    private lateinit var statusText: TextView
-    private lateinit var trackList: ListView
+    // --- Vistas principales ---
+    private lateinit var tvScanStatus: TextView
+    private lateinit var tvPlayState: TextView
+    private lateinit var tvVolume: TextView
+    private lateinit var tvTitle: TextView
+    private lateinit var tvArtist: TextView
+    private lateinit var tvAlbum: TextView
+    private lateinit var tvAudioSpec: TextView
+    private lateinit var tvCounts: TextView
+    private lateinit var coverImage: ImageView
+    private lateinit var coverPlaceholder: View
+    private lateinit var tvTimePos: TextView
+    private lateinit var tvTimeDur: TextView
+    private lateinit var seekBar: SeekBar
+    private lateinit var btnShuffle: TextView
+    private lateinit var btnLoop: TextView
+    private lateinit var btnLyrics: TextView
+    private lateinit var btnUpcoming: TextView
+    private lateinit var btnSearch: TextView
+    private lateinit var tvBatchLine: TextView
 
-    // --- Fase 2: TIDAL (cliente nativo + descargas) ---
-    private val prefs by lazy { getSharedPreferences("toff_prefs", Context.MODE_PRIVATE) }
+    // --- Vistas de contenido ---
+    private lateinit var libraryView: View
+    private lateinit var lyricsView: View
+    private lateinit var upcomingView: View
+    private lateinit var tvLibraryHeader: TextView
+    private lateinit var tvLibraryCount: TextView
+    private lateinit var searchRow: View
+    private lateinit var etSearch: EditText
+    private lateinit var listTracks: ListView
+    private lateinit var lyricsScroll: ScrollView
+    private lateinit var lyricsContainer: LinearLayout
+    private lateinit var tvLyricsHeader: TextView
+    private lateinit var tvLyricsEmpty: TextView
+    private lateinit var tvUpcomingHeader: TextView
+    private lateinit var listUpcoming: ListView
+    private lateinit var tvUpcomingEmpty: TextView
+
+    private val trackAdapter = TrackAdapter()
+    private val upcomingAdapter = UpcomingAdapter()
+
+    private var contentMode = ContentMode.LIBRARY
+    private var searchActive = false
+    private var searchQuery = ""
+    private var isSeeking = false
+    private var currentTrackKey = ""
+    private var coverRequestKey = ""
+
+    // --- Letras ---
+    private lateinit var lyricsManager: LyricsManager
+    private var currentLyrics: LyricsManager.Lyrics? = null
+    private var lyricsForUri = ""
+    private val lyricViews = ArrayList<TextView>()
+    private var activeLyricIndex = -1
+
+    // --- Carátulas ---
+    private lateinit var coverManager: CoverArtManager
+
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var batchHideRunnable: Runnable? = null
+
+    // --- TIDAL / preferencias ---
+    private val prefs by lazy { getSharedPreferences("toff_prefs", Context.MODE_PRIVATE) }
     private var tidalAuth: TidalAuthManager? = null
     private var tidalApi: TidalApiClient? = null
     private var tidalDownloader: TidalDownloader? = null
@@ -78,16 +158,15 @@ class MainActivity : AppCompatActivity() {
     private val tidalQualityValues = listOf(
         TidalDownloader.Q_HIRESS, TidalDownloader.Q_LOSSLESS, TidalDownloader.Q_LOW
     )
-
-    // Vistas del panel TIDAL (vivas mientras el diálogo está abierto)
     private var tvTidalSession: TextView? = null
     private var tvTidalProgress: TextView? = null
     private var llTidalResults: LinearLayout? = null
     private var spTidalQuality: Spinner? = null
 
     private val uiListener = object : PlaybackEngine.Listener {
-        override fun onTrackStarted(track: Track, format: com.amlouwu7.toff.audio.PcmFormat?, backend: com.amlouwu7.toff.audio.AudioOutputBackend?) {
+        override fun onTrackStarted(track: Track, format: PcmFormat?, backend: com.amlouwu7.toff.audio.AudioOutputBackend?) {
             refreshStatus()
+            handleTrackChanged(track)
         }
 
         override fun onStateChanged(playing: Boolean) {
@@ -95,7 +174,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onPosition(positionMs: Long, durationMs: Long) {
-            refreshStatus()
+            updatePositionUi(positionMs, durationMs)
         }
 
         override fun onQueueEnded() {
@@ -104,6 +183,7 @@ class MainActivity : AppCompatActivity() {
 
         override fun onError(message: String) {
             Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+            refreshStatus()
         }
     }
 
@@ -114,6 +194,8 @@ class MainActivity : AppCompatActivity() {
             if (bound && service != null) {
                 service!!.playbackEngine().addListener(uiListener)
                 refreshStatus()
+                val cur = service!!.playbackEngine().currentTrack
+                if (cur != null) handleTrackChanged(cur)
                 if (tracks.isEmpty() && hasAudioPermission()) scanLibrary()
             }
         }
@@ -124,12 +206,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Detección en caliente de DAC USB (sin intent-filter en el manifest): al
-     * conectar/desconectar un dispositivo de audio USB refresca el estado. El
-     * permiso se pide con el botón «USB Direct» (la primera vez se persiste;
-     * tras ello, reconectar lo activa automáticamente).
-     */
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
@@ -173,7 +249,6 @@ class MainActivity : AppCompatActivity() {
                 )
             } catch (_: Exception) {
             }
-            // La carpeta elegida es fuente de escaneo Y destino de descargas.
             prefs.edit().putString("saf_tree_uri", uri.toString()).apply()
             Toast.makeText(this, "Carpeta configurada (escaneo + descargas)", Toast.LENGTH_SHORT).show()
             scanSaFTree(uri)
@@ -192,7 +267,6 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Throwable) {
                 null
             }
-            // importAuthJson verifica el roundtrip save→load internamente.
             val outcome = if (text != null) {
                 tidalAuthMgr().importAuthJson(text, clientId)
             } else {
@@ -218,24 +292,128 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_toff_native)
 
+        lyricsManager = LyricsManager(this)
+        coverManager = CoverArtManager(this)
+
+        bindViews()
+        setupListeners()
         requestRuntimePermissions()
         startForegroundService(Intent(this, ToffPlaybackService::class.java))
+    }
 
-        statusText = findViewById(R.id.status_text)
-        trackList = findViewById(R.id.track_list)
+    private fun bindViews() {
+        tvScanStatus = findViewById(R.id.tv_scan_status)
+        tvPlayState = findViewById(R.id.tv_play_state)
+        tvVolume = findViewById(R.id.tv_volume)
+        tvTitle = findViewById(R.id.tv_title)
+        tvArtist = findViewById(R.id.tv_artist)
+        tvAlbum = findViewById(R.id.tv_album)
+        tvAudioSpec = findViewById(R.id.tv_audio_spec)
+        tvCounts = findViewById(R.id.tv_counts)
+        coverImage = findViewById(R.id.cover_image)
+        coverPlaceholder = findViewById(R.id.cover_placeholder)
+        tvTimePos = findViewById(R.id.tv_time_pos)
+        tvTimeDur = findViewById(R.id.tv_time_dur)
+        seekBar = findViewById(R.id.seek_bar)
+        btnShuffle = findViewById(R.id.btn_shuffle)
+        btnLoop = findViewById(R.id.btn_loop)
+        btnLyrics = findViewById(R.id.btn_lyrics)
+        btnUpcoming = findViewById(R.id.btn_upcoming)
+        btnSearch = findViewById(R.id.btn_search)
+        tvBatchLine = findViewById(R.id.tv_batch_line)
 
-        findViewById<Button>(R.id.btn_play).setOnClickListener { service?.playPause() }
-        findViewById<Button>(R.id.btn_prev).setOnClickListener { service?.playbackEngine()?.previous() }
-        findViewById<Button>(R.id.btn_next).setOnClickListener { service?.playbackEngine()?.next() }
-        findViewById<Button>(R.id.btn_rescan).setOnClickListener { scanLibrary() }
-        findViewById<Button>(R.id.btn_folder).setOnClickListener { openFolderPicker() }
-        findViewById<Button>(R.id.btn_tidal).setOnClickListener { showTidalDialog() }
-        findViewById<Button>(R.id.btn_usb).setOnClickListener { onUsbDirectClicked() }
-        findViewById<Button>(R.id.btn_usb_info).setOnClickListener { onUsbInfoClicked() }
+        libraryView = findViewById(R.id.library_view)
+        lyricsView = findViewById(R.id.lyrics_view)
+        upcomingView = findViewById(R.id.upcoming_view)
+        tvLibraryHeader = findViewById(R.id.tv_library_header)
+        tvLibraryCount = findViewById(R.id.tv_library_count)
+        searchRow = findViewById(R.id.search_row)
+        etSearch = findViewById(R.id.et_search)
+        listTracks = findViewById(R.id.list_tracks)
+        lyricsScroll = findViewById(R.id.lyrics_scroll)
+        lyricsContainer = findViewById(R.id.lyrics_container)
+        tvLyricsHeader = findViewById(R.id.tv_lyrics_header)
+        tvLyricsEmpty = findViewById(R.id.tv_lyrics_empty)
+        tvUpcomingHeader = findViewById(R.id.tv_upcoming_header)
+        listUpcoming = findViewById(R.id.list_upcoming)
+        tvUpcomingEmpty = findViewById(R.id.tv_upcoming_empty)
 
-        trackList.setOnItemClickListener { _, _, position, _ ->
-            service?.playFrom(tracks, position)
+        listTracks.adapter = trackAdapter
+        listUpcoming.adapter = upcomingAdapter
+    }
+
+    private fun setupListeners() {
+        findViewById<View>(R.id.btn_menu).setOnClickListener { showUtilitiesMenu() }
+        findViewById<View>(R.id.btn_prev).setOnClickListener { service?.playbackEngine()?.previous() }
+        findViewById<View>(R.id.btn_play).setOnClickListener { service?.playPause() }
+        findViewById<View>(R.id.btn_next).setOnClickListener { service?.playbackEngine()?.next() }
+        findViewById<View>(R.id.btn_vol_down).setOnClickListener {
+            service?.playbackEngine()?.adjustHardwareVolume(-5)
+            refreshStatus()
         }
+        findViewById<View>(R.id.btn_vol_up).setOnClickListener {
+            service?.playbackEngine()?.adjustHardwareVolume(5)
+            refreshStatus()
+        }
+        btnShuffle.setOnClickListener {
+            service?.playbackEngine()?.toggleShuffle()
+            refreshStatus()
+        }
+        btnLoop.setOnClickListener {
+            service?.playbackEngine()?.cycleLoopMode()
+            refreshStatus()
+        }
+        btnLyrics.setOnClickListener { toggleContent(ContentMode.LYRICS) }
+        btnUpcoming.setOnClickListener { toggleContent(ContentMode.UPCOMING) }
+        btnSearch.setOnClickListener { toggleSearch() }
+
+        listTracks.setOnItemClickListener { _, _, position, _ ->
+            val tr = filteredTracks.getOrNull(position) ?: return@setOnItemClickListener
+            service?.playFrom(tracks, tracks.indexOf(tr))
+        }
+        listUpcoming.setOnItemClickListener { _, _, position, _ ->
+            val item = upcomingAdapter.items.getOrNull(position) ?: return@setOnItemClickListener
+            service?.playbackEngine()?.playAt(item.queueIndex)
+            setContentMode(ContentMode.LIBRARY)
+        }
+        findViewById<View>(R.id.tv_search_clear).setOnClickListener {
+            etSearch.setText("")
+        }
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                searchQuery = s?.toString().orEmpty()
+                updateFilteredTracks()
+                updateButtonStates()
+            }
+        })
+        etSearch.setOnEditorActionListener { _, _, _ ->
+            hideKeyboard()
+            true
+        }
+
+        seekBar.max = 1000
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val eng = service?.playbackEngine() ?: return
+                val dur = eng.durationMs
+                if (dur > 0) tvTimePos.text = fmtTime(dur * progress / 1000L)
+            }
+
+            override fun onStartTrackingTouch(sb: SeekBar?) {
+                isSeeking = true
+            }
+
+            override fun onStopTrackingTouch(sb: SeekBar?) {
+                isSeeking = false
+                val eng = service?.playbackEngine() ?: return
+                val dur = eng.durationMs
+                val progress = sb?.progress ?: return
+                if (dur > 0L) eng.seekTo(dur * progress / 1000L)
+            }
+        })
     }
 
     override fun onStart() {
@@ -269,9 +447,105 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ================= USB Direct (bit-perfect UAC1/UAC2) =================
+    // ================= Utilidades / menú =================
 
-    /** Botón «USB Direct»: pide permiso USB la primera vez; informa del estado. */
+    private fun showUtilitiesMenu() {
+        val items = arrayOf(
+            "USB Direct",
+            "Info USB",
+            "Estado de audio / diagnóstico",
+            "↻ Reescanear biblioteca",
+            "📁 Carpeta SAF",
+            "TIDAL",
+            "↓ Letras (lote)",
+            "↓ Carátulas (lote)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Utilidades TOFF")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> onUsbDirectClicked()
+                    1 -> onUsbInfoClicked()
+                    2 -> showAudioStatusDialog()
+                    3 -> scanLibrary()
+                    4 -> openFolderPicker()
+                    5 -> showTidalDialog()
+                    6 -> toggleBatchLyrics()
+                    7 -> toggleBatchCovers()
+                }
+            }
+            .setNegativeButton("Cerrar", null)
+            .show()
+    }
+
+    private fun showAudioStatusDialog() {
+        val svc = service
+        if (svc == null) {
+            Toast.makeText(this, "Servicio aún no conectado", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val dump = buildAudioStatusText(svc.playbackEngine())
+        val scroll = ScrollView(this)
+        val tv = TextView(this).apply {
+            text = dump
+            typeface = Typeface.MONOSPACE
+            setTextSize(11f)
+            setTextColor(0xFFEEEEEE.toInt())
+            setPadding(24, 24, 24, 24)
+            setTextIsSelectable(true)
+        }
+        scroll.addView(tv)
+        AlertDialog.Builder(this)
+            .setTitle("Estado de audio")
+            .setView(scroll)
+            .setPositiveButton("Cerrar", null)
+            .show()
+    }
+
+    private fun buildAudioStatusText(eng: PlaybackEngine): String {
+        val track = eng.currentTrack
+        val fmt = eng.currentFormat
+        val src = eng.currentSourceFormat
+        val backend = eng.activeBackend
+        val sb = StringBuilder()
+        sb.append("Estado: ").append(eng.state.name).append('\n')
+        sb.append("Pista: ").append(track?.let { "${it.title} — ${it.artist}" } ?: "Sin pista").append('\n')
+        sb.append("Álbum: ").append(track?.album?.ifBlank { "—" } ?: "—").append('\n')
+        val formatoLine = if (src != null) {
+            val pcmBits = fmt?.bitsPerSample ?: 0
+            val trunc = if (pcmBits in 1 until src.bitsPerSample) " [truncado por codec]" else ""
+            "Fuente: ${src.describe()} | PCM: ${fmt?.describe() ?: "—"}$trunc"
+        } else {
+            "PCM: ${fmt?.describe() ?: "—"}"
+        }
+        sb.append(formatoLine).append('\n')
+        val salida = if (backend != null) {
+            val base = AudioBackendSelector.modeLabel(backend.mode) + " — " + backend.detail
+            if (backend.mode != OutputMode.USB_BIT_PERFECT) {
+                val bp = AudioOutputDiagnostics.bitPerfectReport
+                if (!bp.isNullOrBlank()) "$base | nota: $bp" else base
+            } else base
+        } else "—"
+        sb.append("Salida: ").append(salida).append('\n')
+        val diag = backend?.diagnostics()
+        if (!diag.isNullOrBlank()) sb.append("Diag: ").append(diag).append('\n')
+        sb.append("Posición: ").append(fmtTime(eng.positionMs)).append(" / ")
+            .append(fmtTime(eng.durationMs)).append('\n')
+        sb.append("Volumen HW: ").append(eng.hardwareVolumePercent).append("%\n")
+        val loop = when (eng.loopMode) {
+            PlaybackEngine.LoopMode.OFF -> "OFF"
+            PlaybackEngine.LoopMode.ALL -> "ALL"
+            PlaybackEngine.LoopMode.ONE -> "ONE"
+        }
+        sb.append("Cola: ").append(eng.queueSize())
+            .append(" pistas | Rnd:").append(if (eng.shuffleEnabled) "ON" else "OFF")
+            .append(" Loop:").append(loop).append('\n')
+        if (libraryDetail.isNotBlank()) sb.append(libraryDetail).append('\n')
+        return sb.toString()
+    }
+
+    // ================= USB Direct =================
+
     private fun onUsbDirectClicked() {
         val mgr = getSystemService(Context.USB_SERVICE) as? UsbManager
         val dev = UsbDirectBackend.findAudioDevice(mgr)
@@ -308,7 +582,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Botón «Info USB»: volcado de descriptores + último error, copiable. */
     private fun onUsbInfoClicked() {
         val active = service?.playbackEngine()?.activeBackend
         val dump = if (active is UsbDirectBackend) {
@@ -325,6 +598,7 @@ class MainActivity : AppCompatActivity() {
             text = dump
             typeface = Typeface.MONOSPACE
             setTextSize(11f)
+            setTextColor(0xFFEEEEEE.toInt())
             setPadding(24, 24, 24, 24)
             setTextIsSelectable(true)
         }
@@ -344,6 +618,8 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Cerrar", null)
             .show()
     }
+
+    // ================= Permisos / biblioteca =================
 
     override fun onRequestPermissionsResult(
         requestCode: Int,
@@ -398,15 +674,16 @@ class MainActivity : AppCompatActivity() {
     private fun scanLibrary() {
         if (scanning) return
         if (!hasAudioPermission()) {
-            libraryInfo = "Biblioteca: ✗ sin permiso de audio " +
-                "(READ_MEDIA_AUDIO en Android 13+ / READ_EXTERNAL_STORAGE) — concédelo y toca ↻"
-            refreshStatus()
+            libraryInfo = "Biblioteca: ✗ sin permiso de audio"
+            libraryDetail = libraryInfo + " (READ_MEDIA_AUDIO en Android 13+ / " +
+                "READ_EXTERNAL_STORAGE) — concédelo y toca ↻"
+            updateScanStatus()
             requestRuntimePermissions()
             return
         }
         scanning = true
-        libraryInfo = "Biblioteca: escaneando MediaStore…"
-        refreshStatus()
+        libraryInfo = "Escaneando MediaStore…"
+        updateScanStatus()
         Thread {
             val result = LibraryRepository(this).scanMediaStoreWithStats()
             runOnUiThread {
@@ -419,7 +696,8 @@ class MainActivity : AppCompatActivity() {
     private fun scanSaFTree(uri: Uri) {
         if (scanning) return
         scanning = true
-        statusText.text = "Escaneando carpeta (SAF)…"
+        libraryInfo = "Escaneando carpeta (SAF)…"
+        updateScanStatus()
         Thread {
             val list = LibraryRepository(this).scanDocumentTree(uri)
             runOnUiThread {
@@ -436,9 +714,8 @@ class MainActivity : AppCompatActivity() {
         stats: LibraryRepository.ScanStats? = null
     ) {
         tracks = list
-        trackList.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, list)
-        // Diagnóstico visible del escaneo (sin depender de logcat).
-        libraryInfo = buildString {
+        libraryInfo = "$source: ${list.size} pistas"
+        libraryDetail = buildString {
             append("Biblioteca ($source): ${list.size} pistas")
             if (stats != null) {
                 append(" — filas=${stats.totalRows}, excluidasRuta=${stats.excludedByPath}, " +
@@ -452,79 +729,561 @@ class MainActivity : AppCompatActivity() {
                 append(" — sin pistas (descarga con TIDAL o escanea una carpeta 📁)")
             }
         }
+        updateFilteredTracks()
+        updateScanStatus()
         refreshStatus()
     }
 
-    private fun refreshStatus() {
-        val svc = service
-        if (svc == null) {
-            statusText.text = "Conectando con TOFF…"
-            return
+    private fun updateScanStatus() {
+        if (!::tvScanStatus.isInitialized) return
+        tvScanStatus.text = when {
+            scanning -> libraryInfo.ifBlank { "Escaneando…" }
+            libraryInfo.isNotBlank() -> libraryInfo
+            else -> ""
         }
+    }
+
+    private fun updateFilteredTracks() {
+        val q = searchQuery.trim().lowercase()
+        filteredTracks = if (q.isEmpty()) {
+            tracks
+        } else {
+            tracks.filter { t ->
+                t.title.lowercase().contains(q) ||
+                    t.artist.lowercase().contains(q) ||
+                    t.album.lowercase().contains(q) ||
+                    t.displayName.lowercase().contains(q)
+            }
+        }
+        trackAdapter.items = filteredTracks
+        trackAdapter.notifyDataSetChanged()
+        if (::tvLibraryHeader.isInitialized) {
+            tvLibraryHeader.text = if (searchActive || q.isNotEmpty()) "FILTRO" else "BIBLIOTECA"
+            tvLibraryCount.text = if (q.isNotEmpty()) {
+                "${filteredTracks.size}/${tracks.size}"
+            } else {
+                "${tracks.size}"
+            }
+        }
+    }
+
+    // ================= Reproducción / estado UI =================
+
+    private fun refreshStatus() {
+        val svc = service ?: return
         val eng = svc.playbackEngine()
         val track = eng.currentTrack
-        val fmt = eng.currentFormat
-        val src = eng.currentSourceFormat
-        val backend = eng.activeBackend
-        val stateStr = when (eng.state) {
-            PlaybackEngine.State.PLAYING -> "▶ REPRODUCIENDO"
-            PlaybackEngine.State.PAUSED -> "⏸ EN PAUSA"
-            else -> "■ DETENIDO"
-        }
-        val sb = StringBuilder()
-        sb.append(stateStr).append('\n')
-        sb.append(track?.let { "♪ $it" } ?: "Sin pista activa").append('\n')
+        val state = eng.state
+        val playing = state == PlaybackEngine.State.PLAYING
+        val paused = state == PlaybackEngine.State.PAUSED
 
-        // Formato: real de origen (STREAMINFO del FLAC) vs PCM que suena, con
-        // aviso de truncado si el PCM perdió bits respecto al archivo.
-        val formatoLine = if (src != null) {
-            val srcBits = src.bitsPerSample
-            val pcmBits = fmt?.bitsPerSample ?: 0
-            val trunc = if (pcmBits in 1 until srcBits) " [truncado por codec]" else ""
-            "Fuente: ${src.describe()} | PCM: ${fmt?.describe() ?: "—"}$trunc"
+        tvPlayState.text = when {
+            playing -> "▸ PLAY"
+            paused -> "‖ PAUSE"
+            else -> "■ STOP"
+        }
+        tvPlayState.setTextColor(if (playing) 0xFFEB2337.toInt() else 0xFF888888.toInt())
+        tvVolume.text = "Vol: ${eng.hardwareVolumePercent}%"
+
+        tvTitle.text = track?.title?.takeIf { it.isNotBlank() } ?: "Sin reproducción"
+        tvArtist.text = if (track == null) {
+            "FreeDSP Bit-Perfect"
         } else {
-            "PCM: ${fmt?.describe() ?: "—"}"
+            track.artist.ifBlank { "—" }
         }
-        sb.append(formatoLine).append('\n')
+        tvArtist.setTextColor(if (track == null) 0xFFEB2337.toInt() else 0xFFEB2337.toInt())
+        tvAlbum.text = if (track == null) "—" else track.album.ifBlank { "—" }
+        tvAudioSpec.text = audioSpecLine(eng, track)
+        val loopTxt = when (eng.loopMode) {
+            PlaybackEngine.LoopMode.OFF -> "OFF"
+            PlaybackEngine.LoopMode.ALL -> "ON"
+            PlaybackEngine.LoopMode.ONE -> "ONE"
+        }
+        tvCounts.text = "Pistas:${eng.queueSize()} | Rnd:${if (eng.shuffleEnabled) "ON" else "OFF"} " +
+            "Loop:$loopTxt"
 
-        // Salida: modo + detalle + informe bit-perfect. Cuando NO hay USB
-        // Direct activo se muestra la nota (p. ej. el motivo exacto por el que
-        // se cayó de USB Direct a AudioTrack, con UAC/alt/EP/errno) sin logcat.
-        val salida = StringBuilder()
-        if (backend != null) {
-            salida.append(AudioBackendSelector.modeLabel(backend.mode)).append(" — ").append(backend.detail)
-            if (backend.mode != OutputMode.USB_BIT_PERFECT) {
-                val bp = AudioOutputDiagnostics.bitPerfectReport
-                if (!bp.isNullOrBlank()) salida.append(" | nota: ").append(bp)
+        updateButtonStates()
+        updatePositionUi(eng.positionMs, eng.durationMs)
+        handleTrackChanged(track)
+        if (contentMode == ContentMode.UPCOMING) updateUpcoming(eng)
+        if (contentMode == ContentMode.LYRICS && track != null) {
+            val uri = track.uri.toString()
+            if (lyricsForUri != uri) loadLyrics(track)
+        }
+    }
+
+    private fun audioSpecLine(eng: PlaybackEngine, track: Track?): String {
+        val src = eng.currentSourceFormat ?: eng.currentFormat
+        val bits = src?.bitsPerSample ?: 0
+        val rate = src?.sampleRate ?: 0
+        val ext = track?.displayName?.substringAfterLast('.', "")?.uppercase().orEmpty()
+        val codec = when (ext) {
+            "FLAC" -> "FLAC"
+            "MP3" -> "MP3"
+            "M4A", "MP4", "AAC" -> "AAC"
+            "WAV" -> "WAV"
+            "OGG", "OPUS" -> "OGG"
+            "" -> if (track == null) "FLAC" else ext.ifBlank { "AUDIO" }
+            else -> ext
+        }
+        val bitStr = if (bits > 0) "$bits-bit" else "—"
+        val rateStr = if (rate > 0) formatRate(rate) else "—"
+        val backend = when (eng.activeBackend?.mode) {
+            OutputMode.USB_BIT_PERFECT -> "USB Direct"
+            OutputMode.ANDROID14_BIT_PERFECT -> "Android 14"
+            OutputMode.STANDARD -> "AudioTrack"
+            null -> "—"
+        }
+        return "$codec • $bitStr / $rateStr • $backend"
+    }
+
+    private fun formatRate(rate: Int): String {
+        return if (rate % 1000 == 0) "${rate / 1000} kHz" else String.format("%.1f", rate / 1000.0) + " kHz"
+    }
+
+    private fun updateButtonStates() {
+        val eng = service?.playbackEngine() ?: return
+        setToggleActive(btnShuffle, eng.shuffleEnabled)
+        setToggleActive(btnLoop, eng.loopMode != PlaybackEngine.LoopMode.OFF)
+        setToggleActive(btnLyrics, contentMode == ContentMode.LYRICS)
+        setToggleActive(btnUpcoming, contentMode == ContentMode.UPCOMING)
+        setToggleActive(btnSearch, searchActive || searchQuery.isNotEmpty())
+    }
+
+    private fun setToggleActive(view: TextView, active: Boolean) {
+        if (active) {
+            view.setBackgroundResource(R.drawable.bg_toggle_active)
+            view.setTextColor(0xFFEB2337.toInt())
+            view.setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+        } else {
+            view.setBackgroundColor(Color.TRANSPARENT)
+            view.setTextColor(0xFFEEEEEE.toInt())
+            view.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
+        }
+    }
+
+    private fun updatePositionUi(positionMs: Long, durationMs: Long) {
+        if (!isSeeking) {
+            tvTimePos.text = fmtTime(positionMs)
+            tvTimeDur.text = fmtTime(durationMs)
+            seekBar.progress = if (durationMs > 0L) {
+                (positionMs.coerceIn(0L, durationMs) * 1000L / durationMs).toInt()
+            } else 0
+        }
+        updateLyricsPosition(positionMs)
+    }
+
+    private fun handleTrackChanged(track: Track?) {
+        val key = track?.uri?.toString().orEmpty()
+        if (key == currentTrackKey) return
+        currentTrackKey = key
+        coverRequestKey = key
+        showCover(null)
+        currentLyrics = null
+        lyricsForUri = ""
+        lyricViews.clear()
+        lyricsContainer.removeAllViews()
+        activeLyricIndex = -1
+
+        if (track == null) {
+            updateUpcomingIfVisible()
+            return
+        }
+        val cached = coverManager.cached(track)
+        if (cached != null) {
+            showCover(cached)
+        } else {
+            coverManager.load(track) { t, bmp ->
+                if (currentTrackKey == t.uri.toString()) showCover(bmp)
             }
-        } else {
-            salida.append("—")
         }
-        sb.append("Salida: ").append(salida)
+        if (contentMode == ContentMode.LYRICS) loadLyrics(track)
+        if (contentMode == ContentMode.UPCOMING) updateUpcomingIfVisible()
+    }
 
-        // Diagnóstico anti-cortes en vivo: ch/Hz/encoding reales, buffer en ms
-        // y conteo de underruns de hardware (getUnderrunCount()).
-        val diag = backend?.diagnostics()
-        if (!diag.isNullOrBlank()) {
-            sb.append('\n').append("Diag: ").append(diag)
+    private fun showCover(bitmap: Bitmap?) {
+        if (bitmap != null) {
+            coverImage.setImageBitmap(bitmap)
+            coverImage.visibility = View.VISIBLE
+            coverPlaceholder.visibility = View.GONE
+        } else {
+            coverImage.setImageDrawable(null)
+            coverImage.visibility = View.GONE
+            coverPlaceholder.visibility = View.VISIBLE
         }
-        val dur = eng.durationMs
-        if (dur > 0L) {
-            sb.append('\n').append("Posición: ")
-                .append(fmtTime(eng.positionMs)).append(" / ").append(fmtTime(dur))
+    }
+
+    // ================= Letras =================
+
+    private fun loadLyrics(track: Track) {
+        val uri = track.uri.toString()
+        lyricsForUri = uri
+        val cached = lyricsManager.cached(track)
+        if (cached != null && cached.status != LyricsManager.Status.LOADING) {
+            renderLyrics(cached)
+            // Si no hay letra y el usuario acaba de pedirla, se permite reintentar
+            // sólo en la primera apertura; el manager ya cachea NONE.
+            return
         }
-        if (libraryInfo.isNotEmpty()) {
-            sb.append('\n').append(libraryInfo)
+        renderLyrics(LyricsManager.Lyrics(LyricsManager.Status.LOADING))
+        lyricsManager.load(track) { t, lyr ->
+            if (lyricsForUri == t.uri.toString()) renderLyrics(lyr)
         }
-        statusText.text = sb.toString()
+    }
+
+    private fun retryLyricsIfNone(track: Track) {
+        val cur = lyricsManager.cached(track)
+        if (cur == null || cur.status == LyricsManager.Status.NONE) {
+            val uri = track.uri.toString()
+            lyricsForUri = uri
+            renderLyrics(LyricsManager.Lyrics(LyricsManager.Status.LOADING))
+            lyricsManager.load(track, force = true) { t, lyr ->
+                if (lyricsForUri == t.uri.toString()) renderLyrics(lyr)
+            }
+        } else if (cur.status == LyricsManager.Status.READY) {
+            lyricsForUri = track.uri.toString()
+            renderLyrics(cur)
+        }
+    }
+
+    private fun renderLyrics(lyr: LyricsManager.Lyrics) {
+        currentLyrics = lyr
+        lyricViews.clear()
+        lyricsContainer.removeAllViews()
+        activeLyricIndex = -1
+
+        if (lyr.status != LyricsManager.Status.READY) {
+            tvLyricsHeader.text = if (lyr.status == LyricsManager.Status.LOADING) {
+                "LETRA • buscando…"
+            } else {
+                "LETRA"
+            }
+            lyricsScroll.visibility = View.GONE
+            tvLyricsEmpty.visibility = View.VISIBLE
+            tvLyricsEmpty.text = if (lyr.status == LyricsManager.Status.LOADING) {
+                "Buscando letra…"
+            } else {
+                "Sin letra disponible (pulsa [Let] de nuevo para reintentar)"
+            }
+            return
+        }
+        if (lyr.lines.isEmpty()) {
+            tvLyricsHeader.text = "LETRA"
+            lyricsScroll.visibility = View.GONE
+            tvLyricsEmpty.visibility = View.VISIBLE
+            tvLyricsEmpty.text = "Sin letra disponible"
+            return
+        }
+        tvLyricsHeader.text = "LETRA • ${lyr.lines.size} líneas" +
+            (if (lyr.source.isNotBlank()) " • ${lyr.source}" else "")
+        lyricsScroll.visibility = View.VISIBLE
+        tvLyricsEmpty.visibility = View.GONE
+
+        val density = resources.displayMetrics.density
+        for ((idx, line) in lyr.lines.withIndex()) {
+            val tv = TextView(this).apply {
+                typeface = Typeface.MONOSPACE
+                textSize = 13f
+                setLineSpacing(2f * density, 1f)
+                setPadding((8 * density).toInt(), (6 * density).toInt(), (8 * density).toInt(), (6 * density).toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            if (lyr.mode == LyricsManager.Mode.SYNCED) {
+                tv.setOnClickListener {
+                    service?.playbackEngine()?.seekTo(line.timeMs)
+                }
+            }
+            lyricsContainer.addView(tv)
+            lyricViews.add(tv)
+        }
+        val pos = service?.playbackEngine()?.positionMs ?: 0L
+        updateLyricsPosition(pos, forceScroll = true)
+    }
+
+    private fun updateLyricsPosition(positionMs: Long, forceScroll: Boolean = false) {
+        if (contentMode != ContentMode.LYRICS) return
+        val lyr = currentLyrics ?: return
+        if (lyr.status != LyricsManager.Status.READY || lyr.lines.isEmpty()) return
+        val synced = lyr.mode == LyricsManager.Mode.SYNCED
+        val newActive = if (synced) LyricsManager.activeIndex(lyr, positionMs) else -1
+        if (!forceScroll && newActive == activeLyricIndex) return
+        activeLyricIndex = newActive
+        for (i in lyricViews.indices) {
+            val line = lyr.lines.getOrNull(i) ?: continue
+            val view = lyricViews[i]
+            if (synced) {
+                val isActive = i == newActive
+                val isPast = i < newActive
+                val bg = if (isActive) 0xFF20080C.toInt() else Color.TRANSPARENT
+                view.setBackgroundColor(bg)
+                val prefix = if (isActive) "▸ " else if (isPast) "♪ " else "♪ "
+                val prefixColor = if (isActive) 0xFFEB2337.toInt() else 0xFF888888.toInt()
+                val textColor = when {
+                    isActive -> 0xFFFFFFFF.toInt()
+                    isPast -> 0xFF888888.toInt()
+                    else -> 0xFFEEEEEE.toInt()
+                }
+                view.setTypeface(Typeface.MONOSPACE, if (isActive) Typeface.BOLD else Typeface.NORMAL)
+                view.text = styledLine(prefix, prefixColor, line.text, textColor)
+            } else {
+                view.setBackgroundColor(Color.TRANSPARENT)
+                view.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
+                view.text = styledLine("♪ ", 0xFF888888.toInt(), line.text, 0xFFEEEEEE.toInt())
+            }
+        }
+        if (synced && newActive in lyricViews.indices) {
+            mainHandler.post {
+                val v = lyricViews.getOrNull(newActive) ?: return@post
+                val target = (v.top - lyricsScroll.height / 3).coerceAtLeast(0)
+                lyricsScroll.smoothScrollTo(0, target)
+            }
+        }
+    }
+
+    private fun styledLine(
+        prefix: String,
+        prefixColor: Int,
+        text: String,
+        textColor: Int
+    ): CharSequence {
+        val sb = SpannableStringBuilder()
+        sb.append(prefix)
+        sb.setSpan(
+            ForegroundColorSpan(prefixColor), 0, prefix.length,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        sb.append(text)
+        sb.setSpan(
+            ForegroundColorSpan(textColor), prefix.length, sb.length,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        return sb
+    }
+
+    // ================= Vistas intercambiables =================
+
+    private fun toggleContent(target: ContentMode) {
+        val next = if (contentMode == target) ContentMode.LIBRARY else target
+        setContentMode(next)
+    }
+
+    private fun setContentMode(mode: ContentMode) {
+        contentMode = mode
+        libraryView.visibility = if (mode == ContentMode.LIBRARY) View.VISIBLE else View.GONE
+        lyricsView.visibility = if (mode == ContentMode.LYRICS) View.VISIBLE else View.GONE
+        upcomingView.visibility = if (mode == ContentMode.UPCOMING) View.VISIBLE else View.GONE
+        if (mode == ContentMode.LYRICS) {
+            val track = service?.playbackEngine()?.currentTrack
+            if (track != null) loadLyricsOrRetry(track) else renderLyrics(
+                LyricsManager.Lyrics(LyricsManager.Status.NONE)
+            )
+        } else if (mode == ContentMode.UPCOMING) {
+            updateUpcomingIfVisible()
+        }
+        updateButtonStates()
+    }
+
+    private fun loadLyricsOrRetry(track: Track) {
+        val cached = lyricsManager.cached(track)
+        if (cached == null) {
+            loadLyrics(track)
+        } else if (cached.status == LyricsManager.Status.READY) {
+            lyricsForUri = track.uri.toString()
+            renderLyrics(cached)
+        } else if (cached.status == LyricsManager.Status.NONE) {
+            // Reintento explícito al abrir [Let] (por si antes no había red).
+            retryLyricsIfNone(track)
+        } else {
+            renderLyrics(cached)
+        }
+    }
+
+    private fun updateUpcomingIfVisible() {
+        if (contentMode == ContentMode.UPCOMING) {
+            val eng = service?.playbackEngine() ?: return
+            updateUpcoming(eng)
+        }
+    }
+
+    private fun updateUpcoming(eng: PlaybackEngine) {
+        val items = eng.getUpcomingQueue()
+        upcomingAdapter.items = items
+        upcomingAdapter.notifyDataSetChanged()
+        tvUpcomingHeader.text = "SIGUIENTES (${items.size}) | Bucle (Sig volver)"
+        listUpcoming.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+        tvUpcomingEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+        tvUpcomingEmpty.text = if (eng.loopMode == PlaybackEngine.LoopMode.OFF) {
+            "Fin de playlist (activa [Lop] para bucle)"
+        } else {
+            "Fin de playlist"
+        }
+    }
+
+    // ================= Búsqueda =================
+
+    private fun toggleSearch() {
+        if (searchActive) {
+            deactivateSearch()
+        } else {
+            searchActive = true
+            setContentMode(ContentMode.LIBRARY)
+            searchRow.visibility = View.VISIBLE
+            updateFilteredTracks()
+            updateButtonStates()
+            etSearch.requestFocus()
+            etSearch.post {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(etSearch, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+    }
+
+    private fun deactivateSearch() {
+        searchActive = false
+        searchQuery = ""
+        if (etSearch.text.toString().isNotEmpty()) etSearch.setText("")
+        searchRow.visibility = View.GONE
+        hideKeyboard()
+        updateFilteredTracks()
+        updateButtonStates()
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(etSearch.windowToken, 0)
+        etSearch.clearFocus()
+    }
+
+    // ================= Descargas en lote =================
+
+    private fun showBatchLine(text: String, autoHideMs: Long? = null) {
+        batchHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        tvBatchLine.visibility = View.VISIBLE
+        tvBatchLine.text = text
+        if (autoHideMs != null) {
+            val r = Runnable {
+                tvBatchLine.visibility = View.GONE
+                tvBatchLine.text = ""
+            }
+            batchHideRunnable = r
+            mainHandler.postDelayed(r, autoHideMs)
+        }
+    }
+
+    private fun toggleBatchLyrics() {
+        val list = tracks
+        val started = lyricsManager.toggleBatch(list) { state ->
+            showBatchLine(state.message, if (!state.running) 6000L else null)
+            if (!state.running) {
+                val cur = service?.playbackEngine()?.currentTrack
+                if (cur != null && contentMode == ContentMode.LYRICS) {
+                    val cached = lyricsManager.cached(cur)
+                    if (cached != null && cached.status == LyricsManager.Status.READY) {
+                        lyricsForUri = cur.uri.toString()
+                        renderLyrics(cached)
+                    }
+                }
+            }
+        }
+        if (!started && !lyricsManager.batchState.running) {
+            showBatchLine(lyricsManager.batchState.message, 4000L)
+        }
+    }
+
+    private fun toggleBatchCovers() {
+        val list = tracks
+        val started = coverManager.toggleBatch(list) { state ->
+            showBatchLine(state.message, if (!state.running) 6000L else null)
+            if (!state.running) {
+                service?.refreshArtworkForCurrent()
+                val cur = service?.playbackEngine()?.currentTrack
+                if (cur != null) {
+                    coverManager.load(cur, force = true) { t, bmp ->
+                        if (currentTrackKey == t.uri.toString()) showCover(bmp)
+                    }
+                }
+            }
+        }
+        if (!started && !coverManager.batchState.running) {
+            showBatchLine(coverManager.batchState.message, 4000L)
+        }
+    }
+
+    // ================= Adaptadores =================
+
+    private inner class TrackAdapter : BaseAdapter() {
+        var items: List<Track> = emptyList()
+
+        override fun getCount(): Int = items.size
+        override fun getItem(position: Int): Any = items[position]
+        override fun getItemId(position: Int): Long = items[position].id
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val view = convertView ?: LayoutInflater.from(this@MainActivity)
+                .inflate(R.layout.item_track, parent, false)
+            val tr = items[position]
+            val eng = service?.playbackEngine()
+            val isCurrent = eng?.currentTrack?.uri == tr.uri
+            view.setBackgroundColor(if (isCurrent) 0xFF20080C.toInt() else Color.TRANSPARENT)
+            val prefix = view.findViewById<TextView>(R.id.tv_track_prefix)
+            val title = view.findViewById<TextView>(R.id.tv_track_title)
+            val dur = view.findViewById<TextView>(R.id.tv_track_duration)
+            prefix.text = if (isCurrent) "▸" else " "
+            prefix.setTextColor(0xFFEB2337.toInt())
+            val artist = tr.artist.trim()
+            title.text = if (artist.isEmpty()) tr.title else "${tr.title} - $artist"
+            title.setTextColor(if (isCurrent) 0xFFEB2337.toInt() else 0xFFEEEEEE.toInt())
+            title.setTypeface(Typeface.MONOSPACE, if (isCurrent) Typeface.BOLD else Typeface.NORMAL)
+            dur.text = fmtTime(tr.durationMs)
+            dur.setTextColor(0xFF888888.toInt())
+            return view
+        }
+    }
+
+    private inner class UpcomingAdapter : BaseAdapter() {
+        var items: List<PlaybackEngine.UpcomingItem> = emptyList()
+
+        override fun getCount(): Int = items.size
+        override fun getItem(position: Int): Any = items[position]
+        override fun getItemId(position: Int): Long = items[position].queueIndex.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val view = convertView ?: LayoutInflater.from(this@MainActivity)
+                .inflate(R.layout.item_upcoming, parent, false)
+            val item = items[position]
+            val tr = item.track
+            view.setBackgroundColor(Color.TRANSPARENT)
+            val label = view.findViewById<TextView>(R.id.tv_upcoming_label)
+            val title = view.findViewById<TextView>(R.id.tv_upcoming_title)
+            val dur = view.findViewById<TextView>(R.id.tv_upcoming_duration)
+            label.text = "[${item.label}]"
+            label.setTextColor(
+                when (item.label) {
+                    "LOOP" -> 0xFFEB2337.toInt()
+                    "RND" -> 0xFF8C1623.toInt()
+                    else -> 0xFF888888.toInt()
+                }
+            )
+            label.setTypeface(Typeface.MONOSPACE, if (item.label == "LOOP") Typeface.BOLD else Typeface.NORMAL)
+            val artist = tr.artist.trim()
+            title.text = if (artist.isEmpty()) tr.title else "${tr.title} - $artist"
+            title.setTextColor(0xFFEEEEEE.toInt())
+            title.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
+            dur.text = fmtTime(tr.durationMs)
+            dur.setTextColor(0xFF888888.toInt())
+            return view
+        }
     }
 
     private fun fmtTime(ms: Long): String {
-        val totalSec = ms / 1000
-        return "%d:%02d".format(totalSec / 60, totalSec % 60)
+        val totalSec = (ms.coerceAtLeast(0L)) / 1000L
+        return "%02d:%02d".format(totalSec / 60, totalSec % 60)
     }
 
-    // ================= Fase 2: TIDAL (cliente nativo) =================
+    // ================= TIDAL (cliente nativo + descargas) =================
 
     private fun tidalAuthMgr(): TidalAuthManager =
         tidalAuth ?: TidalAuthManager(this).also { tidalAuth = it }
@@ -597,11 +1356,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Login PKCE (S256): abre login.tidal.com/authorize en el navegador y
-     * pide pegar la URL de redirección con ?code=… (mismo flujo práctico que
-     * tiddl, sin depender de un redirect_uri registrado para esta app).
-     */
     private fun startTidalLogin(clientId: String) {
         val pending = tidalAuthMgr().beginPkceLogin(clientId)
         pendingTidalLogin = pending
@@ -612,6 +1366,7 @@ class MainActivity : AppCompatActivity() {
         }
         val input = EditText(this).apply {
             hint = "URL con ?code=…"
+            typeface = Typeface.MONOSPACE
             setTextColor(0xFFFFFFFF.toInt())
             setHintTextColor(0xFF888888.toInt())
         }
@@ -631,11 +1386,9 @@ class MainActivity : AppCompatActivity() {
                     val outcome = tidalAuthMgr().completePkceLogin(p, text, clientId)
                     runOnUiThread {
                         if (outcome.ok && outcome.session != null) {
-                            // El toast solo se emite tras verificar el roundtrip
-                            // save→load de la sesión cifrada (Keystore AES-GCM).
                             Toast.makeText(this, "Sesión TIDAL OK", Toast.LENGTH_SHORT).show()
-                            tvTidalProgress?.text = "" // limpiar el error rojo
-                            updateTidalSession()       // encabezado "Sesión: ✓ …"
+                            tvTidalProgress?.text = ""
+                            updateTidalSession()
                         } else {
                             val reason = outcome.error ?: "error desconocido"
                             tvTidalProgress?.text = "Login fallido: $reason"
@@ -652,7 +1405,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun doTidalSearch(query: String) {
         if (query.isEmpty()) return
-        // Buscar/Descargar siempre leen la sesión viva desde TidalAuthManager.
         val session = tidalAuthMgr().validSession()
         if (session == null) {
             val authErr = tidalAuthMgr().lastSessionError
@@ -660,9 +1412,6 @@ class MainActivity : AppCompatActivity() {
                 (if (authErr != null) " Motivo: $authErr" else " Haz Login PKCE o importa auth.json.")
             return
         }
-        // Prioridad: URL de track (tidal.com/(browse/)track/{id}[/u]) →
-        // UUID/URL de playlist → búsqueda por texto. Los números sueltos NO
-        // se tratan como ID (búsquedas tipo "1999" siguen funcionando).
         val trackId = TidalParsers.extractTrackId(query)
         val playlistUuid = if (trackId == null) TidalParsers.extractPlaylistUuid(query) else null
         tvTidalProgress?.text = when {
@@ -698,8 +1447,6 @@ class MainActivity : AppCompatActivity() {
         val api = tidalApiMgr()
         container.removeAllViews()
         if (results.isEmpty()) {
-            // El cliente trae el diagnóstico real (HTTP, totalNumberOfItems,
-            // items vistos, descartadas, claves del primer elemento, …).
             val base = sourceLabel?.let { "$it sin pistas" } ?: "Sin resultados"
             tvTidalProgress?.text = "$base. ${api.lastError ?: ""}"
             return
@@ -712,13 +1459,13 @@ class MainActivity : AppCompatActivity() {
         }
         tvTidalProgress?.text = "$label — toca ⬇ para descargar"
 
-        // Opción de lote solo con más de una (para pista única basta el ⬇).
         if (results.size > 1) {
             val batchBtn = Button(this).apply {
                 text = "⬇ Descargar todas (saltando existentes)"
                 textSize = 12f
-                setTextColor(0xFFE50914.toInt())
-                setBackgroundColor(0xFF141414.toInt())
+                typeface = Typeface.MONOSPACE
+                setTextColor(0xFFEB2337.toInt())
+                setBackgroundColor(0xFF20080C.toInt())
                 setOnClickListener { downloadTidalBatch(results, currentTidalQuality()) }
             }
             container.addView(batchBtn)
@@ -728,11 +1475,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Descarga en lote secuencial: salta pistas ya existentes en la biblioteca
-     * (título+artista), muestra el progreso por pista y la calidad REAL que
-     * devuelve la API en cada una (sin degradar silenciosamente).
-     */
     private fun downloadTidalBatch(
         results: List<TidalApiClient.SearchResult>,
         quality: String
@@ -771,7 +1513,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (res.success) {
                     ok++
-                    // res.realQuality = calidad/códec/bitDepth/sampleRate REALES de la API.
                     sb.append("$tag ✓ ${res.fileName ?: r.title} (${res.realQuality})\n")
                 } else {
                     failed++
@@ -804,6 +1545,7 @@ class MainActivity : AppCompatActivity() {
             text = "${r.title} — ${r.artist}$dur\n${r.album}"
             setTextColor(0xFFEEEEEE.toInt())
             setTextSize(12f)
+            typeface = Typeface.MONOSPACE
             layoutParams = LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
             )
@@ -811,8 +1553,9 @@ class MainActivity : AppCompatActivity() {
         val btn = Button(this).apply {
             text = "⬇"
             textSize = 12f
-            setTextColor(0xFFE50914.toInt())
-            setBackgroundColor(0xFF141414.toInt())
+            typeface = Typeface.MONOSPACE
+            setTextColor(0xFFEB2337.toInt())
+            setBackgroundColor(0xFF20080C.toInt())
             setOnClickListener { downloadTidalTrack(r, currentTidalQuality()) }
         }
         row.addView(info)
@@ -850,9 +1593,7 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    /** Refresco automático de la biblioteca al terminar una descarga. */
     private fun refreshLibraryAfterDownload() {
-        // MediaStore tarda un momento tras IS_PENDING=0: escaneo inmediato + reintento.
         scanLibrary()
         val saf = prefs.getString("saf_tree_uri", null)
         mainHandler.postDelayed({

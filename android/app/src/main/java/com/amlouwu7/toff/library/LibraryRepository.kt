@@ -8,6 +8,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
+import com.amlouwu7.toff.metadata.MetadataResolver
 
 /**
  * Biblioteca local SIN root (Fase 1).
@@ -131,18 +132,20 @@ class LibraryRepository(private val context: Context) {
                         val uri = ContentUris.withAppendedId(
                             MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id
                         )
-                        out.add(
-                            Track(
-                                id = id,
-                                uri = uri,
-                                title = safeString(c, titleCol),
-                                artist = safeString(c, artistCol),
-                                album = safeString(c, albumCol),
-                                durationMs = durationMs,
-                                displayName = safeString(c, nameCol).ifBlank { "track-$id" },
-                                sizeBytes = safeLong(c, sizeCol)
-                            )
+                        val raw = Track(
+                            id = id,
+                            uri = uri,
+                            title = MetadataResolver.cleanTag(safeString(c, titleCol)),
+                            artist = MetadataResolver.cleanTag(safeString(c, artistCol)),
+                            album = MetadataResolver.cleanTag(safeString(c, albumCol)),
+                            durationMs = durationMs,
+                            displayName = safeString(c, nameCol).ifBlank { "track-$id" },
+                            sizeBytes = safeLong(c, sizeCol),
+                            filePath = path
                         )
+                        // Completa <unknown>/vacíos con TITLE/ARTIST/ALBUM reales
+                        // (MediaMetadataRetriever + Vorbis comments FLAC).
+                        out.add(MetadataResolver.resolve(context, raw))
                     } catch (row: Throwable) {
                         // Una fila mala nunca debe vaciar el escaneo completo.
                         rowErrors++
@@ -224,18 +227,17 @@ class LibraryRepository(private val context: Context) {
                         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                         val name = safeString(c, nameCol).ifBlank { docId }
                         val size = safeLong(c, sizeCol)
-                        out.add(
-                            Track(
-                                id = docId.hashCode().toLong(),
-                                uri = docUri,
-                                title = name.substringBeforeLast('.', name),
-                                artist = "",
-                                album = "",
-                                durationMs = 0L,
-                                displayName = name,
-                                sizeBytes = size
-                            )
+                        val raw = Track(
+                            id = docId.hashCode().toLong(),
+                            uri = docUri,
+                            title = "",
+                            artist = "",
+                            album = "",
+                            durationMs = 0L,
+                            displayName = name,
+                            sizeBytes = size
                         )
+                        out.add(MetadataResolver.resolve(context, raw))
                     }
                 } catch (row: Throwable) {
                     Log.w(TAG, "fila SAF omitida", row)

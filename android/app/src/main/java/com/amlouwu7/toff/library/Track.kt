@@ -17,7 +17,9 @@ data class Track(
     val album: String,
     val durationMs: Long,
     val displayName: String,
-    val sizeBytes: Long = 0L
+    val sizeBytes: Long = 0L,
+    /** Ruta real si MediaStore la expone (solo para buscar .lrc/cover locales best-effort). */
+    val filePath: String = ""
 ) {
     override fun toString(): String =
         if (artist.isBlank()) title else "$title — $artist"

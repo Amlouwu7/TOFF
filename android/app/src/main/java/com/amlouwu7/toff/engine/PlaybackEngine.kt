@@ -19,6 +19,7 @@ import com.amlouwu7.toff.library.Track
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 
 /**
  * Motor de reproducción nativo (Fase 1, sin root): gestiona la cola, el
@@ -61,10 +62,20 @@ class PlaybackEngine(private val context: Context) {
 
     enum class State { IDLE, PLAYING, PAUSED, STOPPED }
 
+    /** Modo de bucle: OFF, ALL (toda la cola) o ONE (pista actual). */
+    enum class LoopMode { OFF, ALL, ONE }
+
+    /** Entrada de la cola siguiente con la etiqueta que muestra la vista [Sig]. */
+    data class UpcomingItem(val track: Track, val label: String, val queueIndex: Int)
+
     companion object {
         private const val TAG = "ToffEngine"
         private const val CHUNK_BYTES = 32 * 1024
         private const val QUEUE_CAPACITY = 10 // ~1.7 s de PCM a 48 kHz/16-bit/estéreo
+        private const val PREFS = "toff_prefs"
+        private const val KEY_SHUFFLE = "play_shuffle"
+        private const val KEY_LOOP = "play_loop"
+        private const val KEY_DAC_VOLUME = "dac_volume"
     }
 
     // --- Estado público (lo leen UI/servicio desde su hilo) ---
@@ -86,6 +97,21 @@ class PlaybackEngine(private val context: Context) {
         private set
     @Volatile var currentIndex: Int = -1
         private set
+
+    /** Aleatorio real: la cola se recorre en un orden barajado y estable. */
+    @Volatile var shuffleEnabled: Boolean = false
+        private set
+
+    /** Bucle de la cola (OFF / ALL / ONE). */
+    @Volatile var loopMode: LoopMode = LoopMode.OFF
+        private set
+
+    /** Volumen por hardware del DAC (0..100; 100 = 0 dB, bit-perfect). */
+    @Volatile var hardwareVolumePercent: Int = 100
+        private set
+
+    private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val shuffleOrder = ArrayList<Int>()
 
     // --- Sesión activa (la publica ToffWriter; ToffDecoder la consume) ---
 
@@ -126,6 +152,16 @@ class PlaybackEngine(private val context: Context) {
     private var focusRequest: AudioFocusRequest? = null
     private var consecutiveErrors = 0
 
+    init {
+        shuffleEnabled = prefs.getBoolean(KEY_SHUFFLE, false)
+        loopMode = try {
+            LoopMode.valueOf(prefs.getString(KEY_LOOP, LoopMode.OFF.name) ?: LoopMode.OFF.name)
+        } catch (_: Throwable) {
+            LoopMode.OFF
+        }
+        hardwareVolumePercent = prefs.getInt(KEY_DAC_VOLUME, 100).coerceIn(0, 100)
+    }
+
     // --- API pública (hilo principal) ---
 
     fun addListener(l: Listener) {
@@ -140,12 +176,91 @@ class PlaybackEngine(private val context: Context) {
         synchronized(tracks) {
             tracks.clear()
             tracks.addAll(list)
+            if (tracks.isEmpty()) {
+                targetIndex = -1
+                currentIndex = -1
+            } else if (targetIndex >= tracks.size) {
+                targetIndex = tracks.size - 1
+                currentIndex = targetIndex
+            }
+            rebuildShuffleOrderLocked(targetIndex)
         }
     }
 
     fun queueSize(): Int = synchronized(tracks) { tracks.size }
 
+    fun queueSnapshot(): List<Track> = synchronized(tracks) { ArrayList(tracks) }
+
+    fun setShuffleEnabled(enabled: Boolean) {
+        if (shuffleEnabled == enabled) return
+        shuffleEnabled = enabled
+        synchronized(tracks) { rebuildShuffleOrderLocked(targetIndex) }
+        prefs.edit().putBoolean(KEY_SHUFFLE, enabled).apply()
+        notifyStateChanged()
+    }
+
+    fun toggleShuffle() = setShuffleEnabled(!shuffleEnabled)
+
+    fun setLoopMode(mode: LoopMode) {
+        if (loopMode == mode) return
+        loopMode = mode
+        prefs.edit().putString(KEY_LOOP, mode.name).apply()
+        notifyStateChanged()
+    }
+
+    /** Cicla OFF -> ALL -> ONE -> OFF para el botón [Lop]. */
+    fun cycleLoopMode() {
+        val next = when (loopMode) {
+            LoopMode.OFF -> LoopMode.ALL
+            LoopMode.ALL -> LoopMode.ONE
+            LoopMode.ONE -> LoopMode.OFF
+        }
+        setLoopMode(next)
+    }
+
+    /** Volumen hardware del DAC en pasos de 5% (0..100). 100 = 0 dB. */
+    fun setHardwareVolume(percent: Int) {
+        val v = percent.coerceIn(0, 100)
+        hardwareVolumePercent = v
+        prefs.edit().putInt(KEY_DAC_VOLUME, v).apply()
+        val be = activeBackend
+        if (be is UsbDirectBackend) {
+            try {
+                be.setVolume(v)
+            } catch (_: Throwable) {
+            }
+        }
+        notifyStateChanged()
+    }
+
+    fun adjustHardwareVolume(delta: Int) = setHardwareVolume(hardwareVolumePercent + delta)
+
+    /** Salto directo (toque en biblioteca/cola). Reancla el orden aleatorio si aplica. */
     fun playAt(index: Int) {
+        val size = queueSize()
+        if (index < 0 || index >= size) return
+        synchronized(tracks) {
+            if (shuffleEnabled) rebuildShuffleOrderLocked(index)
+        }
+        startAt(index)
+    }
+
+    /** Arranca desde el primer elemento de la cola (aleatorio si está activo). */
+    fun playFirst() {
+        val size = queueSize()
+        if (size == 0) return
+        val first = synchronized(tracks) {
+            if (!shuffleEnabled) {
+                0
+            } else {
+                if (shuffleOrder.size != size) rebuildShuffleOrderLocked(targetIndex)
+                shuffleOrder.firstOrNull() ?: 0
+            }
+        }
+        startAt(first)
+    }
+
+    private fun startAt(index: Int) {
         val size = queueSize()
         if (index < 0 || index >= size) return
         // epoch++ invalida los chunks PCM de la pista anterior (mismo mecanismo
@@ -164,8 +279,7 @@ class PlaybackEngine(private val context: Context) {
         when (state) {
             State.PLAYING -> state = State.PAUSED
             State.IDLE -> {
-                if (queueSize() == 0) return
-                playAt(0)
+                playFirst()
                 return
             }
             else -> state = State.PLAYING
@@ -174,9 +288,9 @@ class PlaybackEngine(private val context: Context) {
     }
 
     fun next() {
-        val n = targetIndex + 1
-        if (n in 0 until queueSize()) {
-            playAt(n)
+        val n = synchronized(tracks) { nextQueueIndexLocked(auto = false) }
+        if (n != null) {
+            startAt(n)
         } else {
             state = State.STOPPED
             notifyStateChanged()
@@ -189,8 +303,110 @@ class PlaybackEngine(private val context: Context) {
             seekTo(0L)
             return
         }
-        val p = targetIndex - 1
-        if (p in 0 until queueSize()) playAt(p)
+        val p = synchronized(tracks) { previousQueueIndexLocked() }
+        if (p != null) startAt(p)
+    }
+
+    /**
+     * Próximas pistas respetando aleatorio y bucle. Cada entrada lleva la
+     * etiqueta que pinta la vista [Sig] ([RND] en aleatorio, [LOOP] al volver
+     * al principio con bucle, [SIG] en orden normal).
+     */
+    fun getUpcomingQueue(): List<UpcomingItem> = synchronized(tracks) {
+        val size = tracks.size
+        if (size == 0) return@synchronized emptyList()
+        val cur = targetIndex
+        val out = ArrayList<UpcomingItem>()
+        val hasCur = cur in 0 until size
+
+        if (!hasCur) {
+            if (shuffleEnabled) {
+                if (shuffleOrder.size != size) rebuildShuffleOrderLocked(-1)
+                for (qi in shuffleOrder) {
+                    out.add(UpcomingItem(tracks[qi], if (loopMode != LoopMode.OFF) "LOOP" else "RND", qi))
+                }
+            } else {
+                for (i in 0 until size) {
+                    out.add(UpcomingItem(tracks[i], if (loopMode != LoopMode.OFF) "LOOP" else "SIG", i))
+                }
+            }
+            return@synchronized out
+        }
+
+        if (loopMode == LoopMode.ONE) {
+            out.add(UpcomingItem(tracks[cur], "LOOP", cur))
+            return@synchronized out
+        }
+
+        if (shuffleEnabled) {
+            if (shuffleOrder.size != size) rebuildShuffleOrderLocked(cur)
+            val pos = shuffleOrder.indexOf(cur).let { if (it >= 0) it else 0 }
+            for (k in 1 until size) {
+                val qi = shuffleOrder[(pos + k) % size]
+                out.add(UpcomingItem(tracks[qi], "RND", qi))
+            }
+            if (loopMode == LoopMode.ALL) {
+                out.add(UpcomingItem(tracks[cur], "LOOP", cur))
+            }
+            return@synchronized out
+        }
+
+        // Sin aleatorio: primero el resto de la cola y, con bucle, la vuelta
+        // al principio (incluida la pista actual como [LOOP]).
+        for (i in cur + 1 until size) {
+            out.add(UpcomingItem(tracks[i], "SIG", i))
+        }
+        if (loopMode != LoopMode.OFF) {
+            for (i in 0..cur) {
+                out.add(UpcomingItem(tracks[i], "LOOP", i))
+            }
+        }
+        out
+    }
+
+    private fun rebuildShuffleOrderLocked(current: Int) {
+        shuffleOrder.clear()
+        val size = tracks.size
+        if (size == 0) return
+        val rest = ArrayList<Int>(size)
+        for (i in 0 until size) if (i != current) rest.add(i)
+        rest.shuffle(Random(System.nanoTime() xor current.toLong()))
+        if (current in 0 until size) shuffleOrder.add(current)
+        shuffleOrder.addAll(rest)
+    }
+
+    /** Próximo índice de cola; auto=true respeta LOOP ONE. Devuelve null si no hay. */
+    private fun nextQueueIndexLocked(auto: Boolean): Int? {
+        val size = tracks.size
+        if (size == 0) return null
+        val cur = targetIndex
+        if (auto && loopMode == LoopMode.ONE && cur in 0 until size) return cur
+        if (shuffleEnabled) {
+            if (shuffleOrder.size != size) rebuildShuffleOrderLocked(cur)
+            val pos = shuffleOrder.indexOf(cur)
+            if (pos < 0) return shuffleOrder.firstOrNull()
+            if (pos + 1 < shuffleOrder.size) return shuffleOrder[pos + 1]
+            return if (loopMode == LoopMode.ALL || (!auto && loopMode == LoopMode.ONE)) {
+                shuffleOrder.firstOrNull()
+            } else null
+        }
+        if (cur < 0) return 0
+        if (cur + 1 < size) return cur + 1
+        return if (loopMode == LoopMode.ALL || (!auto && loopMode == LoopMode.ONE)) 0 else null
+    }
+
+    private fun previousQueueIndexLocked(): Int? {
+        val size = tracks.size
+        if (size == 0) return null
+        val cur = targetIndex
+        if (shuffleEnabled) {
+            if (shuffleOrder.size != size) rebuildShuffleOrderLocked(cur)
+            val pos = shuffleOrder.indexOf(cur)
+            if (pos > 0) return shuffleOrder[pos - 1]
+            return if (loopMode != LoopMode.OFF) shuffleOrder.lastOrNull() else null
+        }
+        if (cur > 0) return cur - 1
+        return if (loopMode != LoopMode.OFF) size - 1 else null
     }
 
     fun seekTo(ms: Long) {
@@ -477,6 +693,7 @@ class PlaybackEngine(private val context: Context) {
                     val fmt = fn.format
                     if (fmt != null) {
                         usb.sourceBitDepth = fn.sourceFormat?.bitsPerSample ?: fmt.bitsPerSample
+                        usb.volumePercent = hardwareVolumePercent
                         if (usb.open(fmt)) {
                             return Session(sessionEpoch, track, fn, usb, fmt, fn.sourceFormat)
                         }
@@ -533,12 +750,13 @@ class PlaybackEngine(private val context: Context) {
         closeBackendQuietly(session?.backend)
         session = null
         pcmQueue.clear()
-        val n = targetIndex + 1
-        if (n < queueSize()) {
+        val n = synchronized(tracks) { nextQueueIndexLocked(auto = true) }
+        if (n != null && n in 0 until queueSize()) {
             targetIndex = n
             currentIndex = n
             epoch++
-            // state sigue PLAYING: el writer creará la siguiente sesión.
+            // state sigue PLAYING: el writer creará la siguiente sesión
+            // (o la misma pista otra vez en LOOP ONE).
         } else {
             state = State.STOPPED
             notifyStateChanged()

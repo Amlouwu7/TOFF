@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="toff_bg">#000000</color>
+    <color name="toff_bg_sel">#20080C</color>
+    <color name="toff_red">#EB2337</color>
+    <color name="toff_red_dim">#8C1623</color>
+    <color name="toff_white">#FFFFFF</color>
+    <color name="toff_text">#EEEEEE</color>
+    <color name="toff_gray">#888888</color>
+    <color name="toff_track">#2A2A2A</color>
+</resources>

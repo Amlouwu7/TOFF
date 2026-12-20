@@ -20,10 +20,14 @@ class ToffActionReceiver : BroadcastReceiver() {
                 context.stopService(Intent(context, ToffPlaybackService::class.java))
                 return
             }
-            "PREV", "TOGGLE", "NEXT", "PLAY", "PAUSE" -> {
+            "PREV", "TOGGLE", "NEXT", "PLAY", "PAUSE",
+            "VOL_DOWN", "VOL_UP", "VOL_RESET" -> {
                 val action = when (intent.action) {
                     "PREV" -> ToffPlaybackService.ACTION_PREV
                     "NEXT" -> ToffPlaybackService.ACTION_NEXT
+                    "VOL_DOWN" -> ToffPlaybackService.ACTION_VOL_DOWN
+                    "VOL_UP" -> ToffPlaybackService.ACTION_VOL_UP
+                    "VOL_RESET" -> ToffPlaybackService.ACTION_VOL_RESET
                     else -> ToffPlaybackService.ACTION_TOGGLE
                 }
                 try {

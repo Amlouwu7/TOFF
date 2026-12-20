@@ -1,0 +1,381 @@
+package com.amlouwu7.toff.media
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import com.amlouwu7.toff.library.Track
+import com.amlouwu7.toff.metadata.FlacTags
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+
+/**
+ * Letras sincronizadas nativo (equivalente a alpine/toff_ui.py):
+ *
+ * Orden de búsqueda:
+ *  a) archivo .lrc/.txt local junto a la pista (si la ruta es accesible),
+ *  b) caché local en filesDir/lyrics/,
+ *  c) tags Vorbis incrustados en FLAC (LYRICS / UNSYNCEDLYRICS / SYNCEDLYRICS),
+ *  d) descarga en segundo plano desde LRCLIB (/api/get y fallback /api/search).
+ *
+ * El resultado se cachea como .lrc en filesDir/lyrics/ y el parser LRC admite
+ * varias marcas de tiempo por línea y búsqueda de línea activa por positionMs.
+ */
+class LyricsManager(private val context: Context) {
+
+    enum class Status { LOADING, READY, NONE }
+    enum class Mode { SYNCED, PLAIN }
+
+    data class LyricLine(val timeMs: Long, val text: String)
+
+    data class Lyrics(
+        val status: Status,
+        val mode: Mode = Mode.PLAIN,
+        val lines: List<LyricLine> = emptyList(),
+        val source: String = ""
+    )
+
+    data class BatchState(
+        val running: Boolean = false,
+        val cancelRequested: Boolean = false,
+        val done: Int = 0,
+        val total: Int = 0,
+        val ok: Int = 0,
+        val skip: Int = 0,
+        val message: String = ""
+    )
+
+    companion object {
+        private const val USER_AGENT = "TOFF/1.3 (Android)"
+        private val TS_REGEX = Regex("\\[(\\d{1,3}):(\\d{1,2}(?:\\.\\d{1,3})?)\\]")
+        private val META_REGEX = Regex("^\\[[A-Za-z]+:[^\\]]*\\]$")
+
+        fun parseLrc(raw: String): Lyrics {
+            val synced = ArrayList<LyricLine>()
+            val plain = ArrayList<LyricLine>()
+            for ((idx, line) in raw.lineSequence().withIndex()) {
+                val matches = TS_REGEX.findAll(line).toList()
+                if (matches.isNotEmpty()) {
+                    val text = TS_REGEX.replace(line, "").trim().ifEmpty { "♪" }
+                    for (m in matches) {
+                        val min = m.groupValues[1].toLongOrNull() ?: 0L
+                        val sec = m.groupValues[2].toDoubleOrNull() ?: 0.0
+                        synced.add(LyricLine((min * 60_000L) + (sec * 1000.0).toLong(), text))
+                    }
+                } else {
+                    val t = line.trim()
+                    if (t.isNotEmpty() && !META_REGEX.matches(t)) {
+                        plain.add(LyricLine(idx.toLong(), t))
+                    }
+                }
+            }
+            if (synced.isNotEmpty()) {
+                synced.sortBy { it.timeMs }
+                return Lyrics(Status.READY, Mode.SYNCED, synced)
+            }
+            return Lyrics(Status.READY, Mode.PLAIN, plain)
+        }
+
+        /** Índice de la línea activa (última con timeMs <= positionMs + 250 ms). */
+        fun activeIndex(lyrics: Lyrics, positionMs: Long): Int {
+            if (lyrics.mode != Mode.SYNCED || lyrics.lines.isEmpty()) return -1
+            val target = positionMs + 250L
+            var lo = 0
+            var hi = lyrics.lines.size - 1
+            var ans = -1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (lyrics.lines[mid].timeMs <= target) {
+                    ans = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            return ans
+        }
+
+        private fun encode(s: String): String = try {
+            URLEncoder.encode(s, "UTF-8")
+        } catch (_: Throwable) {
+            s
+        }
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ToffLyrics").apply { isDaemon = true }
+    }
+    private val cache = ConcurrentHashMap<String, Lyrics>()
+    private val pending = ConcurrentHashMap<String, CopyOnWriteArrayList<(Track, Lyrics) -> Unit>>()
+    private val lock = Any()
+
+    @Volatile var batchState: BatchState = BatchState()
+        private set
+    private var batchListener: ((BatchState) -> Unit)? = null
+
+    private val lyricsDir: File by lazy {
+        File(context.filesDir, "lyrics").apply { mkdirs() }
+    }
+
+    fun cached(track: Track): Lyrics? = cache[track.uri.toString()]
+    fun cachedByUri(uri: String): Lyrics? = cache[uri]
+
+    fun load(track: Track, force: Boolean = false, callback: (Track, Lyrics) -> Unit) {
+        val key = track.uri.toString()
+        if (!force) {
+            val hit = cache[key]
+            if (hit != null && hit.status != Status.LOADING) {
+                mainHandler.post { callback(track, hit) }
+                return
+            }
+        }
+        val shouldStart: Boolean
+        synchronized(lock) {
+            if (force) cache[key] = Lyrics(Status.LOADING)
+            var list = pending[key]
+            if (list == null) {
+                list = CopyOnWriteArrayList()
+                pending[key] = list
+            }
+            list.add(callback)
+            shouldStart = cache.putIfAbsent(key, Lyrics(Status.LOADING)) == null || force
+        }
+        if (shouldStart) {
+            executor.execute {
+                val lyrics = loadSync(track, allowRemote = true)
+                cache[key] = lyrics
+                val callbacks = pending.remove(key)
+                callbacks?.forEach { cb ->
+                    mainHandler.post { cb(track, lyrics) }
+                }
+            }
+        }
+    }
+
+    /** Descarga en lote para toda la biblioteca; si ya corre, cancela. */
+    fun toggleBatch(tracks: List<Track>, listener: (BatchState) -> Unit): Boolean {
+        if (batchState.running) {
+            batchState = batchState.copy(cancelRequested = true, message = "Cancelando…")
+            publishBatch()
+            return false
+        }
+        val snapshot = ArrayList(tracks)
+        if (snapshot.isEmpty()) {
+            batchState = BatchState(message = "Sin canciones en la biblioteca")
+            mainHandler.post { listener(batchState) }
+            return false
+        }
+        batchListener = listener
+        batchState = BatchState(
+            running = true, total = snapshot.size, message = "Descargando letras: 0/${snapshot.size}"
+        )
+        publishBatch()
+        executor.execute {
+            var ok = 0
+            var skip = 0
+            var done = 0
+            try {
+                for ((idx, tr) in snapshot.withIndex()) {
+                    if (batchState.cancelRequested) break
+                    if (hasLocalOrEmbedded(tr)) {
+                        skip++
+                    } else {
+                        val key = tr.uri.toString()
+                        val lyr = loadSync(tr, allowRemote = true)
+                        if (lyr.status == Status.READY) {
+                            cache[key] = lyr
+                            ok++
+                        }
+                    }
+                    done = idx + 1
+                    batchState = batchState.copy(
+                        done = done, ok = ok, skip = skip,
+                        message = "Descargando letras: $done/${snapshot.size} ($ok ok)"
+                    )
+                    publishBatch()
+                    try {
+                        Thread.sleep(100)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            } finally {
+                val canceled = batchState.cancelRequested
+                val prefix = if (canceled) "Cancelado" else "Listo"
+                batchState = batchState.copy(
+                    running = false,
+                    cancelRequested = false,
+                    done = done, ok = ok, skip = skip,
+                    message = "$prefix: $ok letras descargadas, $skip ya locales ($done/${snapshot.size})"
+                )
+                publishBatch()
+            }
+        }
+        return true
+    }
+
+    private fun publishBatch() {
+        val state = batchState
+        val cb = batchListener ?: return
+        mainHandler.post { cb(state) }
+    }
+
+    private fun hasLocalOrEmbedded(track: Track): Boolean {
+        if (findLocalFile(track) != null) return true
+        if (findCacheFile(track) != null) return true
+        return embeddedLyrics(track).isNotEmpty()
+    }
+
+    private fun loadSync(track: Track, allowRemote: Boolean): Lyrics {
+        val key = track.uri.toString()
+        // (a) archivo local junto a la pista
+        findLocalFile(track)?.let { f ->
+            try {
+                val lyr = parseLrc(f.readText(Charsets.UTF_8)).copy(source = "archivo local")
+                return lyr
+            } catch (_: Throwable) {
+            }
+        }
+        // (b) caché local
+        findCacheFile(track)?.let { f ->
+            try {
+                return parseLrc(f.readText(Charsets.UTF_8)).copy(source = "caché local")
+            } catch (_: Throwable) {
+            }
+        }
+        // (c) tags Vorbis incrustados en FLAC
+        val emb = embeddedLyrics(track)
+        if (emb.isNotEmpty()) {
+            val lyr = parseLrc(emb).copy(source = "FLAC incrustado")
+            writeCache(key, emb)
+            return lyr
+        }
+        // (d) LRCLIB en segundo plano
+        if (allowRemote) {
+            val raw = fetchLrclib(track)
+            if (raw.isNotEmpty()) {
+                writeCache(key, raw)
+                return parseLrc(raw).copy(source = "LRCLIB")
+            }
+        }
+        return Lyrics(Status.NONE)
+    }
+
+    private fun embeddedLyrics(track: Track): String {
+        return try {
+            val info = FlacTags.read(context, track.uri) ?: return ""
+            info.comment("LYRICS", "UNSYNCEDLYRICS", "SYNCEDLYRICS")
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun findLocalFile(track: Track): File? {
+        val path = track.filePath
+        if (path.isBlank()) return null
+        return try {
+            val f = File(path)
+            val base = f.parentFile?.resolve(f.nameWithoutExtension) ?: return null
+            listOf(File(base.path + ".lrc"), File(base.path + ".txt")).firstOrNull {
+                it.isFile && it.canRead()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun findCacheFile(track: Track): File? {
+        val key = cacheKey(track)
+        return listOf(File(lyricsDir, "$key.lrc"), File(lyricsDir, "$key.txt"))
+            .firstOrNull { it.isFile && it.canRead() }
+    }
+
+    private fun writeCache(key: String, raw: String) {
+        try {
+            lyricsDir.mkdirs()
+            val tmp = File(lyricsDir, "$key.lrc.tmp")
+            tmp.writeText(raw, Charsets.UTF_8)
+            val dst = File(lyricsDir, "$key.lrc")
+            if (!tmp.renameTo(dst)) {
+                dst.writeText(raw, Charsets.UTF_8)
+                tmp.delete()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun cacheKey(track: Track): String =
+        Integer.toHexString(track.uri.toString().hashCode())
+
+    private fun fetchLrclib(track: Track): String {
+        val title = track.title.trim()
+        val artist = track.artist.trim()
+        if (title.isEmpty() || artist.isEmpty()) return ""
+        val dur = (track.durationMs / 1000L).coerceAtLeast(0L)
+        // 1) /api/get con metadatos exactos
+        try {
+            val q = buildString {
+                append("artist_name=").append(encode(artist))
+                append("&track_name=").append(encode(title))
+                if (track.album.isNotBlank()) append("&album_name=").append(encode(track.album.trim()))
+                if (dur > 0L) append("&duration=").append(dur)
+            }
+            val data = httpGetJson("https://lrclib.net/api/get?$q") as? JSONObject
+            val raw = (data?.optString("syncedLyrics").orEmpty().ifBlank {
+                data?.optString("plainLyrics").orEmpty()
+            }).trim()
+            if (raw.isNotEmpty()) return raw
+        } catch (_: Throwable) {
+        }
+        // 2) /api/search (fallback)
+        try {
+            val q2 = "artist_name=" + encode(artist) + "&track_name=" + encode(title)
+            val arr = httpGetJson("https://lrclib.net/api/search?$q2") as? JSONArray ?: return ""
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val raw = (item.optString("syncedLyrics").ifBlank {
+                    item.optString("plainLyrics")
+                }).trim()
+                if (raw.isNotEmpty()) return raw
+            }
+        } catch (_: Throwable) {
+        }
+        return ""
+    }
+
+    private fun httpGetJson(url: String): Any? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val trimmed = body.trim()
+            when {
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("{") -> JSONObject(trimmed)
+                else -> null
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+}
