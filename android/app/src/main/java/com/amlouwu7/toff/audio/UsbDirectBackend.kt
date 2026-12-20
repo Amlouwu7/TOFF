@@ -350,14 +350,21 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
      */
     override fun write(pcm: ByteArray, size: Int): Boolean {
         val h = handle
-        if (h == 0L) return false
+        if (h == 0L) {
+            lastError = "USB Direct sin handle (motor cerrado)"
+            lastOpenError = lastError
+            lastOpenEvent = "write falló: $lastError"
+            return false
+        }
         if (size <= 0) return true
         var off = 0
         var idleSpins = 0
         while (off < size) {
+            var exception: String? = null
             val w = try {
                 nativeWrite(h, pcm, off, size - off)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                exception = "${t.javaClass.simpleName}: ${t.message}"
                 -1
             }
             if (w > 0) {
@@ -366,7 +373,11 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                 continue
             }
             if (w < 0) {
-                lastError = "nativeWrite err=$w (motor parado)"
+                lastError = when {
+                    exception != null -> "nativeWrite excepción ($exception)"
+                    w == -12 -> "nativeWrite err=-12 (sin memoria)"
+                    else -> "nativeWrite err=$w (motor parado)"
+                }
                 lastOpenError = lastError
                 lastOpenEvent = "write falló: $lastError"
                 return false
@@ -382,6 +393,10 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
             try {
                 Thread.sleep(1)
             } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                lastError = "write interrumpido (hilo detenido)"
+                lastOpenError = lastError
+                lastOpenEvent = "write falló: $lastError"
                 return false
             }
         }

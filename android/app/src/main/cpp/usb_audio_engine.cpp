@@ -270,14 +270,14 @@ static int set_sample_rate(Engine *e, int rate) {
     buf[0] = (uint8_t)(rate & 0xFF);
     buf[1] = (uint8_t)((rate >> 8) & 0xFF);
     buf[2] = (uint8_t)((rate >> 16) & 0xFF);
+    int acIface = e->audioControlIface >= 0 ? e->audioControlIface : e->ifaceNumber;
     if (e->isUac2) {
         /* UAC2: Clock Source de la interfaz AudioControl, 4 bytes LE.
          * wValue = (CS_SAM_FREQ << 8) | ChannelNumber(0);
          * wIndex = (clockSourceId << 8) | audioControlIface. */
         buf[3] = (uint8_t)((rate >> 24) & 0xFF);
         wValue = (CT_AUDIO << 8) | 0;
-        int iface = e->audioControlIface >= 0 ? e->audioControlIface : e->ifaceNumber;
-        wIndex = ((e->clockSourceId & 0xFF) << 8) | (iface & 0xFF);
+        wIndex = ((e->clockSourceId & 0xFF) << 8) | (acIface & 0xFF);
         dataLen = 4;
         rtSet = RT_CLASS_IFACE_OUT; /* 0x21 */
         rtGet = RT_CLASS_IFACE_IN;  /* 0xA1 */
@@ -293,9 +293,14 @@ static int set_sample_rate(Engine *e, int rate) {
     }
     int r = ctrl_transfer(e, rtSet, REQ_SET_CUR, wValue, wIndex, buf, dataLen);
     if (r < 0) {
-        e->errSetRate = errno;
-        LOGW("set_sample_rate(%d) SET_CUR falló errno=%d (%s) [rt=0x%02x wValue=0x%04x wIndex=0x%04x]",
-             rate, errno, strerror(errno), rtSet, wValue, wIndex);
+        int err = errno;
+        e->errSetRate = err;
+        LOGW("set_sample_rate(%d) SET_CUR falló errno=%d (%s) [UAC%d cs=%d acIface=%d "
+             "rt=0x%02x wValue=0x%04x wIndex=0x%04x]%s",
+             rate, err, strerror(err), e->isUac2 ? 2 : 1, e->clockSourceId, acIface,
+             rtSet, wValue, wIndex,
+             (e->isUac2 && err == EPIPE)
+                 ? " — EPIPE en UAC2: revisa CLOCK_SELECTOR/Clock Source" : "");
         return -1;
     }
     e->errSetRate = 0;
@@ -312,8 +317,8 @@ static int set_sample_rate(Engine *e, int rate) {
             : (int)(rb[0] | (rb[1] << 8) | (rb[2] << 16));
     }
     atomic_store(&e->clockRateReported, rate);
-    LOGI("set_sample_rate(%d) OK (UAC%d cs=%d rt=0x%02x wValue=0x%04x wIndex=0x%04x GET_CUR r=%d hz=%d errnoGet=%d)",
-         rate, e->isUac2 ? 2 : 1, e->clockSourceId, rtSet, wValue, wIndex, gr, e->getRateHz, e->errGetRate);
+    LOGI("set_sample_rate(%d) OK (UAC%d cs=%d acIface=%d rt=0x%02x wValue=0x%04x wIndex=0x%04x GET_CUR r=%d hz=%d errnoGet=%d)",
+         rate, e->isUac2 ? 2 : 1, e->clockSourceId, acIface, rtSet, wValue, wIndex, gr, e->getRateHz, e->errGetRate);
     return 0;
 }
 
@@ -708,7 +713,10 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     e->epOut = alt.epOutAddress;
     e->epInFeedback = alt.epInFeedbackAddress;
     e->maxPacketSize = alt.epOutMaxPacket;
-    /* bmAttributes: bits0-1 tipo transferencia (01=iso), bit2 = sync (0=async). */
+    /* bmAttributes: bits0-1 tipo transferencia (01=iso), bits2-3 sync:
+     * 01=async (0x05: el DAC marca el ritmo y expone EP IN de feedback,
+     * fb>0). El envío OUT es igual de válido en async/sync/adapt: se paces
+     * por framesPerUrbExact y no se depende de leer el feedback para escribir. */
     e->isAsync = ((alt.epOutAttr >> 2) & 0x03) == 0x01;
 
     /* Formato on-wire (bytes/muestra) lo dicta bSubslotSize (UAC2) o, en su
@@ -831,9 +839,11 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeWrite(
     JNIEnv *env, jobject thiz, jlong handle, jbyteArray pcm, jint offset, jint length) {
     (void)thiz;
     Engine *e = (Engine *)(intptr_t)handle;
+    /* Válido también para dispositivos async (attr=0x05, fb=1): el hilo iso
+     * drena el ring con la cadencia nominal independientemente del feedback. */
     if (!e || !atomic_load(&e->running)) return -1;
+    if (offset < 0 || length <= 0 || (length & 3) != 0) return -1;
     int samples = length / 4; /* int32 LE */
-    if (samples <= 0) return 0;
     jbyte *src = env->GetByteArrayElements(pcm, NULL);
     if (!src) return -1;
     int32_t *tmp = (int32_t *)malloc((size_t)samples * sizeof(int32_t));

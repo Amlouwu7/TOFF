@@ -189,7 +189,7 @@
                 android:ellipsize="end"
                 android:fontFamily="monospace"
                 android:singleLine="true"
-                android:text="FreeDSP Bit-Perfect"
+                android:text="Sin DAC USB"
                 android:textColor="#EB2337"
                 android:textSize="10sp" />
 
@@ -270,174 +270,233 @@
             android:textSize="10sp" />
     </LinearLayout>
 
-    <!-- Botones estilo terminal con corchetes -->
-    <HorizontalScrollView
+    <!-- Botones estilo terminal con corchetes (10 en una fila, sin scroll) -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="38dp"
         android:background="#000000"
-        android:fillViewport="false"
-        android:scrollbars="none">
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="match_parent"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingStart="6dp"
-            android:paddingEnd="6dp">
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="4dp"
+        android:paddingEnd="4dp">
 
             <TextView
                 android:id="@+id/btn_prev"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:clickable="true"
                 android:focusable="true"
                 android:fontFamily="monospace"
-                android:paddingStart="5dp"
+                android:gravity="center"
+                android:includeFontPadding="false"
                 android:paddingTop="4dp"
-                android:paddingEnd="5dp"
                 android:paddingBottom="4dp"
+                android:singleLine="true"
                 android:text="[⏮]"
                 android:textColor="#EEEEEE"
-                android:textSize="12sp" />
+                android:textSize="10sp" />
 
             <TextView
                 android:id="@+id/btn_play"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:clickable="true"
                 android:focusable="true"
                 android:fontFamily="monospace"
-                android:paddingStart="5dp"
+                android:gravity="center"
+                android:includeFontPadding="false"
                 android:paddingTop="4dp"
-                android:paddingEnd="5dp"
                 android:paddingBottom="4dp"
+                android:singleLine="true"
                 android:text="[⏯]"
                 android:textColor="#EB2337"
-                android:textSize="12sp"
+                android:textSize="10sp"
                 android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/btn_next"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:clickable="true"
                 android:focusable="true"
                 android:fontFamily="monospace"
-                android:paddingStart="5dp"
+                android:gravity="center"
+                android:includeFontPadding="false"
                 android:paddingTop="4dp"
-                android:paddingEnd="5dp"
                 android:paddingBottom="4dp"
+                android:singleLine="true"
                 android:text="[⏭]"
                 android:textColor="#EEEEEE"
-                android:textSize="12sp" />
+                android:textSize="10sp" />
 
             <TextView
                 android:id="@+id/btn_vol_down"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:clickable="true"
                 android:focusable="true"
                 android:fontFamily="monospace"
-                android:paddingStart="5dp"
+                android:gravity="center"
+                android:includeFontPadding="false"
                 android:paddingTop="4dp"
-                android:paddingEnd="5dp"
                 android:paddingBottom="4dp"
+                android:singleLine="true"
                 android:text="[V-]"
                 android:textColor="#EEEEEE"
-                android:textSize="12sp" />
+                android:textSize="10sp" />
 
             <TextView
                 android:id="@+id/btn_vol_up"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:clickable="true"
                 android:focusable="true"
                 android:fontFamily="monospace"
-                android:paddingStart="5dp"
+                android:gravity="center"
+                android:includeFontPadding="false"
                 android:paddingTop="4dp"
-                android:paddingEnd="5dp"
                 android:paddingBottom="4dp"
+                android:singleLine="true"
                 android:text="[V+]"
                 android:textColor="#EEEEEE"
-                android:textSize="12sp" />
+                android:textSize="10sp" />
 
             <TextView
                 android:id="@+id/btn_shuffle"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:clickable="true"
                 android:focusable="true"
                 android:fontFamily="monospace"
-                android:paddingStart="5dp"
+                android:gravity="center"
+                android:includeFontPadding="false"
                 android:paddingTop="4dp"
-                android:paddingEnd="5dp"
                 android:paddingBottom="4dp"
+                android:singleLine="true"
                 android:text="[Rnd]"
                 android:textColor="#EEEEEE"
-                android:textSize="12sp" />
+                android:textSize="10sp" />
 
             <TextView
                 android:id="@+id/btn_loop"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:clickable="true"
                 android:focusable="true"
                 android:fontFamily="monospace"
-                android:paddingStart="5dp"
+                android:gravity="center"
+                android:includeFontPadding="false"
                 android:paddingTop="4dp"
-                android:paddingEnd="5dp"
                 android:paddingBottom="4dp"
+                android:singleLine="true"
                 android:text="[Lop]"
                 android:textColor="#EEEEEE"
-                android:textSize="12sp" />
+                android:textSize="10sp" />
 
             <TextView
                 android:id="@+id/btn_lyrics"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:clickable="true"
                 android:focusable="true"
                 android:fontFamily="monospace"
-                android:paddingStart="5dp"
+                android:gravity="center"
+                android:includeFontPadding="false"
                 android:paddingTop="4dp"
-                android:paddingEnd="5dp"
                 android:paddingBottom="4dp"
+                android:singleLine="true"
                 android:text="[Let]"
                 android:textColor="#EEEEEE"
-                android:textSize="12sp" />
+                android:textSize="10sp" />
 
             <TextView
                 android:id="@+id/btn_upcoming"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:clickable="true"
                 android:focusable="true"
                 android:fontFamily="monospace"
-                android:paddingStart="5dp"
+                android:gravity="center"
+                android:includeFontPadding="false"
                 android:paddingTop="4dp"
-                android:paddingEnd="5dp"
                 android:paddingBottom="4dp"
+                android:singleLine="true"
                 android:text="[Sig]"
                 android:textColor="#EEEEEE"
-                android:textSize="12sp" />
+                android:textSize="10sp" />
 
             <TextView
                 android:id="@+id/btn_search"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:clickable="true"
                 android:focusable="true"
                 android:fontFamily="monospace"
-                android:paddingStart="5dp"
+                android:gravity="center"
+                android:includeFontPadding="false"
                 android:paddingTop="4dp"
-                android:paddingEnd="5dp"
                 android:paddingBottom="4dp"
+                android:singleLine="true"
                 android:text="[/]"
                 android:textColor="#EEEEEE"
-                android:textSize="12sp" />
-        </LinearLayout>
-    </HorizontalScrollView>
+                android:textSize="10sp" />
+    </LinearLayout>
+
+    <!-- Descargas en lote visibles sin abrir el menú ≡ -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#000000"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="8dp"
+        android:paddingTop="1dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="1dp">
+
+        <TextView
+            android:id="@+id/btn_dl_lyrics"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_toggle_active"
+            android:clickable="true"
+            android:focusable="true"
+            android:fontFamily="monospace"
+            android:paddingStart="6dp"
+            android:paddingTop="3dp"
+            android:paddingEnd="6dp"
+            android:paddingBottom="3dp"
+            android:text="[DL:Let]"
+            android:textColor="#EB2337"
+            android:textSize="10sp" />
+
+        <TextView
+            android:id="@+id/btn_dl_covers"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_toggle_active"
+            android:clickable="true"
+            android:focusable="true"
+            android:fontFamily="monospace"
+            android:paddingStart="6dp"
+            android:paddingTop="3dp"
+            android:paddingEnd="6dp"
+            android:paddingBottom="3dp"
+            android:text="[DL:Car]"
+            android:textColor="#EB2337"
+            android:textSize="10sp" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/tv_batch_line"

@@ -6,7 +6,7 @@
  *
  * Subtypes CS_INTERFACE (AC): HEADER=0x01, INPUT_TERMINAL=0x02,
  * OUTPUT_TERMINAL=0x03, MIXER=0x04, SELECTOR=0x05, FEATURE_UNIT=0x06,
- * CLOCK_SOURCE=0x0A.  (AS): AS_GENERAL=0x01, FORMAT_TYPE=0x02.
+ * CLOCK_SOURCE=0x0A, CLOCK_SELECTOR=0x0B.  (AS): AS_GENERAL=0x01, FORMAT_TYPE=0x02.
  *
  * Layouts UAC2 (offsets dentro del descriptor CS_INTERFACE 0x24):
  *  FORMAT_TYPE_I (6B):   d3=bFormatType, d4=bSubslotSize, d5=bBitResolution.
@@ -16,6 +16,7 @@
  *                        d7=bSourceID, d8=bCSourceID.
  *  FEATURE_UNIT:         d3=bUnitID, d4=bSourceID.
  *  CLOCK_SOURCE (8B):    d3=bClockID.
+ *  CLOCK_SELECTOR (8B):  d3=bClockID, d4=bNrInPins, d5=baCSourceID[0].
  *  AS_GENERAL:           d3=bTerminalLink.
  *
  * Layout UAC1 FORMAT_TYPE (frmts10.pdf Tabla 2-1; bLength = 8 + 3*ns):
@@ -26,8 +27,9 @@
  * CLAVE (FreeDSP 35d8:1496 tiene ruta de SALIDA y de MICRÓFONO): el
  * clockSourceId y el featureUnitId se resuelven SIGUIENDO LA RUTA DE SALIDA
  * desde el bTerminalLink del AS OUT: IT(bTerminalLink).bCSourceID = clock;
- * FU con bSourceID == bTerminalLink = feature unit. NO se toma "el último
- * CS/FU" (sería el del micrófono: CS10/FU5).
+ * si apunta a un CLOCK_SELECTOR (0x0B) se sigue su baCSourceID[0] hasta un
+ * CLOCK_SOURCE (0x0A). FU con bSourceID == bTerminalLink = feature unit.
+ * NO se toma "el último CS/FU" (sería el del micrófono: CS10/FU5).
  */
 
 #define TOFF_MAX_ENTITIES 24
@@ -38,9 +40,28 @@ struct AcEnt {
     int sub;       /* CS_INTERFACE subtype */
     int id;        /* bTerminalID / bUnitID / bClockID */
     int sourceId;  /* bSourceID (OT, FU) */
-    int cSourceId; /* bCSourceID (IT, OT) */
+    int cSourceId; /* bCSourceID (IT, OT) / baCSourceID[0] (CLOCK_SELECTOR) */
     int wTermType; /* wTerminalType (IT, OT) */
 };
+
+/* Si `clockId` identifica un CLOCK_SELECTOR (0x0B), sigue su primer
+ * baCSourceID en cadena hasta llegar a un CLOCK_SOURCE (0x0A). Tope de 4
+ * saltos para no quedarse en un ciclo si el descriptor está corrupto. */
+static int resolve_clock_chain(const AcEnt *ents, int nEnts, int clockId) {
+    int cur = clockId;
+    for (int hop = 0; hop < 4; hop++) {
+        int next = 0;
+        for (int i = 0; i < nEnts; i++) {
+            if (ents[i].id == cur && ents[i].sub == 0x0B) {
+                next = ents[i].cSourceId;
+                break;
+            }
+        }
+        if (next == 0 || next == cur) break;
+        cur = next;
+    }
+    return cur;
+}
 } /* namespace */
 
 void toff_parse_uac(const uint8_t *data, int len, ToffUsbAudioInfo *info) {
@@ -115,6 +136,9 @@ void toff_parse_uac(const uint8_t *data, int len, ToffUsbAudioInfo *info) {
                             if (bLen >= 9) E->cSourceId = d[8];
                         } else if (sub == 0x06 && bLen >= 5) { /* FEATURE_UNIT */
                             E->sourceId = d[4];
+                        } else if (sub == 0x0B && bLen >= 6) { /* CLOCK_SELECTOR */
+                            E->id = d[3];
+                            E->cSourceId = d[5]; /* primer baCSourceID */
                         }
                         /* CLOCK_SOURCE (0x0A): id ya capturado en E->id=d[3] */
                     }
@@ -213,7 +237,7 @@ void toff_parse_uac(const uint8_t *data, int len, ToffUsbAudioInfo *info) {
     if (tl >= 0) {
         for (int i = 0; i < nEnts; i++) {
             if (ents[i].sub == 0x02 && ents[i].id == tl && ents[i].cSourceId != 0) {
-                info->clockSourceId = ents[i].cSourceId;
+                info->clockSourceId = resolve_clock_chain(ents, nEnts, ents[i].cSourceId);
                 break;
             }
         }
@@ -222,7 +246,7 @@ void toff_parse_uac(const uint8_t *data, int len, ToffUsbAudioInfo *info) {
         for (int i = 0; i < nEnts; i++) {
             if (ents[i].sub == 0x03 && ents[i].cSourceId != 0 &&
                 (ents[i].wTermType & 0xFFF0) != 0x0100) { /* no USB streaming */
-                info->clockSourceId = ents[i].cSourceId;
+                info->clockSourceId = resolve_clock_chain(ents, nEnts, ents[i].cSourceId);
                 break;
             }
         }

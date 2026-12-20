@@ -419,6 +419,50 @@ static void test_short_iface_descriptor_ignored() {
     check("Truncado: invalid", info.valid == 0);
 }
 
+/* ---- FIIO QX13 (2972:0128): UAC2 con CLOCK_SELECTOR (0x0B).
+ * Descriptor real: CLOCK_SOURCE id=41 (0x29), CLOCK_SELECTOR id=40 (0x28,
+ * bNrInPins=1, baCSourceID[0]=41) e INPUT_TERMINAL id=2 con bCSourceID=40.
+ * toff_parse_uac debe seguir la cadena selector -> source y devolver 41. ---- */
+static void test_fiio_qx13_clock_selector() {
+    BlobBuilder bb;
+    bb.configHeader(2);
+    bb.app({9, 0x04, 0, 0, 0, 0x01, 0x01, 0x20, 0}); /* iface 0 AC UAC2 */
+    bb.app({9, 0x24, 0x01, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00});
+    /* CLOCK_SOURCE 41 (0x29). */
+    bb.app({8, 0x24, 0x0A, 41, 0x01, 0x07, 0x00, 0x00});
+    /* CLOCK_SELECTOR 40 (0x28): bLength=8, bClockID=40, bNrInPins=1,
+     * baCSourceID[0]=41, iClockSelector=0, bmControls=0. */
+    bb.app({8, 0x24, 0x0B, 40, 1, 41, 0, 0});
+    /* INPUT_TERMINAL 2 (0x02): USB streaming, bCSourceID=40 (selector). */
+    bb.app({17, 0x24, 0x02, 2, 0x01, 0x01, 0x00, 40, 2,
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    /* AS OUT iface 1 alt 1: AS_GENERAL bTerminalLink=2, FORMAT 24-bit,
+     * EP OUT iso async (attr=0x05) + EP IN feedback (fb=1). */
+    bb.app({9, 0x04, 1, 1, 0, 0x01, 0x02, 0x20, 0});
+    bb.app({7, 0x24, 0x01, 2, 0x00, 0x00, 0x00});
+    bb.app({6, 0x24, 0x02, 0x01, 0x03, 24});
+    bb.app({7, 0x05, 0x01, 0x05, 0x20, 0x01, 1});
+    bb.app({7, 0x05, 0x81, 0x11, 0x04, 0x00, 1});
+    bb.finish();
+
+    ToffUsbAudioInfo info;
+    toff_parse_uac(bb.b, bb.p, &info);
+    check("QX13 valid", info.valid != 0);
+    check("QX13 isUac2==1", info.isUac2 == 1);
+    check("QX13 asTerminalLink==2", info.asTerminalLink == 2);
+    check("QX13 clockSourceId==41 (selector 40 -> source 41)",
+          info.clockSourceId == 41);
+    check("QX13 altCount==1", info.altCount == 1);
+    check("QX13 EP OUT async attr=0x05",
+          info.altCount == 1 && info.alts[0].epOutAttr == 0x05 &&
+          info.alts[0].epOutMaxPacket == 288);
+    check("QX13 EP feedback IN detectado (fb=1)",
+          info.altCount == 1 && info.alts[0].epInFeedbackAddress == 1);
+    ToffUsbAltSetting picked;
+    int idx = toff_pick_alt(&info, 96000, 2, 24, &picked);
+    check("QX13 pick 96k/24 OK", idx >= 0 && picked.bitResolution == 24);
+}
+
 int main() {
     test_packing_s24_3le();
     test_packing_s32_le();
@@ -432,6 +476,7 @@ int main() {
     test_uac2_bitres_fallback();
     test_composite_dac_in_after_out();
     test_short_iface_descriptor_ignored();
+    test_fiio_qx13_clock_selector();
     if (g_fails == 0) printf("\nTODOS LOS TESTS PUROS OK\n");
     else printf("\n%d FALLOS\n", g_fails);
     return g_fails == 0 ? 0 : 1;

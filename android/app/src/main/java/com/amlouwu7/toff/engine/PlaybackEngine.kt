@@ -557,7 +557,14 @@ class PlaybackEngine(private val context: Context) {
                         val bytesPerSec = s.format.bytesPerFrame.toLong() * s.format.framesPerSecond
                         val ok = s.backend.write(chunk.data, chunk.size)
                         if (!ok) {
-                            handleTrackError("Error de escritura al DAC")
+                            val usbErr = (s.backend as? UsbDirectBackend)
+                                ?.lastError?.takeIf { it.isNotBlank() }
+                            val msg = if (usbErr != null) {
+                                "Error de escritura al DAC: $usbErr"
+                            } else {
+                                "Error de escritura al DAC"
+                            }
+                            handleTrackError(msg)
                             continue
                         }
                         if (bytesPerSec > 0) {

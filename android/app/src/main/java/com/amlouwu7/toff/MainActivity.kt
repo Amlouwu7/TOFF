@@ -366,6 +366,8 @@ class MainActivity : AppCompatActivity() {
         btnLyrics.setOnClickListener { toggleContent(ContentMode.LYRICS) }
         btnUpcoming.setOnClickListener { toggleContent(ContentMode.UPCOMING) }
         btnSearch.setOnClickListener { toggleSearch() }
+        findViewById<View>(R.id.btn_dl_lyrics).setOnClickListener { toggleBatchLyrics() }
+        findViewById<View>(R.id.btn_dl_covers).setOnClickListener { toggleBatchCovers() }
 
         listTracks.setOnItemClickListener { _, _, position, _ ->
             val tr = filteredTracks.getOrNull(position) ?: return@setOnItemClickListener
@@ -787,11 +789,11 @@ class MainActivity : AppCompatActivity() {
 
         tvTitle.text = track?.title?.takeIf { it.isNotBlank() } ?: "Sin reproducción"
         tvArtist.text = if (track == null) {
-            "FreeDSP Bit-Perfect"
+            connectedDacName() ?: "Sin DAC USB"
         } else {
             track.artist.ifBlank { "—" }
         }
-        tvArtist.setTextColor(if (track == null) 0xFFEB2337.toInt() else 0xFFEB2337.toInt())
+        tvArtist.setTextColor(0xFFEB2337.toInt())
         tvAlbum.text = if (track == null) "—" else track.album.ifBlank { "—" }
         tvAudioSpec.text = audioSpecLine(eng, track)
         val loopTxt = when (eng.loopMode) {
@@ -799,7 +801,8 @@ class MainActivity : AppCompatActivity() {
             PlaybackEngine.LoopMode.ALL -> "ON"
             PlaybackEngine.LoopMode.ONE -> "ONE"
         }
-        tvCounts.text = "Pistas:${eng.queueSize()} | Rnd:${if (eng.shuffleEnabled) "ON" else "OFF"} " +
+        val totalTracks = maxOf(eng.queueSize(), tracks.size)
+        tvCounts.text = "Pistas:$totalTracks | Rnd:${if (eng.shuffleEnabled) "ON" else "OFF"} " +
             "Loop:$loopTxt"
 
         updateButtonStates()
@@ -810,6 +813,32 @@ class MainActivity : AppCompatActivity() {
             val uri = track.uri.toString()
             if (lyricsForUri != uri) loadLyrics(track)
         }
+    }
+
+    private fun connectedDacName(): String? {
+        val mgr = getSystemService(Context.USB_SERVICE) as? UsbManager ?: return null
+        val dev = UsbDirectBackend.findAudioDevice(mgr) ?: return null
+        val product = try {
+            dev.productName?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val manufacturer = try {
+            dev.manufacturerName?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (product.isNotEmpty()) {
+            return if (manufacturer.isNotEmpty() &&
+                !product.startsWith(manufacturer, ignoreCase = true)
+            ) {
+                "$manufacturer $product"
+            } else {
+                product
+            }
+        }
+        if (manufacturer.isNotEmpty()) return manufacturer
+        return String.format("DAC USB %04x:%04x", dev.vendorId, dev.productId)
     }
 
     private fun audioSpecLine(eng: PlaybackEngine, track: Track?): String {
