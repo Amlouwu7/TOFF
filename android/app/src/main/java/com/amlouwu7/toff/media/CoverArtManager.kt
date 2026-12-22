@@ -366,7 +366,7 @@ class CoverArtManager(private val context: Context) {
             }
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565
+                inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
             if (raw.width > maxDim || raw.height > maxDim) {

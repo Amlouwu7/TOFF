@@ -81,6 +81,7 @@ class ToffPlaybackService : Service() {
     private var durationOverrideMs = 0L
     private var lastKey = ""
     private var lastMetaTrack: Track? = null
+    private var lastMetaSecond = -1L
     private var lastStateStr = "stop"
 
     private val mediaKeyLock = Any()
@@ -438,6 +439,19 @@ class ToffPlaybackService : Service() {
         val durationMs = effectiveDurationMs()
         val elapsedMs = engine.positionMs
         val elapsedSec = elapsedMs / 1000L
+        val timeStr = if (durationMs > 0L) {
+            val remainingMs = (durationMs - elapsedMs).coerceAtLeast(0L)
+            "-${fmtTime(remainingMs)} • ${fmtTime(elapsedMs)}"
+        } else {
+            ""
+        }
+        // SystemUI puede ignorar setSubText() en la tarjeta MediaStyle; el
+        // artista es el campo seguro para exponer también los tiempos.
+        val mediaArtist = if (track == null || durationMs <= 0L) {
+            artist
+        } else {
+            "$artist  •  $timeStr"
+        }
 
         val key = buildString {
             append(stateStr).append('|')
@@ -448,7 +462,8 @@ class ToffPlaybackService : Service() {
             append(engine.shuffleEnabled)
             if (stateStr == "play") append('|').append(elapsedSec)
         }
-        val metaChanged = force || track !== lastMetaTrack
+        val metaChanged = force || track !== lastMetaTrack ||
+            (stateStr == "play" && durationMs > 0L && elapsedSec != lastMetaSecond)
         if (force || key != lastKey) {
             lastKey = key
             val nm = getSystemService(NotificationManager::class.java)
@@ -457,17 +472,29 @@ class ToffPlaybackService : Service() {
                 buildNotification(title, sub, album, stateStr, durationMs, elapsedMs, cachedArt)
             )
         }
-        updateMediaSession(title, artist, sub, album, stateStr, durationMs, elapsedMs, cachedArt, metaChanged)
+        updateMediaSession(
+            title,
+            mediaArtist,
+            sub,
+            album,
+            stateStr,
+            durationMs,
+            elapsedMs,
+            elapsedSec,
+            cachedArt,
+            metaChanged
+        )
     }
 
     private fun updateMediaSession(
         title: String,
-        artist: String,
+        mediaArtist: String,
         sub: String,
         album: String,
         state: String,
         durationMs: Long,
         elapsedMs: Long,
+        elapsedSec: Long,
         art: Bitmap?,
         refreshMeta: Boolean
     ) {
@@ -475,9 +502,10 @@ class ToffPlaybackService : Service() {
         if (!mediaSession.isActive) mediaSession.isActive = true
         if (refreshMeta) {
             lastMetaTrack = track
+            lastMetaSecond = elapsedSec
             val mb = MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artist)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, mediaArtist)
                 .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, album)
                 .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, sub)
             if (durationMs > 0L) {

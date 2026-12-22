@@ -3,6 +3,7 @@ package com.amlouwu7.toff.media
 import android.graphics.Bitmap
 import android.graphics.Color
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Paleta de acento derivada de la carátula actual (color promedio ajustado a
@@ -90,10 +91,11 @@ data class AccentPalette(
             val sat = hsv[1]
             val value = hsv[2]
 
-            // Carátula B/N o casi negra: paleta neutra legible (o DEFAULT si
-            // el brillo es mínimo).
-            if (sat < 0.08f) {
-                if (value < 0.12f) return DEFAULT
+            // Carátula B/N, gris o casi monocromática: paleta neutra legible.
+            // El chroma además del canal de saturación evita el tinte verde de
+            // los grises oscuros (p. ej. portadas negras/blanco y negro).
+            val chroma = max(avgR, max(avgG, avgB)) - min(avgR, min(avgG, avgB))
+            if (chroma < 14 || sat < 0.16f) {
                 return AccentPalette(
                     primary = NEUTRAL_PRIMARY,
                     dim = NEUTRAL_DIM,
@@ -101,7 +103,7 @@ data class AccentPalette(
                 )
             }
 
-            val primarySat = sat.coerceIn(0.35f, 0.90f)
+            val primarySat = sat.coerceIn(0.18f, 0.90f)
             val primaryVal = value.coerceIn(0.72f, 0.98f)
             val primary = Color.HSVToColor(floatArrayOf(hue, primarySat, primaryVal))
             val dimVal = (primaryVal * 0.56f).coerceIn(0f, 1f)
