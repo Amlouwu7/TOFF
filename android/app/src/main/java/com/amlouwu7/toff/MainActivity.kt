@@ -1004,8 +1004,27 @@ class MainActivity : AppCompatActivity() {
         anim.start()
     }
 
+    private fun lerpAccentPalette(
+        from: AccentPalette,
+        to: AccentPalette,
+        progress: Float
+    ): AccentPalette {
+        val t = progress.coerceIn(0f, 1f)
+        return AccentPalette(
+            primary = ColorUtils.blendARGB(from.primary, to.primary, t),
+            dim = ColorUtils.blendARGB(from.dim, to.dim, t),
+            selectionBg = ColorUtils.blendARGB(from.selectionBg, to.selectionBg, t)
+        )
+    }
+
     private fun animateAccentTo(target: AccentPalette) {
-        if (target == currentPalette && !accentAnimating) {
+        val running = accentAnimator?.isRunning == true
+        val from = if (running) {
+            lerpAccentPalette(animFrom, animTo, animProgress)
+        } else {
+            currentPalette
+        }
+        if (target == from && !running) {
             applyAccentPalette(target)
             return
         }
@@ -1014,7 +1033,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         startAccentAnimation(
-            from = currentPalette,
+            from = from,
             to = target,
             finalPalette = target,
             updateCurrent = true,
@@ -1721,7 +1740,6 @@ class MainActivity : AppCompatActivity() {
         if (key == currentTrackKey) return
         currentTrackKey = key
         coverRequestKey = key
-        showCover(null)
         currentLyrics = null
         lyricsForUri = ""
         lyricViews.clear()
@@ -1729,32 +1747,42 @@ class MainActivity : AppCompatActivity() {
         activeLyricIndex = -1
 
         if (track == null) {
+            showCover(null, updateAccent = true)
             updateUpcomingIfVisible()
             return
         }
         val cached = coverManager.cached(track)
         if (cached != null) {
-            showCover(cached)
+            showCover(cached, updateAccent = true)
         } else {
+            // Mantén la paleta anterior mientras carga la carátula nueva; sólo
+            // se reinicia al aplicar DEFAULT cuando realmente no hay imagen.
+            showCover(null, updateAccent = false)
             coverManager.load(track) { t, bmp ->
-                if (currentTrackKey == t.uri.toString()) showCover(bmp)
+                if (currentTrackKey == t.uri.toString()) {
+                    showCover(bmp, updateAccent = true)
+                }
             }
         }
         if (contentMode == ContentMode.LYRICS) loadLyrics(track)
         if (contentMode == ContentMode.UPCOMING) updateUpcomingIfVisible()
     }
 
-    private fun showCover(bitmap: Bitmap?) {
+    private fun showCover(bitmap: Bitmap?, updateAccent: Boolean = true) {
         if (bitmap != null) {
             coverImage.setImageBitmap(bitmap)
             coverImage.visibility = View.VISIBLE
             coverPlaceholder.visibility = View.GONE
-            animateAccentTo(AccentPalette.fromBitmap(bitmap))
+            if (updateAccent) {
+                animateAccentTo(AccentPalette.fromBitmap(bitmap))
+            }
         } else {
             coverImage.setImageDrawable(null)
             coverImage.visibility = View.GONE
             coverPlaceholder.visibility = View.VISIBLE
-            applyAccentPalette(AccentPalette.DEFAULT)
+            if (updateAccent) {
+                applyAccentPalette(AccentPalette.DEFAULT)
+            }
         }
     }
 
