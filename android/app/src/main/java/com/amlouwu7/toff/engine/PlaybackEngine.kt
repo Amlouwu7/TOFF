@@ -72,6 +72,7 @@ class PlaybackEngine(private val context: Context) {
         private const val TAG = "ToffEngine"
         private const val CHUNK_BYTES = 32 * 1024
         private const val QUEUE_CAPACITY = 10 // ~1.7 s de PCM a 48 kHz/16-bit/estéreo
+        private const val MAX_WRITE_TIMEOUT_RETRIES = 2
         private const val PREFS = "toff_prefs"
         private const val KEY_SHUFFLE = "play_shuffle"
         private const val KEY_LOOP = "play_loop"
@@ -555,19 +556,77 @@ class PlaybackEngine(private val context: Context) {
                 if (chunk != null) {
                     if (chunk.epoch == s.epoch) {
                         val bytesPerSec = s.format.bytesPerFrame.toLong() * s.format.framesPerSecond
-                        val ok = s.backend.write(chunk.data, chunk.size)
-                        if (!ok) {
+                        var writeOk = false
+                        var writeFailed = false
+                        var timeoutRetries = 0
+                        while (true) {
+                            if (isStaleWriteSession(s)) {
+                                Log.d(
+                                    TAG,
+                                    "write descartado (sesión obsoleta/cambio): " +
+                                        "epoch=${s.epoch}/$epoch target=$targetIndex/" +
+                                        "$currentIndex state=$state"
+                                )
+                                break
+                            }
+                            val ok = s.backend.write(chunk.data, chunk.size)
+                            if (ok) {
+                                writeOk = true
+                                if (timeoutRetries > 0) {
+                                    Log.d(TAG, "write DAC recuperado tras $timeoutRetries timeout(s)")
+                                }
+                                break
+                            }
                             val usbErr = (s.backend as? UsbDirectBackend)
                                 ?.lastError?.takeIf { it.isNotBlank() }
+                            if (isStaleWriteSession(s)) {
+                                Log.d(
+                                    TAG,
+                                    "write falló durante transición/cierre; se descarta " +
+                                        "(epoch=${s.epoch}/$epoch target=$targetIndex/" +
+                                        "$currentIndex state=$state usbErr=${usbErr ?: "—"})"
+                                )
+                                break
+                            }
+                            val transientTimeout = usbErr?.contains("timeout", ignoreCase = true) == true
+                            if (transientTimeout && timeoutRetries < MAX_WRITE_TIMEOUT_RETRIES) {
+                                timeoutRetries++
+                                Log.w(
+                                    TAG,
+                                    "write timeout transitorio (reintento $timeoutRetries/" +
+                                        "$MAX_WRITE_TIMEOUT_RETRIES) pista=${s.track.displayName} " +
+                                        "usbErr=$usbErr"
+                                )
+                                sleepQuiet(50)
+                                continue
+                            }
+                            val closingErr = usbErr?.contains("sin handle", ignoreCase = true) == true ||
+                                usbErr?.contains("interrumpido", ignoreCase = true) == true
+                            if (closingErr) {
+                                Log.w(
+                                    TAG,
+                                    "write falló por cierre/interrupción del backend " +
+                                        "(sesión aún vigente): pista=${s.track.displayName} " +
+                                        "usbErr=$usbErr"
+                                )
+                            }
                             val msg = if (usbErr != null) {
                                 "Error de escritura al DAC: $usbErr"
                             } else {
                                 "Error de escritura al DAC"
                             }
+                            Log.w(
+                                TAG,
+                                "write DAC falló definitivamente (closing=$closingErr " +
+                                    "timeout=$transientTimeout retries=$timeoutRetries) " +
+                                    "pista=${s.track.displayName} usbErr=${usbErr ?: "—"} msg=$msg"
+                            )
                             handleTrackError(msg)
-                            continue
+                            writeFailed = true
+                            break
                         }
-                        if (bytesPerSec > 0) {
+                        if (writeFailed) continue
+                        if (writeOk && bytesPerSec > 0) {
                             positionMs += chunk.size.toLong() * 1000L / bytesPerSec
                         }
                     }
@@ -806,6 +865,15 @@ class PlaybackEngine(private val context: Context) {
     }
 
     private fun trackAt(i: Int): Track? = synchronized(tracks) { tracks.getOrNull(i) }
+
+    /** Un fallo de write() con la sesión ya cambiada/parada no es un error real. */
+    private fun isStaleWriteSession(s: Session): Boolean {
+        return s.epoch != epoch ||
+            targetIndex != currentIndex ||
+            state != State.PLAYING ||
+            session !== s ||
+            stopRequested
+    }
 
     // --- Audio focus ---
 

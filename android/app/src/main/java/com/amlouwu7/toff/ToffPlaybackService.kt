@@ -15,11 +15,15 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import android.util.Log
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.media.session.MediaButtonReceiver
 import com.amlouwu7.toff.audio.AudioOutputBackend
 import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.audio.PcmFormat
@@ -51,6 +55,9 @@ class ToffPlaybackService : Service() {
         const val ACTION_VOL_DOWN = "com.amlouwu7.toff.action.VOL_DOWN"
         const val ACTION_VOL_UP = "com.amlouwu7.toff.action.VOL_UP"
         const val ACTION_VOL_RESET = "com.amlouwu7.toff.action.VOL_RESET"
+
+        private const val TAG = "ToffPlaybackService"
+        private const val MEDIA_KEY_DEBOUNCE_MS = 250L
     }
 
     private val channelId = "toff_playback"
@@ -70,6 +77,10 @@ class ToffPlaybackService : Service() {
     private var lastKey = ""
     private var lastMetaTrack: Track? = null
     private var lastStateStr = "stop"
+
+    private val mediaKeyLock = Any()
+    private var lastMediaKeyCode = KeyEvent.KEYCODE_UNKNOWN
+    private var lastMediaKeyAt = 0L
 
     private val engineListener = object : PlaybackEngine.Listener {
         override fun onTrackStarted(track: Track, format: PcmFormat?, backend: AudioOutputBackend?) {
@@ -120,6 +131,24 @@ class ToffPlaybackService : Service() {
 
         mediaSession = MediaSessionCompat(this, "TOFF").apply {
             setCallback(object : MediaSessionCompat.Callback() {
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent?): Boolean {
+                    val keyEvent = extractKeyEvent(mediaButtonIntent)
+                    Log.d(
+                        TAG,
+                        "onMediaButtonEvent action=${mediaButtonIntent?.action} " +
+                            "key=${keyEvent?.keyCode} keyAction=${keyEvent?.action} " +
+                            "repeat=${keyEvent?.repeatCount}"
+                    )
+                    if (keyEvent != null && isMediaControlKey(keyEvent.keyCode)) {
+                        if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                            handleMediaKey(keyEvent.keyCode, "mediaSession")
+                        }
+                        // Consumir también ACTION_UP para evitar doble disparo.
+                        return true
+                    }
+                    return super.onMediaButtonEvent(mediaButtonIntent)
+                }
+
                 override fun onPlay() {
                     if (engine.state == PlaybackEngine.State.IDLE ||
                         engine.state == PlaybackEngine.State.STOPPED
@@ -148,6 +177,10 @@ class ToffPlaybackService : Service() {
                 }
             })
             isActive = true
+            MediaButtonReceiver.buildMediaButtonPendingIntent(
+                this@ToffPlaybackService,
+                PlaybackStateCompat.ACTION_PLAY_PAUSE
+            )?.let { setMediaButtonReceiver(it) }
         }
 
         createChannel()
@@ -166,7 +199,25 @@ class ToffPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (::mediaSession.isInitialized && !mediaSession.isActive) {
+            mediaSession.isActive = true
+        }
         when (intent?.action) {
+            Intent.ACTION_MEDIA_BUTTON -> {
+                val keyEvent = MediaButtonReceiver.handleIntent(mediaSession, intent)
+                Log.d(
+                    TAG,
+                    "onStartCommand ACTION_MEDIA_BUTTON key=${keyEvent?.keyCode} " +
+                        "action=${keyEvent?.action} repeat=${keyEvent?.repeatCount}"
+                )
+                if (keyEvent != null && isMediaControlKey(keyEvent.keyCode) &&
+                    keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0
+                ) {
+                    // handleIntent suele entregarlo ya por MediaSession; el
+                    // debounce de handleMediaKey evita el doble disparo si no.
+                    handleMediaKey(keyEvent.keyCode, "serviceIntent")
+                }
+            }
             ACTION_TOGGLE -> engine.playPause()
             ACTION_NEXT -> engine.next()
             ACTION_PREV -> engine.previous()
@@ -192,6 +243,62 @@ class ToffPlaybackService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    /** Punto de entrada para teclas multimedia capturadas por MainActivity. */
+    fun handleMediaKeyEvent(keyCode: Int): Boolean = handleMediaKey(keyCode, "activity")
+
+    @Suppress("DEPRECATION")
+    private fun extractKeyEvent(intent: Intent?): KeyEvent? {
+        if (intent == null) return null
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+        } else {
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+        }
+    }
+
+    private fun isMediaControlKey(keyCode: Int): Boolean = when (keyCode) {
+        KeyEvent.KEYCODE_MEDIA_NEXT,
+        KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+        KeyEvent.KEYCODE_MEDIA_PLAY,
+        KeyEvent.KEYCODE_MEDIA_PAUSE -> true
+        else -> false
+    }
+
+    private fun handleMediaKey(keyCode: Int, source: String): Boolean {
+        if (!isMediaControlKey(keyCode)) return false
+        val now = SystemClock.elapsedRealtime()
+        synchronized(mediaKeyLock) {
+            if (keyCode == lastMediaKeyCode && now - lastMediaKeyAt < MEDIA_KEY_DEBOUNCE_MS) {
+                Log.d(
+                    TAG,
+                    "mediaKey debounce: key=$keyCode source=$source " +
+                        "dt=${now - lastMediaKeyAt}ms"
+                )
+                return true
+            }
+            lastMediaKeyCode = keyCode
+            lastMediaKeyAt = now
+        }
+        Log.d(
+            TAG,
+            "mediaKey: key=$keyCode source=$source state=${engine.state} " +
+                "track=${engine.currentTrack?.title ?: "—"}"
+        )
+        when (keyCode) {
+            KeyEvent.KEYCODE_MEDIA_NEXT -> engine.next()
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> engine.previous()
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> engine.playPause()
+            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                if (engine.state != PlaybackEngine.State.PLAYING) engine.playPause()
+            }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                if (engine.state == PlaybackEngine.State.PLAYING) engine.playPause()
+            }
+        }
+        return true
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -333,6 +440,7 @@ class ToffPlaybackService : Service() {
         refreshMeta: Boolean
     ) {
         val track = engine.currentTrack
+        if (!mediaSession.isActive) mediaSession.isActive = true
         if (refreshMeta) {
             lastMetaTrack = track
             val mb = MediaMetadataCompat.Builder()

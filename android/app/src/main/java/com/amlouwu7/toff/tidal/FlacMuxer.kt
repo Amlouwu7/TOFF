@@ -1,8 +1,11 @@
 package com.amlouwu7.toff.tidal
 
-import java.io.ByteArrayOutputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.RandomAccessFile
 
 /**
  * Soporte FLAC puro (sin dependencias de Android, testeable en JVM):
@@ -16,6 +19,12 @@ object FlacMuxer {
 
     /** Magic bytes "fLaC" = 0x66 0x4C 0x61 0x43. */
     private val FLAC_MAGIC = byteArrayOf(0x66, 0x4C, 0x61, 0x43)
+
+    /** Cabecera FLAC nativa: magic(4) + metadata block(4) + STREAMINFO(34). */
+    private const val HEADER_BYTES = 4 + 4 + 34
+
+    /** Límite de seguridad para evitar overflow / OOM en remux. */
+    private const val MAX_REMUX_BYTES = 1024L * 1024L * 1024L
 
     /** ¿[data] desde [offset] empieza con el magic "fLaC"? */
     fun isFlacMagic(data: ByteArray, offset: Int = 0): Boolean {
@@ -87,6 +96,14 @@ object FlacMuxer {
         val ok: Boolean get() = flac != null
     }
 
+    /** Resultado del remux basado en archivos (sin cargar todo en RAM). */
+    data class FileRemuxOutcome(val ok: Boolean, val reason: String?) {
+        companion object {
+            fun success() = FileRemuxOutcome(true, null)
+            fun failure(reason: String) = FileRemuxOutcome(false, reason)
+        }
+    }
+
     fun remuxFlacFromFmp4(data: ByteArray): ByteArray? = remuxDetailed(data).flac
 
     /**
@@ -96,6 +113,11 @@ object FlacMuxer {
      * (blockType==0, length==34) en TODO el fichero, por lo que es inmune al
      * anidamiento exacto (stsd→dfLa, o stsd→fLaC(28B)→dfLa(4B)→STREAMINFO).
      * Los frames se colectan de TODAS las cajas mdat en orden (size 0/1/normal).
+     *
+     * Optimizado para no duplicar los frames en memoria: primero se mide el
+     * total de payload mdat, se reserva UNA sola salida del tamaño exacto y se
+     * copian los mdat directamente sobre ella (sin ByteArrayOutputStream ni
+     * buffer intermedio de frames).
      */
     fun remuxDetailed(data: ByteArray): RemuxOutcome {
         if (data.isEmpty()) return RemuxOutcome(null, "entrada vacía")
@@ -104,34 +126,170 @@ object FlacMuxer {
         if (!isPlausibleStreamInfo(streamInfo)) {
             return RemuxOutcome(null, "STREAMINFO hallado pero implausible")
         }
-        val frames = collectMdatPayloads(data)
-            ?: return RemuxOutcome(null, "no se halló ninguna caja mdat")
-        if (frames.isEmpty()) return RemuxOutcome(null, "mdat(s) sin frames")
-        if (!hasFlacFrameSync(frames, 0)) {
-            val b0 = frames[0].toInt() and 0xFF
-            val b1 = frames[1].toInt() and 0xFF
+
+        var totalFrames = 0L
+        var firstPayload = -1
+        var foundMdat = false
+        var tooLarge = false
+        walkBoxes(data, 0, data.size) { type, payloadStart, payloadEnd ->
+            if (type == "mdat") {
+                val len = payloadEnd - payloadStart
+                if (len > 0) {
+                    foundMdat = true
+                    if (firstPayload < 0) firstPayload = payloadStart
+                    totalFrames += len
+                    if (totalFrames > MAX_REMUX_BYTES) tooLarge = true
+                }
+            }
+        }
+        if (!foundMdat) return RemuxOutcome(null, "no se halló ninguna caja mdat")
+        if (totalFrames <= 0L) return RemuxOutcome(null, "mdat(s) sin frames")
+        if (tooLarge || totalFrames > (Int.MAX_VALUE - HEADER_BYTES).toLong()) {
+            return RemuxOutcome(null, "frames demasiado grandes para remux en memoria ($totalFrames B)")
+        }
+        if (firstPayload < 0 || !hasFlacFrameSync(data, firstPayload)) {
+            val b0 = if (firstPayload in data.indices) data[firstPayload].toInt() and 0xFF else 0
+            val b1 = if (firstPayload >= 0 && firstPayload + 1 < data.size) {
+                data[firstPayload + 1].toInt() and 0xFF
+            } else 0
             return RemuxOutcome(
                 null,
                 "sync de frame inválido: %02X %02X (esperado FFF8/FFF9, sync 0x3FFE)".format(b0, b1)
             )
         }
 
-        val out = ByteArrayOutputStream()
-        out.write(FLAC_MAGIC)
+        val result = ByteArray(HEADER_BYTES + totalFrames.toInt())
+        var outPos = 0
+        FLAC_MAGIC.copyInto(result, outPos)
+        outPos += 4
         // Bloque STREAMINFO marcado como último metadata block (0x80), tipo 0,
         // longitud 34 (0x000022 big-endian). Tras él vienen los frames.
-        out.write(0x80)
-        out.write(0x00); out.write(0x00); out.write(0x22)
-        out.write(streamInfo)
-        out.write(frames)
+        result[outPos++] = 0x80.toByte()
+        result[outPos++] = 0x00
+        result[outPos++] = 0x00
+        result[outPos++] = 0x22
+        streamInfo.copyInto(result, outPos)
+        outPos += streamInfo.size
 
-        val result = out.toByteArray()
-        if (result.size <= 4 + 4 + 34) return RemuxOutcome(null, "salida truncada (sin frames)")
+        var copied = 0L
+        walkBoxes(data, 0, data.size) { type, payloadStart, payloadEnd ->
+            if (type == "mdat") {
+                val len = payloadEnd - payloadStart
+                if (len > 0 && outPos + len <= result.size) {
+                    System.arraycopy(data, payloadStart, result, outPos, len)
+                    outPos += len
+                    copied += len
+                }
+            }
+        }
+        if (copied != totalFrames) return RemuxOutcome(null, "mdat inconsistente durante copia")
+        if (result.size <= HEADER_BYTES) return RemuxOutcome(null, "salida truncada (sin frames)")
         if (!isFlacMagic(result)) return RemuxOutcome(null, "salida sin magic fLaC")
-        if (!hasFlacFrameSync(result, 4 + 4 + 34)) {
+        if (!hasFlacFrameSync(result, HEADER_BYTES)) {
             return RemuxOutcome(null, "sección de frames sin sync tras cabecera")
         }
         return RemuxOutcome(result, null)
+    }
+
+    /**
+     * Remux FLAC-in-fMP4 → .flac leyendo/escribiendo por bloques desde disco.
+     * Evita cargar el fMP4 completo (cientos de MB) y el FLAC completo en RAM.
+     */
+    fun remuxDetailedToFile(input: File, output: File): FileRemuxOutcome {
+        if (!input.exists() || input.length() <= 0L) {
+            return FileRemuxOutcome.failure("entrada vacía")
+        }
+        if (input.length() > MAX_REMUX_BYTES) {
+            return FileRemuxOutcome.failure("entrada demasiado grande (${input.length()} B)")
+        }
+        return try {
+            val streamInfo = findStreamInfoFile(input)
+                ?: return FileRemuxOutcome.failure("no se halló STREAMINFO (bloque metadata tipo 0 len 34)")
+            if (!isPlausibleStreamInfo(streamInfo)) {
+                return FileRemuxOutcome.failure("STREAMINFO hallado pero implausible")
+            }
+            RandomAccessFile(input, "r").use { raf ->
+                val length = raf.length()
+                val mdats = ArrayList<LongArray>()
+                var totalFrames = 0L
+                var firstPayload = -1L
+                walkBoxesFile(raf, 0L, length, 0) { type, payloadStart, payloadEnd ->
+                    if (type == "mdat") {
+                        val len = payloadEnd - payloadStart
+                        if (len > 0L) {
+                            mdats.add(longArrayOf(payloadStart, len))
+                            if (firstPayload < 0L) firstPayload = payloadStart
+                            totalFrames += len
+                        }
+                    }
+                }
+                if (mdats.isEmpty()) return FileRemuxOutcome.failure("no se halló ninguna caja mdat")
+                if (firstPayload < 0L || totalFrames <= 0L) {
+                    return FileRemuxOutcome.failure("mdat(s) sin frames")
+                }
+                if (totalFrames > MAX_REMUX_BYTES) {
+                    return FileRemuxOutcome.failure("frames demasiado grandes ($totalFrames B)")
+                }
+
+                val sync = ByteArray(2)
+                raf.seek(firstPayload)
+                val syncRead = readUpTo(raf, sync, 0, 2)
+                if (syncRead < 2 || !hasFlacFrameSync(sync, 0)) {
+                    val b0 = if (syncRead >= 1) sync[0].toInt() and 0xFF else 0
+                    val b1 = if (syncRead >= 2) sync[1].toInt() and 0xFF else 0
+                    return FileRemuxOutcome.failure(
+                        "sync de frame inválido: %02X %02X (esperado FFF8/FFF9, sync 0x3FFE)".format(b0, b1)
+                    )
+                }
+
+                if (output.exists()) output.delete()
+                BufferedOutputStream(FileOutputStream(output), 64 * 1024).use { out ->
+                    out.write(FLAC_MAGIC)
+                    out.write(0x80)
+                    out.write(0x00)
+                    out.write(0x00)
+                    out.write(0x22)
+                    out.write(streamInfo)
+                    val buf = ByteArray(64 * 1024)
+                    for (range in mdats) {
+                        var remaining = range[1]
+                        raf.seek(range[0])
+                        while (remaining > 0L) {
+                            val want = minOf(remaining, buf.size.toLong()).toInt()
+                            val r = raf.read(buf, 0, want)
+                            if (r <= 0) throw IOException("lectura fMP4 truncada")
+                            out.write(buf, 0, r)
+                            remaining -= r.toLong()
+                        }
+                    }
+                }
+
+                if (!validateFlacFile(output)) {
+                    output.delete()
+                    return FileRemuxOutcome.failure("salida sin magic fLaC")
+                }
+                if (output.length() <= HEADER_BYTES) {
+                    output.delete()
+                    return FileRemuxOutcome.failure("salida truncada (sin frames)")
+                }
+                RandomAccessFile(output, "r").use { outRaf ->
+                    val syncOut = ByteArray(2)
+                    outRaf.seek(HEADER_BYTES.toLong())
+                    val r = readUpTo(outRaf, syncOut, 0, 2)
+                    if (r < 2 || !hasFlacFrameSync(syncOut, 0)) {
+                        output.delete()
+                        return FileRemuxOutcome.failure("sección de frames sin sync tras cabecera")
+                    }
+                }
+                FileRemuxOutcome.success()
+            }
+        } catch (t: Throwable) {
+            try {
+                if (output.exists()) output.delete()
+            } catch (_: Throwable) {
+            }
+            FileRemuxOutcome.failure("${t.javaClass.simpleName}: ${t.message ?: "error remux"}")
+        }
     }
 
     // --- Localización del STREAMINFO por scan (robusto al anidamiento) ---
@@ -162,27 +320,34 @@ object FlacMuxer {
         return null
     }
 
+    /** Variante de [findStreamInfo] que escanea el archivo por bloques. */
+    private fun findStreamInfoFile(input: File): ByteArray? {
+        val need = 4 + 34
+        val chunkSize = 64 * 1024
+        val keepBytes = need - 1
+        FileInputStream(input).buffered(chunkSize).use { stream ->
+            var carry = ByteArray(0)
+            val buf = ByteArray(chunkSize)
+            while (true) {
+                val r = stream.read(buf)
+                if (r <= 0) break
+                val combined = ByteArray(carry.size + r)
+                System.arraycopy(carry, 0, combined, 0, carry.size)
+                System.arraycopy(buf, 0, combined, carry.size, r)
+                val found = findStreamInfo(combined)
+                if (found != null) return found
+                val keep = minOf(combined.size, keepBytes)
+                carry = combined.copyOfRange(combined.size - keep, combined.size)
+            }
+        }
+        return null
+    }
+
     // --- Recorrido de cajas MP4 (para mdat; fMP4: init moov + moof/mdat) ---
 
     private val CONTAINERS = setOf(
         "moov", "trak", "mdia", "minf", "stbl", "udta", "edts", "moof", "traf", "dinf", "mvex"
     )
-
-    /** Colecta el payload de TODAS las cajas mdat, en orden (init + segmentos). */
-    private fun collectMdatPayloads(data: ByteArray): ByteArray? {
-        val out = ByteArrayOutputStream()
-        var found = false
-        walkBoxes(data, 0, data.size) { type, payloadStart, payloadEnd ->
-            if (type == "mdat") {
-                val len = payloadEnd - payloadStart
-                if (len > 0) {
-                    out.write(data, payloadStart, len)
-                    found = true
-                }
-            }
-        }
-        return if (found) out.toByteArray() else null
-    }
 
     private fun walkBoxes(
         data: ByteArray,
@@ -223,6 +388,67 @@ object FlacMuxer {
             }
             pos = boxEnd
         }
+    }
+
+    private fun walkBoxesFile(
+        raf: RandomAccessFile,
+        start: Long,
+        end: Long,
+        depth: Int,
+        visit: (type: String, payloadStart: Long, payloadEnd: Long) -> Unit
+    ) {
+        if (depth > 32) return
+        var pos = start
+        val hdr = ByteArray(16)
+        while (pos + 8L <= end) {
+            raf.seek(pos)
+            if (readUpTo(raf, hdr, 0, 8) < 8) break
+            val size32 = readInt32BE(hdr, 0)
+            val type = readType(hdr, 4)
+            var headerSize = 8L
+            var payloadStart = pos + 8L
+            val boxEnd: Long
+            if (size32 == 1) {
+                if (pos + 16L > end) break
+                raf.seek(pos)
+                if (readUpTo(raf, hdr, 0, 16) < 16) break
+                val largesize = readInt64BE(hdr, 8)
+                if (largesize < 16L || largesize > end - pos) break
+                headerSize = 16L
+                payloadStart = pos + 16L
+                boxEnd = pos + largesize
+            } else if (size32 == 0) {
+                boxEnd = end
+            } else {
+                val size = size32.toLong() and 0xFFFFFFFFL
+                if (size < headerSize || size > end - pos) break
+                boxEnd = pos + size
+            }
+            if (boxEnd > end || boxEnd <= pos) break
+            if (size32 != 0 && boxEnd - pos < headerSize) break
+            visit(type, payloadStart, boxEnd)
+            when {
+                type == "stsd" -> {
+                    val childStart = payloadStart + 8L
+                    if (childStart < boxEnd) {
+                        walkBoxesFile(raf, childStart, boxEnd, depth + 1, visit)
+                    }
+                }
+                CONTAINERS.contains(type) ->
+                    walkBoxesFile(raf, payloadStart, boxEnd, depth + 1, visit)
+            }
+            pos = boxEnd
+        }
+    }
+
+    private fun readUpTo(raf: RandomAccessFile, buf: ByteArray, off: Int, len: Int): Int {
+        var total = 0
+        while (total < len) {
+            val r = raf.read(buf, off + total, len - total)
+            if (r <= 0) break
+            total += r
+        }
+        return total
     }
 
     private fun readType(data: ByteArray, pos: Int): String {

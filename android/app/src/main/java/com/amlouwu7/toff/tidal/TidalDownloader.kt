@@ -8,11 +8,12 @@ import android.util.Xml
 import com.amlouwu7.toff.library.MediaStoreAudioWriter
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.HttpURLConnection
 import kotlin.math.ceil
 
 /**
@@ -229,76 +230,91 @@ class TidalDownloader(
         info: TidalApiClient.PlaybackInfo,
         onProgress: (Progress) -> Unit
     ): FlacOutcome {
-        val conn = try {
-            api.openWithRedirects(url, session)
-        } catch (t: Throwable) {
-            return FlacOutcome(null, "BTS: abrir stream ${t.javaClass.simpleName}")
-        }
         var tempFmp4: File? = null
         var tempFlac: File? = null
         try {
-            val code = conn.responseCode
-            if (code !in 200..299) return FlacOutcome(null, "BTS: HTTP $code")
-            val input = conn.inputStream
-            val total = conn.contentLengthLong.coerceAtLeast(0L)
+            return withConnection(session, url) { conn ->
+                val code = conn.responseCode
+                if (code !in 200..299) return@withConnection FlacOutcome(null, "BTS: HTTP $code")
+                val total = conn.contentLengthLong.coerceAtLeast(0L)
+                conn.inputStream.use { input ->
+                    // Primeros bytes: magic fLaC (FLAC nativo) o caja ftyp/moov (fMP4).
+                    val head = readUpTo(input, 12)
+                    val headLen = head.size
+                    val magicHex = head.joinToString(" ") { "%02X".format(it) }
+                    val isFlac = headLen >= 4 && FlacMuxer.isFlacMagic(head)
+                    val isFmp4 = headLen >= 8 && looksLikeMp4Box(head, 4)
 
-            // Primeros bytes: magic fLaC (FLAC nativo) o caja ftyp/moov (fMP4).
-            val head = readUpTo(input, 12)
-            val headLen = head.size
-            val magicHex = head.joinToString(" ") { "%02X".format(it) }
-            val isFlac = headLen >= 4 && FlacMuxer.isFlacMagic(head)
-            val isFmp4 = headLen >= 8 && looksLikeMp4Box(head, 4)
+                    if (isFlac) {
+                        val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
+                        tempFlac = flac
+                        flac.outputStream().buffered().use { out ->
+                            out.write(head, 0, headLen)
+                            copyWithProgress(input, out, total, headLen.toLong(), onProgress)
+                        }
+                        if (!FlacMuxer.validateFlacFile(flac)) {
+                            return@withConnection FlacOutcome(
+                                null, "BTS: FLAC inválido ($magicHex) tras descargar"
+                            )
+                        }
+                        tempFlac = null
+                        return@withConnection FlacOutcome(flac, "BTS: FLAC nativo (fLaC)")
+                    }
 
-            if (isFlac) {
-                tempFlac = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
-                tempFlac.outputStream().use { out ->
-                    out.write(head, 0, headLen)
-                    copyWithProgress(input, out, total, headLen.toLong(), onProgress)
+                    val codec = info.codec
+                    val codecFlacOrEmpty = codec.isNullOrBlank() || TidalParsers.codecsLooksFlac(codec)
+                    if (isFmp4 && codecFlacOrEmpty) {
+                        // fMP4 con códec flac/vacío → remux a .flac nativo antes de descartar.
+                        val fmp4 = File(context.cacheDir, "toff_dl_${System.nanoTime()}.fmp4")
+                        tempFmp4 = fmp4
+                        fmp4.outputStream().buffered().use { out ->
+                            out.write(head, 0, headLen)
+                            copyWithProgress(input, out, total, headLen.toLong(), onProgress)
+                        }
+                        if (fmp4.length() > MAX_FMP4_BYTES) {
+                            return@withConnection FlacOutcome(
+                                null, "BTS fMP4 demasiado grande (>${MAX_FMP4_BYTES} B)"
+                            )
+                        }
+                        val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
+                        tempFlac = flac
+                        val outcome = FlacMuxer.remuxDetailedToFile(fmp4, flac)
+                        fmp4.delete()
+                        if (!outcome.ok) {
+                            return@withConnection FlacOutcome(
+                                null, "BTS fMP4($magicHex) remux: ${outcome.reason}"
+                            )
+                        }
+                        if (!FlacMuxer.validateFlacFile(flac)) {
+                            return@withConnection FlacOutcome(
+                                null, "BTS fMP4 remux: FLAC inválido"
+                            )
+                        }
+                        tempFlac = null
+                        return@withConnection FlacOutcome(
+                            flac, "BTS fMP4($magicHex) → remux FLAC"
+                        )
+                    }
+
+                    return@withConnection FlacOutcome(
+                        null,
+                        "BTS: magic $magicHex no es FLAC ni fMP4 remuxeable (codec=${codec ?: "?"})"
+                    )
                 }
-                if (!FlacMuxer.validateFlacFile(tempFlac)) {
-                    tempFlac.delete()
-                    return FlacOutcome(null, "BTS: FLAC inválido ($magicHex) tras descargar")
-                }
-                return FlacOutcome(tempFlac, "BTS: FLAC nativo (fLaC)")
             }
-
-            val codec = info.codec
-            val codecFlacOrEmpty = codec.isNullOrBlank() || TidalParsers.codecsLooksFlac(codec)
-            if (isFmp4 && codecFlacOrEmpty) {
-                // fMP4 con códec flac/vacío → remux a .flac nativo antes de descartar.
-                tempFmp4 = File(context.cacheDir, "toff_dl_${System.nanoTime()}.fmp4")
-                tempFmp4.outputStream().use { out ->
-                    out.write(head, 0, headLen)
-                    copyWithProgress(input, out, total, headLen.toLong(), onProgress)
-                }
-                if (tempFmp4.length() > MAX_FMP4_BYTES) {
-                    tempFmp4.delete()
-                    return FlacOutcome(null, "BTS fMP4 demasiado grande (>${MAX_FMP4_BYTES} B)")
-                }
-                val fmp4Bytes = tempFmp4.readBytes()
-                tempFmp4.delete()
-                val outcome = FlacMuxer.remuxDetailed(fmp4Bytes)
-                if (outcome.flac == null) {
-                    return FlacOutcome(null, "BTS fMP4($magicHex) remux: ${outcome.reason}")
-                }
-                tempFlac = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
-                tempFlac.writeBytes(outcome.flac)
-                if (!FlacMuxer.validateFlacFile(tempFlac)) {
-                    tempFlac.delete()
-                    return FlacOutcome(null, "BTS fMP4 remux: FLAC inválido")
-                }
-                return FlacOutcome(tempFlac, "BTS fMP4($magicHex) → remux FLAC")
-            }
-
-            return FlacOutcome(
-                null, "BTS: magic $magicHex no es FLAC ni fMP4 remuxeable (codec=${codec ?: "?"})"
-            )
         } catch (t: Throwable) {
-            return FlacOutcome(null, "BTS: ${t.javaClass.simpleName}: ${t.message}")
+            return FlacOutcome(
+                null, "BTS: ${t.javaClass.simpleName}: ${t.message ?: "error"}"
+            )
         } finally {
-            tempFmp4?.delete()
+            // Solo se borran los temporales que no se retornaron con éxito
+            // (en éxito tempFlac se pone a null antes de salir).
             try {
-                conn.disconnect()
+                tempFmp4?.delete()
+            } catch (_: Throwable) {
+            }
+            try {
+                tempFlac?.delete()
             } catch (_: Throwable) {
             }
         }
@@ -320,77 +336,119 @@ class TidalDownloader(
         if (plan.codecs != null && !TidalParsers.codecsLooksFlac(plan.codecs)) {
             return FlacOutcome(null, "DASH: códec no-FLAC (${plan.codecs})")
         }
-        val fmp4 = downloadDashToBytes(session, plan, onProgress)
-            ?: return FlacOutcome(null, "DASH: fallo descargando init/segmentos")
-        val outcome = FlacMuxer.remuxDetailed(fmp4)
-        if (outcome.flac == null) return FlacOutcome(null, "DASH remux: ${outcome.reason}")
-        var temp: File? = null
+        val fmp4 = File(context.cacheDir, "toff_dash_${System.nanoTime()}.fmp4")
+        var tempFlac: File? = null
         try {
-            temp = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
-            temp.writeBytes(outcome.flac)
-            if (!FlacMuxer.validateFlacFile(temp)) {
-                temp.delete()
+            val err = downloadDashToFile(session, plan, fmp4, onProgress)
+            if (err != null) return FlacOutcome(null, "DASH: $err")
+            val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
+            tempFlac = flac
+            val outcome = FlacMuxer.remuxDetailedToFile(fmp4, flac)
+            if (!outcome.ok) {
+                return FlacOutcome(null, "DASH remux: ${outcome.reason}")
+            }
+            if (!FlacMuxer.validateFlacFile(flac)) {
                 return FlacOutcome(null, "DASH remux: FLAC inválido")
             }
-            return FlacOutcome(temp, "DASH fMP4(codecs=${plan.codecs ?: "?"}) → remux FLAC")
-        } catch (_: Throwable) {
-            temp?.delete()
-            return FlacOutcome(null, "DASH: error escribiendo FLAC")
+            tempFlac = null
+            return FlacOutcome(
+                flac,
+                "DASH fMP4(codecs=${plan.codecs ?: "?"}) → remux FLAC"
+            )
+        } catch (t: Throwable) {
+            return FlacOutcome(
+                null, "DASH: ${t.javaClass.simpleName}: ${t.message ?: "error"}"
+            )
+        } finally {
+            try {
+                fmp4.delete()
+            } catch (_: Throwable) {
+            }
+            try {
+                tempFlac?.delete()
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    /** Descarga init + segmentos DASH a un blob fMP4 en memoria (con tope). */
-    private fun downloadDashToBytes(
+    /**
+     * Descarga init + segmentos DASH directamente a un archivo temporal
+     * (streaming, sin acumular el fMP4 en RAM). Cada conexión se desconecta
+     * en [withStream] al terminar o fallar.
+     *
+     * @return null si tuvo éxito; mensaje de error descriptivo si falló.
+     */
+    private fun downloadDashToFile(
         session: TidalAuthManager.Session,
         plan: DashPlan,
+        dest: File,
         onProgress: (Progress) -> Unit
-    ): ByteArray? {
-        val out = ByteArrayOutputStream()
-        var total = 0L
-
-        if (!plan.initTemplate.isNullOrBlank()) {
-            val initUrl = resolveUrl(plan.baseUrl, expandTemplate(plan.initTemplate, plan))
-                ?: return null
-            val initBytes = try {
-                fetchBytes(session, initUrl, MAX_INIT_BYTES)
-            } catch (_: Throwable) {
-                return null
-            }
-            if (initBytes.isEmpty()) return null
-            total += initBytes.size
-            if (total > MAX_FMP4_BYTES) return null
-            out.write(initBytes)
-        }
-
-        val mediaTemplate = plan.mediaTemplate ?: return null
-        val segCount = plan.segmentCount.toInt()
-        for (i in 0 until segCount) {
-            val number = plan.startNumber + i
-            val time = if (i < plan.timelineTs.size) plan.timelineTs[i].toString() else "0"
-            val segUrl = resolveUrl(
-                plan.baseUrl,
-                expandTemplate(mediaTemplate, plan)
-                    .replace("\$Number\$", number.toString())
-                    .replace("\$Time\$", time)
-            ) ?: return null
-            val stream = try {
-                fetchStream(session, segUrl)
-            } catch (_: Throwable) {
-                return null
-            }
-            stream.use { s ->
+    ): String? {
+        try {
+            dest.outputStream().buffered(64 * 1024).use { out ->
                 val buf = ByteArray(32768)
-                while (true) {
-                    val r = s.read(buf)
-                    if (r <= 0) break
-                    total += r
-                    if (total > MAX_FMP4_BYTES) return null
-                    out.write(buf, 0, r)
+                var total = 0L
+
+                if (!plan.initTemplate.isNullOrBlank()) {
+                    val initUrl = resolveUrl(
+                        plan.baseUrl, expandTemplate(plan.initTemplate, plan)
+                    ) ?: return "URL de inicialización no resuelta"
+                    var initBytes = 0L
+                    withStream(session, initUrl) { input ->
+                        while (true) {
+                            val r = input.read(buf)
+                            if (r <= 0) break
+                            initBytes += r
+                            total += r
+                            if (initBytes > MAX_INIT_BYTES) {
+                                throw IOException("init DASH demasiado grande (>${MAX_INIT_BYTES} B)")
+                            }
+                            if (total > MAX_FMP4_BYTES) {
+                                throw IOException("fMP4 DASH demasiado grande (>${MAX_FMP4_BYTES} B)")
+                            }
+                            out.write(buf, 0, r)
+                        }
+                    }
+                    if (initBytes <= 0L) return "init DASH vacío"
+                }
+
+                val mediaTemplate = plan.mediaTemplate ?: return "DASH sin plantilla de segmentos"
+                if (plan.segmentCount > Int.MAX_VALUE.toLong()) return "DASH con demasiados segmentos"
+                val segCount = plan.segmentCount.toInt()
+                for (i in 0 until segCount) {
+                    val number = plan.startNumber + i
+                    val time = if (i < plan.timelineTs.size) {
+                        plan.timelineTs[i].toString()
+                    } else "0"
+                    val segUrl = resolveUrl(
+                        plan.baseUrl,
+                        expandTemplate(mediaTemplate, plan)
+                            .replace("\$Number\$", number.toString())
+                            .replace("\$Time\$", time)
+                    ) ?: return "URL de segmento no resuelta"
+                    withStream(session, segUrl) { input ->
+                        while (true) {
+                            val r = input.read(buf)
+                            if (r <= 0) break
+                            total += r
+                            if (total > MAX_FMP4_BYTES) {
+                                throw IOException("fMP4 DASH demasiado grande (>${MAX_FMP4_BYTES} B)")
+                            }
+                            out.write(buf, 0, r)
+                        }
+                    }
+                    onProgress(
+                        Progress(
+                            "dash",
+                            ((i + 1) * 100 / segCount.coerceAtLeast(1)).coerceIn(0, 100)
+                        )
+                    )
                 }
             }
-            onProgress(Progress("dash", ((i + 1) * 100 / segCount.coerceAtLeast(1)).coerceIn(0, 100)))
+            return null
+        } catch (t: Throwable) {
+            return "${t.javaClass.simpleName}: ${t.message ?: "error descargando DASH"}"
         }
-        return out.toByteArray()
     }
 
     private fun saveFlacToDest(
@@ -645,34 +703,33 @@ class TidalDownloader(
 
     // --- HTTP helpers ---
 
-    private fun fetchBytes(session: TidalAuthManager.Session, url: String, maxBytes: Int): ByteArray {
+    private inline fun <T> withConnection(
+        session: TidalAuthManager.Session,
+        url: String,
+        block: (HttpURLConnection) -> T
+    ): T {
         val conn = api.openWithRedirects(url, session)
         try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code en $url")
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(16384)
-            conn.inputStream.use { input ->
-                while (true) {
-                    val r = input.read(buf)
-                    if (r <= 0) break
-                    out.write(buf, 0, r)
-                    if (out.size() > maxBytes) throw IOException("inicialización excesiva")
-                }
-            }
-            return out.toByteArray()
+            return block(conn)
         } finally {
-            conn.disconnect()
+            try {
+                conn.disconnect()
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun fetchStream(session: TidalAuthManager.Session, url: String): InputStream {
-        val conn = api.openWithRedirects(url, session)
+    /**
+     * Abre [url] en streaming y garantiza cerrar el InputStream y llamar a
+     * [HttpURLConnection.disconnect] en `finally` (evita fugas de sockets/TLS).
+     */
+    private inline fun <T> withStream(
+        session: TidalAuthManager.Session,
+        url: String,
+        block: (InputStream) -> T
+    ): T = withConnection(session, url) { conn ->
         val code = conn.responseCode
-        if (code !in 200..299) {
-            conn.disconnect()
-            throw IOException("HTTP $code en $url")
-        }
-        return conn.inputStream
+        if (code !in 200..299) throw IOException("HTTP $code en $url")
+        conn.inputStream.use { input -> block(input) }
     }
 }
