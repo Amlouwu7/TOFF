@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import com.amlouwu7.toff.library.Track
 import com.amlouwu7.toff.metadata.FlacTags
+import com.amlouwu7.toff.metadata.MetadataResolver
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -261,8 +262,23 @@ class CoverArtManager(private val context: Context) {
         return try {
             val f = File(path)
             val dir = f.parentFile ?: return null
-            val base = File(dir, f.nameWithoutExtension + ".jpg")
-            if (base.isFile && base.canRead()) return base.readBytes()
+            val stems = LinkedHashSet<String>()
+            if (f.nameWithoutExtension.isNotBlank()) stems.add(f.nameWithoutExtension)
+            val displayStem = track.displayName.substringBeforeLast('.', track.displayName).trim()
+            if (displayStem.isNotEmpty()) stems.add(displayStem)
+            // 1) Carátula exacta para ESTE archivo (válida incluso en carpetas compartidas).
+            for (stem in stems) {
+                for (ext in listOf("jpg", "jpeg", "png")) {
+                    val exact = File(dir, "$stem.$ext")
+                    if (exact.isFile && exact.canRead()) return exact.readBytes()
+                }
+            }
+            // 2) Carpetas compartidas (Music/TOFF, Download, …): nunca reutilizar
+            //    una imagen suelta para todas las pistas.
+            if (MetadataResolver.isGenericFolderName(dir.name)) return null
+            val hasSubdirs = dir.listFiles()?.any { it.isDirectory } == true
+            // Solo se aceptan cover/folder en una carpeta hoja de un único álbum.
+            if (hasSubdirs) return null
             val names = arrayOf(
                 "cover.jpg", "cover.png", "folder.jpg", "folder.png",
                 "front.jpg", "front.png", "album.jpg"
@@ -271,25 +287,45 @@ class CoverArtManager(private val context: Context) {
                 val c = File(dir, n)
                 if (c.isFile && c.canRead()) return c.readBytes()
             }
-            dir.listFiles()
-                ?.filter {
-                    it.isFile && it.canRead() && it.name.lowercase().let { n ->
-                        n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png")
-                    }
-                }
-                ?.minByOrNull { it.name }
-                ?.readBytes()
+            null
         } catch (_: Throwable) {
             null
         }
     }
 
+    private fun resolvedArtistTitle(track: Track): Pair<String, String> {
+        val displayBase = track.displayName.substringBeforeLast('.', track.displayName).trim()
+        var title = MetadataResolver.cleanTag(track.title)
+        var artist = MetadataResolver.cleanTag(track.artist)
+        if (artist.isEmpty()) {
+            MetadataResolver.splitArtistTitle(title)?.let { (a, t) ->
+                artist = a
+                title = t
+            }
+        }
+        if (artist.isEmpty()) {
+            MetadataResolver.splitArtistTitle(displayBase)?.let { (a, t) ->
+                artist = a
+                if (title.isEmpty() || title.equals(displayBase, ignoreCase = true)) {
+                    title = t
+                }
+            }
+        }
+        if (title.isEmpty()) title = MetadataResolver.cleanTag(displayBase)
+        return artist to title
+    }
+
     private fun cacheKey(track: Track): String {
-        val artist = track.artist.trim().lowercase()
-        val album = track.album.trim().lowercase()
-        return if (album.isNotEmpty()) {
+        val (artistRaw, _) = resolvedArtistTitle(track)
+        val artist = artistRaw.trim().lowercase()
+        val album = MetadataResolver.cleanAlbum(track.album, track.filePath).trim().lowercase()
+        return if (artist.isNotEmpty() && album.isNotEmpty() &&
+            !MetadataResolver.isFolderLikeAlbum(album, track.filePath)
+        ) {
             Integer.toHexString("album|$artist|$album".hashCode())
         } else {
+            // Falta artista o álbum real (o era el nombre de la carpeta):
+            // clave por pista para no colapsar toda la biblioteca en 1.
             Integer.toHexString(track.uri.toString().hashCode())
         }
     }
@@ -350,9 +386,8 @@ class CoverArtManager(private val context: Context) {
     // ================= Fuentes de descarga (mismas que toff_ui.py) =================
 
     private fun fetchCoverBytes(track: Track): ByteArray? {
-        val artist = track.artist.trim()
-        val album = track.album.trim()
-        val title = track.title.trim()
+        val (artist, title) = resolvedArtistTitle(track)
+        val album = MetadataResolver.cleanAlbum(track.album, track.filePath)
         val queries = ArrayList<Pair<String, String>>()
         if (artist.isNotEmpty() && album.isNotEmpty()) {
             queries.add("album" to "$artist $album".trim())

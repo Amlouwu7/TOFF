@@ -3,8 +3,10 @@ package com.amlouwu7.toff.media
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import com.amlouwu7.toff.library.Track
 import com.amlouwu7.toff.metadata.FlacTags
+import com.amlouwu7.toff.metadata.MetadataResolver
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -48,10 +50,36 @@ class LyricsManager(private val context: Context) {
         val total: Int = 0,
         val ok: Int = 0,
         val skip: Int = 0,
+        val errors: Int = 0,
+        val notFound: Int = 0,
+        val diagnostics: String = "",
         val message: String = ""
     )
 
+    private enum class RemoteOutcome { NONE, OK, NOT_FOUND, HTTP_ERROR, SKIPPED }
+
+    private data class FetchResult(
+        val raw: String,
+        val outcome: RemoteOutcome,
+        val detail: String = ""
+    )
+
+    private data class LoadResult(
+        val lyrics: Lyrics,
+        val outcome: RemoteOutcome,
+        val detail: String = ""
+    )
+
+    private data class HttpJson(
+        val body: Any?,
+        val status: Int,
+        val error: String? = null
+    ) {
+        val ok: Boolean get() = status in 200..299 && error == null
+    }
+
     companion object {
+        private const val TAG = "LyricsManager"
         private const val USER_AGENT = "TOFF/1.3 (Android)"
         private val TS_REGEX = Regex("\\[(\\d{1,3}):(\\d{1,2}(?:\\.\\d{1,3})?)\\]")
         private val META_REGEX = Regex("^\\[[A-Za-z]+:[^\\]]*\\]$")
@@ -149,7 +177,8 @@ class LyricsManager(private val context: Context) {
         }
         if (shouldStart) {
             executor.execute {
-                val lyrics = loadSync(track, allowRemote = true)
+                val result = loadSyncDetailed(track, allowRemote = true)
+                val lyrics = result.lyrics
                 cache[key] = lyrics
                 val callbacks = pending.remove(key)
                 callbacks?.forEach { cb ->
@@ -180,7 +209,11 @@ class LyricsManager(private val context: Context) {
         executor.execute {
             var ok = 0
             var skip = 0
+            var errors = 0
+            var notFound = 0
             var done = 0
+            var errorDetail = ""
+            var notFoundDetail = ""
             try {
                 for ((idx, tr) in snapshot.withIndex()) {
                     if (batchState.cancelRequested) break
@@ -188,16 +221,37 @@ class LyricsManager(private val context: Context) {
                         skip++
                     } else {
                         val key = tr.uri.toString()
-                        val lyr = loadSync(tr, allowRemote = true)
-                        if (lyr.status == Status.READY) {
-                            cache[key] = lyr
+                        val res = loadSyncDetailed(tr, allowRemote = true)
+                        if (res.lyrics.status == Status.READY) {
+                            cache[key] = res.lyrics
                             ok++
+                        } else {
+                            val label = MetadataResolver.cleanTag(tr.title)
+                                .ifEmpty { tr.displayName.ifBlank { tr.uri.toString() } }
+                            when (res.outcome) {
+                                RemoteOutcome.HTTP_ERROR -> {
+                                    errors++
+                                    if (errorDetail.isEmpty()) {
+                                        errorDetail = "$label: ${res.detail.ifBlank { "error HTTP" }}"
+                                    }
+                                }
+                                RemoteOutcome.NOT_FOUND, RemoteOutcome.SKIPPED -> {
+                                    notFound++
+                                    if (notFoundDetail.isEmpty()) {
+                                        notFoundDetail = "$label: ${res.detail.ifBlank { "no encontrada" }}"
+                                    }
+                                }
+                                else -> {}
+                            }
                         }
                     }
                     done = idx + 1
+                    val errSuffix = if (errors > 0) ", $errors err HTTP" else ""
                     batchState = batchState.copy(
                         done = done, ok = ok, skip = skip,
-                        message = "Descargando letras: $done/${snapshot.size} ($ok ok)"
+                        errors = errors, notFound = notFound,
+                        diagnostics = errorDetail.ifEmpty { notFoundDetail },
+                        message = "Descargando letras: $done/${snapshot.size} ($ok ok$errSuffix)"
                     )
                     publishBatch()
                     try {
@@ -209,11 +263,22 @@ class LyricsManager(private val context: Context) {
             } finally {
                 val canceled = batchState.cancelRequested
                 val prefix = if (canceled) "Cancelado" else "Listo"
+                val diagnostics = errorDetail.ifEmpty { notFoundDetail }
+                val detailSuffix = if (diagnostics.isNotEmpty()) {
+                    " · ${diagnostics.take(120)}"
+                } else ""
+                val message =
+                    "$prefix: $ok letras descargadas, $skip ya locales, " +
+                    "$errors errores HTTP, $notFound no encontradas " +
+                    "($done/${snapshot.size})$detailSuffix"
+                Log.i(TAG, message)
                 batchState = batchState.copy(
                     running = false,
                     cancelRequested = false,
                     done = done, ok = ok, skip = skip,
-                    message = "$prefix: $ok letras descargadas, $skip ya locales ($done/${snapshot.size})"
+                    errors = errors, notFound = notFound,
+                    diagnostics = diagnostics,
+                    message = message
                 )
                 publishBatch()
             }
@@ -233,20 +298,23 @@ class LyricsManager(private val context: Context) {
         return embeddedLyrics(track).isNotEmpty()
     }
 
-    private fun loadSync(track: Track, allowRemote: Boolean): Lyrics {
+    private fun loadSyncDetailed(track: Track, allowRemote: Boolean): LoadResult {
         val key = track.uri.toString()
         // (a) archivo local junto a la pista
         findLocalFile(track)?.let { f ->
             try {
                 val lyr = parseLrc(f.readText(Charsets.UTF_8)).copy(source = "archivo local")
-                return lyr
+                return LoadResult(lyr, RemoteOutcome.NONE)
             } catch (_: Throwable) {
             }
         }
         // (b) caché local
         findCacheFile(track)?.let { f ->
             try {
-                return parseLrc(f.readText(Charsets.UTF_8)).copy(source = "caché local")
+                return LoadResult(
+                    parseLrc(f.readText(Charsets.UTF_8)).copy(source = "caché local"),
+                    RemoteOutcome.NONE
+                )
             } catch (_: Throwable) {
             }
         }
@@ -255,17 +323,22 @@ class LyricsManager(private val context: Context) {
         if (emb.isNotEmpty()) {
             val lyr = parseLrc(emb).copy(source = "FLAC incrustado")
             writeCache(key, emb)
-            return lyr
+            return LoadResult(lyr, RemoteOutcome.NONE)
         }
         // (d) LRCLIB en segundo plano
         if (allowRemote) {
-            val raw = fetchLrclib(track)
-            if (raw.isNotEmpty()) {
-                writeCache(key, raw)
-                return parseLrc(raw).copy(source = "LRCLIB")
+            val fetched = fetchLrclibDetailed(track)
+            if (fetched.raw.isNotEmpty()) {
+                writeCache(key, fetched.raw)
+                return LoadResult(
+                    parseLrc(fetched.raw).copy(source = "LRCLIB"),
+                    RemoteOutcome.OK,
+                    fetched.detail
+                )
             }
+            return LoadResult(Lyrics(Status.NONE), fetched.outcome, fetched.detail)
         }
-        return Lyrics(Status.NONE)
+        return LoadResult(Lyrics(Status.NONE), RemoteOutcome.NONE)
     }
 
     private fun embeddedLyrics(track: Track): String {
@@ -314,43 +387,143 @@ class LyricsManager(private val context: Context) {
     private fun cacheKey(track: Track): String =
         Integer.toHexString(track.uri.toString().hashCode())
 
-    private fun fetchLrclib(track: Track): String {
-        val title = track.title.trim()
-        val artist = track.artist.trim()
-        if (title.isEmpty() || artist.isEmpty()) return ""
+    /** Resuelve artista/título limpios, con fallback "Artista - Título". */
+    private fun resolveSong(track: Track): Pair<String, String> {
+        val displayBase = track.displayName.substringBeforeLast('.', track.displayName).trim()
+        var title = MetadataResolver.cleanTag(track.title)
+        var artist = MetadataResolver.cleanTag(track.artist)
+        if (artist.isEmpty()) {
+            MetadataResolver.splitArtistTitle(title)?.let { (a, t) ->
+                artist = a
+                title = t
+            }
+        }
+        if (artist.isEmpty()) {
+            MetadataResolver.splitArtistTitle(displayBase)?.let { (a, t) ->
+                artist = a
+                if (title.isEmpty() || title.equals(displayBase, ignoreCase = true)) {
+                    title = t
+                }
+            }
+        }
+        if (title.isEmpty()) title = MetadataResolver.cleanTag(displayBase)
+        return artist to title
+    }
+
+    private fun pickLyrics(obj: JSONObject?): String {
+        return (obj?.optString("syncedLyrics").orEmpty().ifBlank {
+            obj?.optString("plainLyrics").orEmpty()
+        }).trim()
+    }
+
+    private fun fetchLrclibDetailed(track: Track): FetchResult {
+        val (artist, title) = resolveSong(track)
+        if (title.isEmpty()) {
+            return FetchResult("", RemoteOutcome.SKIPPED, "sin título/artista resolubles")
+        }
+        val album = MetadataResolver.cleanAlbum(track.album, track.filePath)
         val dur = (track.durationMs / 1000L).coerceAtLeast(0L)
-        // 1) /api/get con metadatos exactos
-        try {
+        val notes = ArrayList<String>()
+        var sawHttpError = false
+        var sawNotFound = false
+
+        fun httpNote(label: String, res: HttpJson): String {
+            val status = if (res.status > 0) "HTTP ${res.status}" else "red"
+            val err = res.error?.takeIf { res.status == 0 || !it.startsWith("HTTP ") }
+            return "$label=$status${if (err != null) "($err)" else ""}"
+        }
+
+        if (artist.isNotEmpty()) {
+            // 1) /api/get con metadatos exactos
             val q = buildString {
                 append("artist_name=").append(encode(artist))
                 append("&track_name=").append(encode(title))
-                if (track.album.isNotBlank()) append("&album_name=").append(encode(track.album.trim()))
+                if (album.isNotEmpty()) append("&album_name=").append(encode(album))
                 if (dur > 0L) append("&duration=").append(dur)
             }
-            val data = httpGetJson("https://lrclib.net/api/get?$q") as? JSONObject
-            val raw = (data?.optString("syncedLyrics").orEmpty().ifBlank {
-                data?.optString("plainLyrics").orEmpty()
-            }).trim()
-            if (raw.isNotEmpty()) return raw
-        } catch (_: Throwable) {
-        }
-        // 2) /api/search (fallback)
-        try {
-            val q2 = "artist_name=" + encode(artist) + "&track_name=" + encode(title)
-            val arr = httpGetJson("https://lrclib.net/api/search?$q2") as? JSONArray ?: return ""
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val raw = (item.optString("syncedLyrics").ifBlank {
-                    item.optString("plainLyrics")
-                }).trim()
-                if (raw.isNotEmpty()) return raw
+            val getRes = httpGetJsonResult("https://lrclib.net/api/get?$q")
+            if (getRes.ok) {
+                val data = getRes.body as? JSONObject
+                if (data != null) {
+                    val raw = pickLyrics(data)
+                    if (raw.isNotEmpty()) return FetchResult(raw, RemoteOutcome.OK, "get OK")
+                    sawNotFound = true
+                    notes.add("get=vacío")
+                } else {
+                    sawHttpError = true
+                    notes.add("get=respuesta inesperada")
+                }
+            } else if (getRes.status == 404) {
+                sawNotFound = true
+                notes.add("get=404")
+            } else {
+                sawHttpError = true
+                notes.add(httpNote("get", getRes))
             }
-        } catch (_: Throwable) {
+
+            // 2) /api/search por artista + título
+            val q2 = "artist_name=" + encode(artist) + "&track_name=" + encode(title)
+            val searchRes = searchLrclib("https://lrclib.net/api/search?$q2", "search")
+            if (searchRes.raw.isNotEmpty()) {
+                return FetchResult(searchRes.raw, RemoteOutcome.OK, searchRes.note)
+            }
+            if (searchRes.httpError) sawHttpError = true
+            if (searchRes.notFound) sawNotFound = true
+            if (searchRes.note.isNotEmpty()) notes.add(searchRes.note)
+        } else {
+            // Sin artista: /api/search?q=título
+            val q3 = "q=" + encode(title)
+            val searchRes = searchLrclib("https://lrclib.net/api/search?$q3", "search(q)")
+            if (searchRes.raw.isNotEmpty()) {
+                return FetchResult(searchRes.raw, RemoteOutcome.OK, searchRes.note)
+            }
+            if (searchRes.httpError) sawHttpError = true
+            if (searchRes.notFound) sawNotFound = true
+            if (searchRes.note.isNotEmpty()) notes.add(searchRes.note)
         }
-        return ""
+
+        val detail = notes.joinToString("; ").take(160).ifEmpty { "sin resultados" }
+        val outcome = when {
+            sawHttpError -> RemoteOutcome.HTTP_ERROR
+            sawNotFound -> RemoteOutcome.NOT_FOUND
+            else -> RemoteOutcome.NOT_FOUND
+        }
+        val label = if (artist.isNotEmpty()) "$artist - $title" else title
+        return FetchResult("", outcome, "$label → $detail")
     }
 
-    private fun httpGetJson(url: String): Any? {
+    private data class SearchOutcome(
+        val raw: String = "",
+        val httpError: Boolean = false,
+        val notFound: Boolean = false,
+        val note: String = ""
+    )
+
+    private fun searchLrclib(url: String, label: String): SearchOutcome {
+        val res = httpGetJsonResult(url)
+        if (!res.ok) {
+            if (res.status == 404) {
+                return SearchOutcome(notFound = true, note = "$label=404")
+            }
+            val status = if (res.status > 0) "HTTP ${res.status}" else "red"
+            val err = res.error?.takeIf { res.status == 0 || !it.startsWith("HTTP ") }
+            return SearchOutcome(
+                httpError = true,
+                note = "$label=$status${if (err != null) "($err)" else ""}"
+            )
+        }
+        val arr = res.body as? JSONArray
+            ?: return SearchOutcome(httpError = true, note = "$label=respuesta inesperada")
+        if (arr.length() == 0) return SearchOutcome(notFound = true, note = "$label=0")
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val raw = pickLyrics(item)
+            if (raw.isNotEmpty()) return SearchOutcome(raw = raw, note = "$label OK")
+        }
+        return SearchOutcome(notFound = true, note = "$label=sin letra")
+    }
+
+    private fun httpGetJsonResult(url: String): HttpJson {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -361,16 +534,23 @@ class LyricsManager(private val context: Context) {
                 setRequestProperty("Accept", "application/json")
             }
             val code = conn.responseCode
-            if (code !in 200..299) return null
+            if (code !in 200..299) {
+                return HttpJson(null, code, "HTTP $code")
+            }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val trimmed = body.trim()
-            when {
-                trimmed.startsWith("[") -> JSONArray(trimmed)
-                trimmed.startsWith("{") -> JSONObject(trimmed)
+            val parsed: Any? = when {
+                trimmed.startsWith("[") -> try { JSONArray(trimmed) } catch (_: Throwable) { null }
+                trimmed.startsWith("{") -> try { JSONObject(trimmed) } catch (_: Throwable) { null }
                 else -> null
             }
-        } catch (_: Throwable) {
-            null
+            if (parsed == null) {
+                HttpJson(null, code, "respuesta no JSON")
+            } else {
+                HttpJson(parsed, code, null)
+            }
+        } catch (t: Throwable) {
+            HttpJson(null, 0, "${t.javaClass.simpleName}: ${t.message ?: "red"}")
         } finally {
             try {
                 conn?.disconnect()

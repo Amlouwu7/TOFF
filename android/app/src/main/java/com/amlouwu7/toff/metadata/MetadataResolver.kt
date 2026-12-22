@@ -3,6 +3,7 @@ package com.amlouwu7.toff.metadata
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import com.amlouwu7.toff.library.Track
+import java.io.File
 
 /**
  * Metadatos reales de una pista (TITLE / ARTIST / ALBUM / duración).
@@ -28,6 +29,17 @@ object MetadataResolver {
         "null", "none", "n/a", "va"
     )
 
+    /**
+     * Nombres de carpeta contenedores que MediaStore suele devolver como
+     * ALBUM cuando el archivo no tiene tag: nunca son un álbum real.
+     */
+    private val GENERIC_FOLDER_NAMES = setOf(
+        "toff", "music", "música", "musica", "download", "downloads",
+        "descargas", "audio", "audios", "flac", "flacs", "songs",
+        "media", "storage", "emulated", "0", "documents", "documentos",
+        "recordings", "grabaciones", "mi música", "mi musica", "dcim"
+    )
+
     fun cleanTag(raw: String?): String {
         val v = raw?.trim().orEmpty()
         if (v.isEmpty()) return ""
@@ -36,10 +48,60 @@ object MetadataResolver {
         return v
     }
 
+    /** ¿[name] es un nombre genérico de carpeta contenedora (no un álbum)? */
+    fun isGenericFolderName(name: String?): Boolean {
+        val n = name?.trim()?.lowercase().orEmpty()
+        return n.isNotEmpty() && GENERIC_FOLDER_NAMES.contains(n)
+    }
+
+    /**
+     * ¿[album] coincide con el nombre de la carpeta padre de [filePath] o es
+     * un nombre genérico tipo "TOFF"/"Music"/"Download"?
+     */
+    fun isFolderLikeAlbum(album: String?, filePath: String = ""): Boolean {
+        val a = album?.trim()?.lowercase().orEmpty()
+        if (a.isEmpty()) return false
+        if (GENERIC_FOLDER_NAMES.contains(a)) return true
+        val path = filePath.trim()
+        if (path.isNotEmpty()) {
+            val parentName = try {
+                File(path).parentFile?.name
+            } catch (_: Throwable) {
+                null
+            }
+            if (!parentName.isNullOrBlank() && a == parentName.trim().lowercase()) return true
+        }
+        return false
+    }
+
+    /** Limpia un ALBUM y descarta falsos álbumes derivados de la carpeta. */
+    fun cleanAlbum(raw: String?, filePath: String = ""): String {
+        val v = cleanTag(raw)
+        if (v.isEmpty()) return ""
+        return if (isFolderLikeAlbum(v, filePath)) "" else v
+    }
+
+    /**
+     * Detecta el patrón "Artista - Título" usando el PRIMER separador " - ".
+     * Devuelve (artist, title) o null si no aplica.
+     */
+    fun splitArtistTitle(raw: String): Pair<String, String>? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        val idx = s.indexOf(" - ")
+        if (idx <= 0) return null
+        val artist = s.substring(0, idx).trim()
+        val title = s.substring(idx + 3).trim()
+        if (artist.isEmpty() || title.isEmpty()) return null
+        return artist to title
+    }
+
     fun needsLookup(track: Track): Boolean {
+        val album = cleanTag(track.album)
         return cleanTag(track.title).isEmpty() ||
             cleanTag(track.artist).isEmpty() ||
-            cleanTag(track.album).isEmpty() ||
+            album.isEmpty() ||
+            isFolderLikeAlbum(album, track.filePath) ||
             track.durationMs <= 0L
     }
 
@@ -57,7 +119,10 @@ object MetadataResolver {
                 if (artist.isEmpty()) {
                     artist = cleanTag(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST))
                 }
-                album = cleanTag(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM))
+                album = cleanAlbum(
+                    mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM),
+                    track.filePath
+                )
                 duration = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                     ?.toLongOrNull() ?: 0L
             } finally {
@@ -77,7 +142,7 @@ object MetadataResolver {
                 if (artist.isEmpty()) {
                     artist = cleanTag(info.comment("ARTIST", "ALBUMARTIST", "ALBUM ARTIST"))
                 }
-                if (album.isEmpty()) album = cleanTag(info.comment("ALBUM"))
+                if (album.isEmpty()) album = cleanAlbum(info.comment("ALBUM"), track.filePath)
             }
         }
         return Tags(title, artist, album, duration)
@@ -93,17 +158,33 @@ object MetadataResolver {
         val tags = readTags(context, track)
         val cleanTitle = cleanTag(track.title)
         val cleanArtist = cleanTag(track.artist)
-        val cleanAlbum = cleanTag(track.album)
+        val cleanAlbum = cleanAlbum(track.album, track.filePath)
         val fallbackTitle = track.displayName.substringBeforeLast('.', track.displayName).trim()
-        val title = when {
+        var title = when {
             cleanTitle.isEmpty() -> tags.title.ifEmpty { fallbackTitle.ifEmpty { "Sin título" } }
             cleanTitle.equals(fallbackTitle, ignoreCase = true) && tags.title.isNotEmpty() -> tags.title
             else -> cleanTitle
         }
+        var artist = cleanArtist.ifEmpty { tags.artist }
+        if (artist.isEmpty()) {
+            // Recupera "Artista - Título" del título o del nombre de archivo.
+            for (cand in listOf(cleanTitle, fallbackTitle, title)) {
+                if (cand.isEmpty() || cand == "Sin título") continue
+                val split = splitArtistTitle(cand) ?: continue
+                val wasFromCandidate = title.isEmpty() ||
+                    title.equals(cand, ignoreCase = true) ||
+                    cleanTitle.isEmpty() ||
+                    title.equals(fallbackTitle, ignoreCase = true)
+                artist = split.first
+                if (wasFromCandidate) title = split.second
+                break
+            }
+        }
+        val album = cleanAlbum.ifEmpty { tags.album }
         val out = track.copy(
             title = title,
-            artist = cleanArtist.ifEmpty { tags.artist },
-            album = cleanAlbum.ifEmpty { tags.album },
+            artist = artist,
+            album = album,
             durationMs = if (track.durationMs > 0L) track.durationMs else tags.durationMs
         )
         return if (out == track) track else out

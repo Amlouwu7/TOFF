@@ -20,11 +20,73 @@ object FlacMuxer {
     /** Magic bytes "fLaC" = 0x66 0x4C 0x61 0x43. */
     private val FLAC_MAGIC = byteArrayOf(0x66, 0x4C, 0x61, 0x43)
 
-    /** Cabecera FLAC nativa: magic(4) + metadata block(4) + STREAMINFO(34). */
-    private const val HEADER_BYTES = 4 + 4 + 34
+    /** Cabecera fija: magic(4) + metadata block(4) + STREAMINFO(34). */
+    private const val STREAMINFO_HEADER_BYTES = 4 + 4 + 34
 
     /** Límite de seguridad para evitar overflow / OOM en remux. */
     private const val MAX_REMUX_BYTES = 1024L * 1024L * 1024L
+
+    /** Tags Vorbis mínimos para un FLAC descargado. */
+    data class VorbisTags(
+        val title: String = "",
+        val artist: String = "",
+        val album: String = ""
+    )
+
+    private data class MetaBlock(
+        val type: Int,
+        val length: Int,
+        val dataOffset: Long
+    )
+
+    /** Cabecera de 4 bytes de un metadata block FLAC (last | type | length 24-bit BE). */
+    private fun metadataHeader(last: Boolean, type: Int, length: Int): ByteArray {
+        val b0 = (if (last) 0x80 else 0) or (type and 0x7F)
+        return byteArrayOf(
+            b0.toByte(),
+            ((length ushr 16) and 0xFF).toByte(),
+            ((length ushr 8) and 0xFF).toByte(),
+            (length and 0xFF).toByte()
+        )
+    }
+
+    /**
+     * Construye el payload de un bloque VORBIS_COMMENT (tipo 4) válido:
+     * vendor string little-endian + lista de comentarios KEY=VALUE UTF-8.
+     */
+    fun buildVorbisComment(tags: VorbisTags, vendor: String = "TOFF"): ByteArray {
+        val vendorBytes = vendor.toByteArray(Charsets.UTF_8)
+        val comments = ArrayList<ByteArray>()
+        fun add(key: String, value: String) {
+            val v = value.trim()
+            if (v.isNotEmpty()) comments.add("$key=$v".toByteArray(Charsets.UTF_8))
+        }
+        add("TITLE", tags.title)
+        add("ARTIST", tags.artist)
+        add("ALBUM", tags.album)
+
+        var total = 4 + vendorBytes.size + 4
+        for (c in comments) total += 4 + c.size
+        val out = ByteArray(total)
+        var pos = 0
+        fun writeU32LE(v: Int) {
+            out[pos] = (v and 0xFF).toByte()
+            out[pos + 1] = ((v ushr 8) and 0xFF).toByte()
+            out[pos + 2] = ((v ushr 16) and 0xFF).toByte()
+            out[pos + 3] = ((v ushr 24) and 0xFF).toByte()
+            pos += 4
+        }
+        writeU32LE(vendorBytes.size)
+        vendorBytes.copyInto(out, pos)
+        pos += vendorBytes.size
+        writeU32LE(comments.size)
+        for (c in comments) {
+            writeU32LE(c.size)
+            c.copyInto(out, pos)
+            pos += c.size
+        }
+        return out
+    }
 
     /** ¿[data] desde [offset] empieza con el magic "fLaC"? */
     fun isFlacMagic(data: ByteArray, offset: Int = 0): Boolean {
@@ -104,7 +166,8 @@ object FlacMuxer {
         }
     }
 
-    fun remuxFlacFromFmp4(data: ByteArray): ByteArray? = remuxDetailed(data).flac
+    fun remuxFlacFromFmp4(data: ByteArray, tags: VorbisTags = VorbisTags()): ByteArray? =
+        remuxDetailed(data, tags).flac
 
     /**
      * Remux FLAC-in-fMP4/MP4 → .flac nativo, con motivo exacto de fallo.
@@ -119,13 +182,15 @@ object FlacMuxer {
      * copian los mdat directamente sobre ella (sin ByteArrayOutputStream ni
      * buffer intermedio de frames).
      */
-    fun remuxDetailed(data: ByteArray): RemuxOutcome {
+    fun remuxDetailed(data: ByteArray, tags: VorbisTags = VorbisTags()): RemuxOutcome {
         if (data.isEmpty()) return RemuxOutcome(null, "entrada vacía")
         val streamInfo = findStreamInfo(data)
             ?: return RemuxOutcome(null, "no se halló STREAMINFO (bloque metadata tipo 0 len 34)")
         if (!isPlausibleStreamInfo(streamInfo)) {
             return RemuxOutcome(null, "STREAMINFO hallado pero implausible")
         }
+        val commentData = buildVorbisComment(tags)
+        val headerBytes = STREAMINFO_HEADER_BYTES + 4 + commentData.size
 
         var totalFrames = 0L
         var firstPayload = -1
@@ -144,7 +209,7 @@ object FlacMuxer {
         }
         if (!foundMdat) return RemuxOutcome(null, "no se halló ninguna caja mdat")
         if (totalFrames <= 0L) return RemuxOutcome(null, "mdat(s) sin frames")
-        if (tooLarge || totalFrames > (Int.MAX_VALUE - HEADER_BYTES).toLong()) {
+        if (tooLarge || totalFrames > (Int.MAX_VALUE - headerBytes).toLong()) {
             return RemuxOutcome(null, "frames demasiado grandes para remux en memoria ($totalFrames B)")
         }
         if (firstPayload < 0 || !hasFlacFrameSync(data, firstPayload)) {
@@ -158,18 +223,20 @@ object FlacMuxer {
             )
         }
 
-        val result = ByteArray(HEADER_BYTES + totalFrames.toInt())
+        val result = ByteArray(headerBytes + totalFrames.toInt())
         var outPos = 0
         FLAC_MAGIC.copyInto(result, outPos)
         outPos += 4
-        // Bloque STREAMINFO marcado como último metadata block (0x80), tipo 0,
-        // longitud 34 (0x000022 big-endian). Tras él vienen los frames.
-        result[outPos++] = 0x80.toByte()
-        result[outPos++] = 0x00
-        result[outPos++] = 0x00
-        result[outPos++] = 0x22
+        // STREAMINFO (tipo 0, NO último: bit 0x80 apagado).
+        metadataHeader(last = false, type = 0, length = 34).copyInto(result, outPos)
+        outPos += 4
         streamInfo.copyInto(result, outPos)
         outPos += streamInfo.size
+        // VORBIS_COMMENT (tipo 4, último: bit 0x80 encendido) con TITLE/ARTIST/ALBUM.
+        metadataHeader(last = true, type = 4, length = commentData.size).copyInto(result, outPos)
+        outPos += 4
+        commentData.copyInto(result, outPos)
+        outPos += commentData.size
 
         var copied = 0L
         walkBoxes(data, 0, data.size) { type, payloadStart, payloadEnd ->
@@ -183,9 +250,9 @@ object FlacMuxer {
             }
         }
         if (copied != totalFrames) return RemuxOutcome(null, "mdat inconsistente durante copia")
-        if (result.size <= HEADER_BYTES) return RemuxOutcome(null, "salida truncada (sin frames)")
+        if (result.size <= headerBytes) return RemuxOutcome(null, "salida truncada (sin frames)")
         if (!isFlacMagic(result)) return RemuxOutcome(null, "salida sin magic fLaC")
-        if (!hasFlacFrameSync(result, HEADER_BYTES)) {
+        if (!hasFlacFrameSync(result, headerBytes)) {
             return RemuxOutcome(null, "sección de frames sin sync tras cabecera")
         }
         return RemuxOutcome(result, null)
@@ -195,7 +262,11 @@ object FlacMuxer {
      * Remux FLAC-in-fMP4 → .flac leyendo/escribiendo por bloques desde disco.
      * Evita cargar el fMP4 completo (cientos de MB) y el FLAC completo en RAM.
      */
-    fun remuxDetailedToFile(input: File, output: File): FileRemuxOutcome {
+    fun remuxDetailedToFile(
+        input: File,
+        output: File,
+        tags: VorbisTags = VorbisTags()
+    ): FileRemuxOutcome {
         if (!input.exists() || input.length() <= 0L) {
             return FileRemuxOutcome.failure("entrada vacía")
         }
@@ -208,6 +279,8 @@ object FlacMuxer {
             if (!isPlausibleStreamInfo(streamInfo)) {
                 return FileRemuxOutcome.failure("STREAMINFO hallado pero implausible")
             }
+            val commentData = buildVorbisComment(tags)
+            val headerBytes = STREAMINFO_HEADER_BYTES + 4 + commentData.size
             RandomAccessFile(input, "r").use { raf ->
                 val length = raf.length()
                 val mdats = ArrayList<LongArray>()
@@ -245,11 +318,12 @@ object FlacMuxer {
                 if (output.exists()) output.delete()
                 BufferedOutputStream(FileOutputStream(output), 64 * 1024).use { out ->
                     out.write(FLAC_MAGIC)
-                    out.write(0x80)
-                    out.write(0x00)
-                    out.write(0x00)
-                    out.write(0x22)
+                    // STREAMINFO (tipo 0, bit 0x80 apagado).
+                    out.write(metadataHeader(last = false, type = 0, length = 34))
                     out.write(streamInfo)
+                    // VORBIS_COMMENT (tipo 4, último metadata block: bit 0x80 encendido).
+                    out.write(metadataHeader(last = true, type = 4, length = commentData.size))
+                    out.write(commentData)
                     val buf = ByteArray(64 * 1024)
                     for (range in mdats) {
                         var remaining = range[1]
@@ -268,13 +342,13 @@ object FlacMuxer {
                     output.delete()
                     return FileRemuxOutcome.failure("salida sin magic fLaC")
                 }
-                if (output.length() <= HEADER_BYTES) {
+                if (output.length() <= headerBytes) {
                     output.delete()
                     return FileRemuxOutcome.failure("salida truncada (sin frames)")
                 }
                 RandomAccessFile(output, "r").use { outRaf ->
                     val syncOut = ByteArray(2)
-                    outRaf.seek(HEADER_BYTES.toLong())
+                    outRaf.seek(headerBytes.toLong())
                     val r = readUpTo(outRaf, syncOut, 0, 2)
                     if (r < 2 || !hasFlacFrameSync(syncOut, 0)) {
                         output.delete()
@@ -289,6 +363,119 @@ object FlacMuxer {
             } catch (_: Throwable) {
             }
             FileRemuxOutcome.failure("${t.javaClass.simpleName}: ${t.message ?: "error remux"}")
+        }
+    }
+
+    /**
+     * Reemplaza/añade un VORBIS_COMMENT con [tags] en un FLAC nativo existente,
+     * preservando el resto de bloques metadata (p. ej. PICTURE) y copiando los
+     * frames de audio en streaming (sin cargar el FLAC en RAM).
+     */
+    fun rewriteNativeFlacWithTags(
+        input: File,
+        output: File,
+        tags: VorbisTags
+    ): FileRemuxOutcome {
+        if (!input.exists() || input.length() < 4L) {
+            return FileRemuxOutcome.failure("entrada vacía")
+        }
+        return try {
+            val commentData = buildVorbisComment(tags)
+            RandomAccessFile(input, "r").use { raf ->
+                val totalLen = raf.length()
+                val head = ByteArray(4)
+                raf.seek(0L)
+                if (readUpTo(raf, head, 0, 4) < 4 || !isFlacMagic(head)) {
+                    return FileRemuxOutcome.failure("no es FLAC (magic inválido)")
+                }
+                val blocks = ArrayList<MetaBlock>()
+                var pos = 4L
+                var last = false
+                var guard = 0
+                while (!last) {
+                    if (guard++ > 512) {
+                        return FileRemuxOutcome.failure("demasiados bloques metadata")
+                    }
+                    if (pos + 4L > totalLen) {
+                        return FileRemuxOutcome.failure("cabecera metadata truncada")
+                    }
+                    raf.seek(pos)
+                    val hdr = ByteArray(4)
+                    if (readUpTo(raf, hdr, 0, 4) < 4) {
+                        return FileRemuxOutcome.failure("cabecera metadata truncada")
+                    }
+                    last = (hdr[0].toInt() and 0x80) != 0
+                    val type = hdr[0].toInt() and 0x7F
+                    val len = ((hdr[1].toInt() and 0xFF) shl 16) or
+                        ((hdr[2].toInt() and 0xFF) shl 8) or
+                        (hdr[3].toInt() and 0xFF)
+                    val dataOffset = pos + 4L
+                    if (dataOffset + len.toLong() > totalLen) {
+                        return FileRemuxOutcome.failure("bloque metadata truncado")
+                    }
+                    blocks.add(MetaBlock(type, len, dataOffset))
+                    pos = dataOffset + len.toLong()
+                }
+                val audioOffset = pos
+                val streamInfoBlock = blocks.firstOrNull { it.type == 0 }
+                    ?: return FileRemuxOutcome.failure("sin STREAMINFO")
+                if (streamInfoBlock.length != 34) {
+                    return FileRemuxOutcome.failure("STREAMINFO inválido")
+                }
+                val streamInfo = ByteArray(34)
+                raf.seek(streamInfoBlock.dataOffset)
+                if (readUpTo(raf, streamInfo, 0, 34) < 34 ||
+                    !isPlausibleStreamInfo(streamInfo)
+                ) {
+                    return FileRemuxOutcome.failure("STREAMINFO hallado pero implausible")
+                }
+                // Conserva PICTURE/SEEKTABLE/etc.; reemplaza VORBIS_COMMENT y omite PADDING.
+                val others = blocks.filter { it.type != 0 && it.type != 1 && it.type != 4 }
+
+                if (output.exists()) output.delete()
+                BufferedOutputStream(FileOutputStream(output), 64 * 1024).use { out ->
+                    out.write(FLAC_MAGIC)
+                    out.write(metadataHeader(last = false, type = 0, length = 34))
+                    out.write(streamInfo)
+                    out.write(
+                        metadataHeader(last = others.isEmpty(), type = 4, length = commentData.size)
+                    )
+                    out.write(commentData)
+                    val buf = ByteArray(64 * 1024)
+                    for ((idx, b) in others.withIndex()) {
+                        out.write(metadataHeader(idx == others.lastIndex, b.type, b.length))
+                        raf.seek(b.dataOffset)
+                        var remaining = b.length.toLong()
+                        while (remaining > 0L) {
+                            val want = minOf(remaining, buf.size.toLong()).toInt()
+                            val r = raf.read(buf, 0, want)
+                            if (r <= 0) throw IOException("bloque metadata truncado")
+                            out.write(buf, 0, r)
+                            remaining -= r.toLong()
+                        }
+                    }
+                    raf.seek(audioOffset)
+                    var remaining = totalLen - audioOffset
+                    while (remaining > 0L) {
+                        val want = minOf(remaining, buf.size.toLong()).toInt()
+                        val r = raf.read(buf, 0, want)
+                        if (r <= 0) break
+                        out.write(buf, 0, r)
+                        remaining -= r.toLong()
+                    }
+                }
+                if (!validateFlacFile(output)) {
+                    output.delete()
+                    return FileRemuxOutcome.failure("salida sin magic fLaC")
+                }
+                FileRemuxOutcome.success()
+            }
+        } catch (t: Throwable) {
+            try {
+                if (output.exists()) output.delete()
+            } catch (_: Throwable) {
+            }
+            FileRemuxOutcome.failure("${t.javaClass.simpleName}: ${t.message ?: "error tags FLAC"}")
         }
     }
 

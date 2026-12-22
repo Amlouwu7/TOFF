@@ -94,7 +94,7 @@ class TidalDownloader(
 
         // 1) Track original con la cascada FLAC-only.
         val orig = attemptFlac(
-            session, track.trackId, track.artist, track.title,
+            session, track.trackId, track.artist, track.title, track.album,
             requestedQuality, safTreeUri, onProgress
         )
         if (orig.success) return orig
@@ -117,7 +117,7 @@ class TidalDownloader(
             tried++
             onProgress(Progress("alt $tried/${top.size}", 0))
             val r = attemptFlac(
-                session, c.trackId, c.artist, c.title,
+                session, c.trackId, c.artist, c.title, "",
                 requestedQuality, safTreeUri, onProgress
             )
             if (r.success) {
@@ -145,6 +145,7 @@ class TidalDownloader(
         trackId: Long,
         artist: String,
         title: String,
+        album: String,
         requestedQuality: String,
         safTreeUri: Uri?,
         onProgress: (Progress) -> Unit
@@ -152,6 +153,11 @@ class TidalDownloader(
         val cascade = TidalParsers.flacCascadeFor(requestedQuality)
         val firstQ = cascade.first()
         val diags = ArrayList<String>()
+        val tags = FlacMuxer.VorbisTags(
+            title = title,
+            artist = artist,
+            album = album
+        )
 
         for (q in cascade) {
             onProgress(Progress("info", 0))
@@ -164,7 +170,7 @@ class TidalDownloader(
                 diags.add("$q: Atmos/spatial (${info.audioMode}) mime=${info.manifestMimeType}")
                 continue
             }
-            val outcome = tryProduceFlac(session, info, onProgress)
+            val outcome = tryProduceFlac(session, info, tags, onProgress)
             if (outcome.file != null) {
                 val fileName = MediaStoreAudioWriter.cleanFileName(artist, title, "flac")
                 val save = saveFlacToDest(outcome.file, fileName, safTreeUri)
@@ -188,14 +194,15 @@ class TidalDownloader(
     private fun tryProduceFlac(
         session: TidalAuthManager.Session,
         info: TidalApiClient.PlaybackInfo,
+        tags: FlacMuxer.VorbisTags,
         onProgress: (Progress) -> Unit
     ): FlacOutcome {
         val content = decodeManifest(info.manifestRaw)
             ?: return FlacOutcome(null, "manifest no decodificable")
         val head = content.trimStart()
         return when {
-            head.startsWith("{") -> tryBtsFlac(session, content, info, onProgress)
-            head.startsWith("<") -> tryDashFlac(session, content, info, onProgress)
+            head.startsWith("{") -> tryBtsFlac(session, content, info, tags, onProgress)
+            head.startsWith("<") -> tryDashFlac(session, content, info, tags, onProgress)
             else -> FlacOutcome(null, "manifest desconocido (no JSON ni XML)")
         }
     }
@@ -205,6 +212,7 @@ class TidalDownloader(
         session: TidalAuthManager.Session,
         jsonContent: String,
         info: TidalApiClient.PlaybackInfo,
+        tags: FlacMuxer.VorbisTags,
         onProgress: (Progress) -> Unit
     ): FlacOutcome {
         val urls = try {
@@ -221,15 +229,17 @@ class TidalDownloader(
             }
         }
         url ?: return FlacOutcome(null, "BTS urls vacías")
-        return downloadBtsUrl(session, url, info, onProgress)
+        return downloadBtsUrl(session, url, info, tags, onProgress)
     }
 
     private fun downloadBtsUrl(
         session: TidalAuthManager.Session,
         url: String,
         info: TidalApiClient.PlaybackInfo,
+        tags: FlacMuxer.VorbisTags,
         onProgress: (Progress) -> Unit
     ): FlacOutcome {
+        var tempRaw: File? = null
         var tempFmp4: File? = null
         var tempFlac: File? = null
         try {
@@ -246,17 +256,33 @@ class TidalDownloader(
                     val isFmp4 = headLen >= 8 && looksLikeMp4Box(head, 4)
 
                     if (isFlac) {
+                        val raw = File(context.cacheDir, "toff_raw_${System.nanoTime()}.flac")
                         val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
+                        tempRaw = raw
                         tempFlac = flac
-                        flac.outputStream().buffered().use { out ->
+                        raw.outputStream().buffered().use { out ->
                             out.write(head, 0, headLen)
                             copyWithProgress(input, out, total, headLen.toLong(), onProgress)
                         }
-                        if (!FlacMuxer.validateFlacFile(flac)) {
+                        if (!FlacMuxer.validateFlacFile(raw)) {
                             return@withConnection FlacOutcome(
                                 null, "BTS: FLAC inválido ($magicHex) tras descargar"
                             )
                         }
+                        // Reemplaza/añade VORBIS_COMMENT con streaming a archivo.
+                        val tagged = FlacMuxer.rewriteNativeFlacWithTags(raw, flac, tags)
+                        if (!tagged.ok || !FlacMuxer.validateFlacFile(flac)) {
+                            // Nunca perder la descarga por un fallo al reescribir tags.
+                            flac.delete()
+                            tempFlac = null
+                            tempRaw = null
+                            return@withConnection FlacOutcome(
+                                raw,
+                                "BTS: FLAC nativo ($magicHex, tags no aplicados: ${tagged.reason ?: "inválido"})"
+                            )
+                        }
+                        raw.delete()
+                        tempRaw = null
                         tempFlac = null
                         return@withConnection FlacOutcome(flac, "BTS: FLAC nativo (fLaC)")
                     }
@@ -278,7 +304,7 @@ class TidalDownloader(
                         }
                         val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
                         tempFlac = flac
-                        val outcome = FlacMuxer.remuxDetailedToFile(fmp4, flac)
+                        val outcome = FlacMuxer.remuxDetailedToFile(fmp4, flac, tags)
                         fmp4.delete()
                         if (!outcome.ok) {
                             return@withConnection FlacOutcome(
@@ -308,7 +334,11 @@ class TidalDownloader(
             )
         } finally {
             // Solo se borran los temporales que no se retornaron con éxito
-            // (en éxito tempFlac se pone a null antes de salir).
+            // (en éxito el archivo retornado se pone a null antes de salir).
+            try {
+                tempRaw?.delete()
+            } catch (_: Throwable) {
+            }
             try {
                 tempFmp4?.delete()
             } catch (_: Throwable) {
@@ -325,6 +355,7 @@ class TidalDownloader(
         session: TidalAuthManager.Session,
         mpdXml: String,
         info: TidalApiClient.PlaybackInfo,
+        tags: FlacMuxer.VorbisTags,
         onProgress: (Progress) -> Unit
     ): FlacOutcome {
         val plan = try {
@@ -343,7 +374,7 @@ class TidalDownloader(
             if (err != null) return FlacOutcome(null, "DASH: $err")
             val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
             tempFlac = flac
-            val outcome = FlacMuxer.remuxDetailedToFile(fmp4, flac)
+            val outcome = FlacMuxer.remuxDetailedToFile(fmp4, flac, tags)
             if (!outcome.ok) {
                 return FlacOutcome(null, "DASH remux: ${outcome.reason}")
             }
