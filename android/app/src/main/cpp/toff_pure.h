@@ -137,8 +137,10 @@ typedef struct {
 void toff_parse_uac(const uint8_t *data, int len, ToffUsbAudioInfo *info);
 
 /* Selecciona el mejor alternate setting para (sampleRate, channels, bitDepth):
- * prefiere bitDepth igual o superior (nunca baja a 16 si hay 24/32) y la tasa
- * exacta (o la discreta más cercana >=). Devuelve el índice en info->alts[] o -1.
+ * prefiere un contenedor de >=24 bits compatible con la tasa para PCM 16/24
+ * (16-bit empaquetado left-aligned en 24/32 es bit-perfect y evita cambiar de
+ * altSetting entre pistas 16/24), sin truncar bits y con la tasa exacta (o la
+ * discreta más cercana). Devuelve el índice en info->alts[] o -1.
  * Rellena *outAlt con el elegido. */
 int toff_pick_alt(const ToffUsbAudioInfo *info, int sampleRate, int channels,
                   int bitDepth, ToffUsbAltSetting *outAlt);

@@ -340,6 +340,35 @@ static int fu_set_ctrl(Engine *e, int selector, int channel, const uint8_t *val,
     return r;
 }
 
+/* Mute/unmute del Feature Unit en Master (Ch0) y Ch1/Ch2, best-effort.
+ * Se usa para silenciar el DAC durante cambios de alternate setting / tasa
+ * (evita el click audible en la transición y al cerrar el endpoint) sin
+ * romper DACs sin Feature Unit: si no hay FU devuelve -1 sin enviar nada. */
+static int fu_set_mute(Engine *e, bool mute) {
+    if (!e || e->featureUnitId <= 0) return -1;
+    uint8_t val = mute ? 1 : 0;
+    int ok = 0;
+    for (int ch = 0; ch <= 2; ch++) {
+        if (fu_set_ctrl(e, FU_MUTE_CONTROL, ch, &val, 1) >= 0) ok++;
+    }
+    LOGI("fu_set_mute(FU=%d, mute=%d): ok=%d/3", e->featureUnitId,
+         mute ? 1 : 0, ok);
+    return ok > 0 ? 0 : -1;
+}
+
+/* Deja la interfaz AudioStreaming en alternate setting 0 (idle, sin EP iso
+ * activo). Best-effort: algunos DAC no implementan alt 0 o ya están en idle. */
+static void set_alt_idle(Engine *e) {
+    if (!e || e->fd < 0 || e->ifaceNumber < 0) return;
+    struct usbdevfs_setinterface si;
+    si.interface = (unsigned int)e->ifaceNumber;
+    si.altsetting = 0;
+    if (ioctl(e->fd, USBDEVFS_SETINTERFACE, &si) != 0) {
+        LOGW("SETINTERFACE(iface=%d,alt=0 idle) falló errno=%d (%s)",
+             e->ifaceNumber, errno, strerror(errno));
+    }
+}
+
 static int fu_set_volume(Engine *e, int percent) {
     e->lastMuteOk = 0;
     e->lastVolOk = 0;
@@ -405,6 +434,11 @@ static void *iso_thread(void *arg) {
      * reloj de pared sólo trasladaba el jitter del planificador al tamaño de
      * cada URB (audio entrecortado). El acumulador fraccional da la tasa
      * exacta sin drift (44.1 kHz => 44/45 frames alternados). */
+    /* Lead-in de silencio inicial: los primeros URBs se envían antes de que
+     * el writer entregue PCM (nativeStart aún no ha devuelto el handle). Ese
+     * silencio es intencional y NO es un underrun; solo se cuenta una vez que
+     * el stream ya entregó muestras reales. */
+    int leadIn = 1;
     auto refill = [&](Urb &u, double tickFrames) {
         const int numPackets = (u.numPackets > 0 && u.numPackets <= ISO_PACKETS_PER_URB)
                                    ? u.numPackets : ISO_PACKETS_PER_URB;
@@ -425,11 +459,13 @@ static void *iso_thread(void *arg) {
         if (wantFrames > pcmFrames) wantFrames = pcmFrames;
         int wantSamples = wantFrames * e->channels;
         int gotSamples = ring_pull(e, pcm, wantSamples);
+        int hadData = gotSamples > 0;
         if (gotSamples < wantSamples) {
-            atomic_fetch_add(&e->underruns, 1);
+            if (!leadIn) atomic_fetch_add(&e->underruns, 1);
             memset(pcm, 0, (size_t)wantSamples * sizeof(int32_t));
             gotSamples = wantSamples;
         }
+        if (hadData) leadIn = 0;
         int gotFrames = gotSamples / e->channels;
         toff_pack_frames(pcm, gotFrames, e->channels, e->fmt, u.buffer, u.buffer_length);
         /* Reparte gotFrames frames entre numPackets paquetes con cadencia
@@ -776,6 +812,15 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     atomic_init(&e->clockRateReported, 0);
     e->numUrbs = MAX_URBS;
 
+    /* Silencia el Feature Unit ANTES de tocar alternate setting y tasa: evita
+     * el click en la transición de reloj/subslot del DAC. Luego pasa por
+     * alt 0 (idle), aplica el alt destino, fija la tasa y deja un breve margen
+     * de estabilización antes de lanzar los URBs. El unmute lo hace
+     * UsbDirectBackend.open con fu_set_volume() una vez nativeStart retorna. */
+    fu_set_mute(e, true);
+    set_alt_idle(e);
+    usleep(3000);
+
     /* Selecciona el alternate setting (desacopla snd-usb-audio / activa EP iso).
      * ifaceNumber = alt.ifaceNumber (bInterfaceNumber del descriptor del alt
      * elegido), NO info.streamingIface: en DACs compuestos pueden diferir. */
@@ -794,10 +839,15 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     /* Fija la frecuencia (best-effort) */
     set_sample_rate(e, sampleRate);
 
+    /* Estabilización del reloj/altsetting (20-30 ms) antes de enviar audio. */
+    usleep(25000);
+
     int prc = pthread_create(&e->isoThread, NULL, iso_thread, e);
     if (prc != 0) {
         LOGE("nativeStart: pthread_create falló error=%d (%s)", prc, strerror(prc));
         set_start_error("pthread_create falló error=%d (%s)", prc, strerror(prc));
+        set_alt_idle(e);
+        fu_set_mute(e, false);
         free(e->ringBuf); close(e->fd); free(e);
         return (jlong)-13;
     }
@@ -820,6 +870,8 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
         atomic_store(&e->stopRequested, 1);
         atomic_store(&e->running, 0);
         pthread_join(e->isoThread, NULL);
+        fu_set_mute(e, true);
+        set_alt_idle(e);
         close(e->fd);
         e->fd = -1;
         free_urbs(e); /* ya tras close(fd): el kernel no referencia estos buffers */
@@ -928,6 +980,12 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStop(JNIEnv *env, jobject, j
     (void)env;
     Engine *e = (Engine *)(intptr_t)handle;
     if (!e) return;
+    /* Antes de descartar URBs y cerrar el fd: mutea el FU y deja la interfaz
+     * en alt 0 (idle), best-effort, para que el endpoint isócrono no genere
+     * click al cortar el stream. */
+    fu_set_mute(e, true);
+    set_alt_idle(e);
+    usleep(3000);
     atomic_store(&e->stopRequested, 1);
     atomic_store(&e->running, 0);
     pthread_join(e->isoThread, NULL); /* join total antes de cerrar el fd */

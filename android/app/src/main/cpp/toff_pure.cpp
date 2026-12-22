@@ -283,12 +283,62 @@ void toff_parse_uac(const uint8_t *data, int len, ToffUsbAudioInfo *info) {
     info->valid = (info->streamingIface >= 0) && (info->altCount > 0);
 }
 
+/* Compatibilidad de tasa de un alternate setting: devuelve la penalización
+ * (0 = exacta, >0 = tolerancia ±2000 Hz) o -1 si no soporta sampleRate. */
+static int alt_rate_penalty(const ToffUsbAudioInfo *info,
+                            const ToffUsbAltSetting *a, int sampleRate) {
+    /* UAC1 continuo (samFreqType==0 con discreteRates[0..1]=rango):
+     * OK si sampleRate cae dentro; fuera, tolera ±2000 Hz como cerca.
+     * UAC1 con tasas discretas: exacta o la más cercana (±2000 Hz).
+     * UAC2 (sin tabla): rango continuo vía Clock Source, siempre OK. */
+    if (!info->isUac2 && a->samFreqType == 0 && a->discreteRateCount == 2) {
+        int lo = a->discreteRates[0] < a->discreteRates[1]
+            ? a->discreteRates[0] : a->discreteRates[1];
+        int hi = a->discreteRates[0] < a->discreteRates[1]
+            ? a->discreteRates[1] : a->discreteRates[0];
+        if (sampleRate >= lo && sampleRate <= hi) return 0;
+        int diff = sampleRate < lo ? lo - sampleRate : sampleRate - hi;
+        return diff <= 2000 ? diff : -1;
+    }
+    if (a->discreteRateCount > 0) {
+        int bestDiff = INT32_MAX;
+        for (int r = 0; r < a->discreteRateCount; r++) {
+            int diff = a->discreteRates[r] - sampleRate;
+            if (diff == 0) return 0;
+            int ad = diff < 0 ? -diff : diff;
+            if (ad < bestDiff) bestDiff = ad;
+        }
+        /* Tolerancia: la discreta más cercana debe estar a <=2000 Hz. */
+        return bestDiff <= 2000 ? bestDiff : -1;
+    }
+    return 0;
+}
+
 int toff_pick_alt(const ToffUsbAudioInfo *info, int sampleRate, int channels,
                   int bitDepth, ToffUsbAltSetting *outAlt) {
     if (!info || !outAlt || !info->valid) return -1;
 
     int bestIdx = -1;
     int bestScore = INT32_MAX;
+
+    /*
+     * Contenedor preferido: para PCM de 16 y 24 bits se busca un alt de 24
+     * bits (o 32 si no hay 24) compatible con la tasa, en lugar de alternar
+     * entre subslot=2 (S16_LE) y subslot=3 (S24_3LE) en cada pista.
+     *
+     * dr_flac entrega las muestras int32 ALINEADAS A LA IZQUIERDA:
+     *   16-bit -> v << 16, 24-bit -> v << 8.
+     * Empaquetar 16-bit en un alt de 24/32 bits rellena los LSB con ceros
+     * (S24_3LE: v<<8; S32_LE: v<<16), por lo que es 100% lossless/bit-perfect
+     * y mantiene UN único alternate setting físico para pistas 16 y 24-bit:
+     * evita la conmutación subslot=2 <-> subslot=4 en el DAC y su click.
+     *
+     * Regla: si existe un alt >=24 bits compatible con la tasa, se prefiere
+     * el menor de ellos (24 antes que 32) para ambas profundidades <=24; solo
+     * se usa un alt de 16-bit si no hay ninguno superior compatible. Para
+     * 32-bit la exigencia es >=32 bits (sin truncar).
+     */
+    const int minWantBits = (bitDepth > 0 && bitDepth <= 24) ? 24 : bitDepth;
 
     for (int i = 0; i < info->altCount; i++) {
         const ToffUsbAltSetting *a = &info->alts[i];
@@ -298,54 +348,20 @@ int toff_pick_alt(const ToffUsbAudioInfo *info, int sampleRate, int channels,
         if (a->epOutMaxPacket <= 0 || a->epOutAddress == 0) continue;
         if (a->formatType != 0 && a->formatType != 1) continue; /* 1=PCM */
 
-        /* Capacidad de bits: no bajar de 16 si existe 24/32. Preferir
-         * bitResolution >= bitDepth pedido; si no hay, el más alto disponible.
-         * (El parser ya aplicó el fallback bitResolution==0 -> subframe*8.) */
+        /* Capacidad de bits: no bajar de 24 si existe 24/32. */
         int capBits = a->bitResolution;
         if (capBits <= 0) capBits = 16;
 
-        /* ¿Soporta la tasa?
-         * - UAC1 continuo (samFreqType==0 con discreteRates[0..1]=rango):
-         *   OK si sampleRate cae dentro; fuera, tolera ±2000 Hz como cerca.
-         * - UAC1 con tasas discretas: exacta o la más cercana (±2000 Hz).
-         * - UAC2 (sin tabla): rango continuo vía Clock Source, siempre OK. */
-        int rateOk = 1;
-        int ratePenalty = 0;
-        if (!info->isUac2 && a->samFreqType == 0 && a->discreteRateCount == 2) {
-            int lo = a->discreteRates[0] < a->discreteRates[1]
-                ? a->discreteRates[0] : a->discreteRates[1];
-            int hi = a->discreteRates[0] < a->discreteRates[1]
-                ? a->discreteRates[1] : a->discreteRates[0];
-            if (sampleRate >= lo && sampleRate <= hi) {
-                rateOk = 1; ratePenalty = 0;
-            } else {
-                int diff = sampleRate < lo ? lo - sampleRate : sampleRate - hi;
-                if (diff <= 2000) { rateOk = 1; ratePenalty = diff; }
-                else rateOk = 0;
-            }
-        } else if (a->discreteRateCount > 0) {
-            rateOk = 0;
-            int bestDiff = INT32_MAX;
-            for (int r = 0; r < a->discreteRateCount; r++) {
-                int diff = a->discreteRates[r] - sampleRate;
-                if (diff == 0) { rateOk = 1; ratePenalty = 0; bestDiff = 0; break; }
-                int ad = diff < 0 ? -diff : diff;
-                if (ad < bestDiff) { bestDiff = ad; ratePenalty = ad; }
-            }
-            /* Tolerancia: la discreta más cercana debe estar a <=2000 Hz.
-             * (Antes un `rateOk = 1` incondicional anulaba este corte y se
-             * aceptaban tasas a decenas de kHz —p. ej. 96k en un DAC
-             * 44.1/48k—, dando sonido a mala velocidad o nulo.) */
-            if (bestDiff <= 2000) rateOk = 1;
-        }
-        if (!rateOk) continue;
+        int ratePenalty = alt_rate_penalty(info, a, sampleRate);
+        if (ratePenalty < 0) continue;
 
-        /* Score: (1) no truncar bits, (2) tasa exacta, (3) capacidad justa. */
+        /* Score: (1) no truncar bajo minWantBits, (2) tasa exacta,
+         * (3) contenedor justo (24 antes que 32). */
         int score = 0;
-        if (capBits < bitDepth) {
-            score += 100000 + (bitDepth - capBits); /* trunca: fuerte penalización */
+        if (capBits < minWantBits) {
+            score += 100000 + (minWantBits - capBits); /* penalización fuerte */
         } else {
-            score += (capBits - bitDepth); /* preferir justo lo necesario */
+            score += (capBits - minWantBits); /* preferir justo lo necesario */
         }
         score += ratePenalty;
 
@@ -355,13 +371,14 @@ int toff_pick_alt(const ToffUsbAudioInfo *info, int sampleRate, int channels,
         }
     }
 
-    /* Regla dura: si el mejor trunca bits y existe alguno que no trunca (y
-     * bitDepth>16), elegir el que no trunca. */
+    /* Regla dura: si el mejor trunca bits (p.ej. 24-bit en alt de 16) y
+     * existe otro compatible con la tasa que no trunca, elegir ese. */
     if (bestIdx >= 0 && info->alts[bestIdx].bitResolution < bitDepth && bitDepth > 16) {
         for (int i = 0; i < info->altCount; i++) {
             const ToffUsbAltSetting *a = &info->alts[i];
             if (a->bitResolution >= bitDepth && a->epOutMaxPacket > 0 &&
-                a->epOutAddress != 0) {
+                a->epOutAddress != 0 &&
+                alt_rate_penalty(info, a, sampleRate) >= 0) {
                 bestIdx = i;
                 break;
             }

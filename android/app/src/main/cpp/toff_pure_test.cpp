@@ -179,7 +179,8 @@ static void test_freedsp_uac2() {
     check("FreeDSP alt1 channels==2 (default)", a1 && a1->channels == 2);
     check("FreeDSP mic channels==2 (default)", amic && amic->channels == 2);
 
-    /* pick_alt: 24-bit -> alt2 (S24_3LE), 32-bit -> alt3, 16-bit -> alt1. */
+    /* pick_alt: 32-bit -> alt3, y 16/24-bit comparten alt2 (contenedor de
+     * 24 bits, bit-perfect para ambas profundidades; evita conmutar subslot). */
     ToffUsbAltSetting picked;
     int idx24 = toff_pick_alt(&info, 96000, 2, 24, &picked);
     check("pick_alt 24-bit elige alt2 (subslot=3,bits=24)",
@@ -188,8 +189,11 @@ static void test_freedsp_uac2() {
     check("pick_alt 32-bit elige alt3 (subslot=4,bits=32)",
           idx32 >= 0 && picked.altSetting == 3 && picked.subframeSize == 4);
     int idx16 = toff_pick_alt(&info, 48000, 2, 16, &picked);
-    check("pick_alt 16-bit elige alt1 (subslot=2,bits=16)",
-          idx16 >= 0 && picked.altSetting == 1 && picked.subframeSize == 2);
+    check("pick_alt 16-bit elige alt2 (contenedor 24-bit bit-perfect)",
+          idx16 >= 0 && picked.altSetting == 2 && picked.subframeSize == 3 && picked.bitResolution == 24);
+    int idx24Same = toff_pick_alt(&info, 48000, 2, 24, &picked);
+    check("pick_alt 16 y 24-bit usan el MISMO altSetting",
+          idx16 >= 0 && idx16 == idx24Same && picked.altSetting == 2);
     /* Regla dura: nunca degradar 24->16 si existe alt de 24. */
     toff_pick_alt(&info, 96000, 2, 24, &picked);
     check("pick_alt 24-bit NO degrada a 16-bit", picked.bitResolution >= 24);
@@ -401,6 +405,40 @@ static void test_composite_dac_in_after_out() {
     check("Compuesto pick nunca elige el alt del mic", !micPicked);
 }
 
+/* ---- Alt superior solo si es compatible con la tasa: un DAC con alt1
+ * 16-bit/44.1k y alt2 24-bit/48k debe usar alt1 a 44.1k y alt2 a 48k.
+ * (Nunca elegir un alt de mayor resolución que no soporta la tasa pedida.) ---- */
+static void test_prefer_high_alt_only_if_rate_compatible() {
+    BlobBuilder bb;
+    bb.configHeader(2);
+    bb.app({9, 0x04, 0, 0, 0, 0x01, 0x01, 0x00, 0});
+    /* alt1: UAC1 16-bit, una tasa discreta 44100. */
+    bb.app({9, 0x04, 1, 1, 1, 0x01, 0x02, 0x00, 0});
+    bb.app({6, 0x24, 0x01, 1, 0, 0});
+    bb.app({11, 0x24, 0x02, 0x01, 0x02, 0x02, 16, 0x01, 0x44, 0xAC, 0x00});
+    bb.app({9, 0x05, 0x01, 0x01, 0x80, 0x00, 1, 0, 0});
+    /* alt2: UAC1 24-bit, una tasa discreta 48000. */
+    bb.app({9, 0x04, 1, 2, 1, 0x01, 0x02, 0x00, 0});
+    bb.app({6, 0x24, 0x01, 1, 0, 0});
+    bb.app({11, 0x24, 0x02, 0x01, 0x02, 0x03, 24, 0x01, 0x80, 0xBB, 0x00});
+    bb.app({9, 0x05, 0x01, 0x01, 0x80, 0x01, 1, 0, 0});
+    bb.finish();
+
+    ToffUsbAudioInfo info;
+    toff_parse_uac(bb.b, bb.p, &info);
+    check("rate-compat valid", info.valid != 0 && info.altCount == 2);
+    ToffUsbAltSetting picked;
+    int idx44 = toff_pick_alt(&info, 44100, 2, 16, &picked);
+    check("44.1k/16 usa alt1 (alt2 24-bit no soporta 44.1k)",
+          idx44 >= 0 && picked.altSetting == 1 && picked.bitResolution == 16);
+    int idx48 = toff_pick_alt(&info, 48000, 2, 16, &picked);
+    check("48k/16 usa alt2 (contenedor 24-bit compatible)",
+          idx48 >= 0 && picked.altSetting == 2 && picked.bitResolution == 24);
+    int idx48_24 = toff_pick_alt(&info, 48000, 2, 24, &picked);
+    check("48k/24 usa alt2 (mismo alt que 16-bit)",
+          idx48_24 >= 0 && idx48_24 == idx48 && picked.altSetting == 2);
+}
+
 /* ---- Descriptor de interfaz truncado (bLen<9): d[5..7] no fiables ->
  * no debe crear alts (validación bLen>=9 en case 0x04). ---- */
 static void test_short_iface_descriptor_ignored() {
@@ -475,6 +513,7 @@ int main() {
     test_uac1_nxp_mono();
     test_uac2_bitres_fallback();
     test_composite_dac_in_after_out();
+    test_prefer_high_alt_only_if_rate_compatible();
     test_short_iface_descriptor_ignored();
     test_fiio_qx13_clock_selector();
     if (g_fails == 0) printf("\nTODOS LOS TESTS PUROS OK\n");
