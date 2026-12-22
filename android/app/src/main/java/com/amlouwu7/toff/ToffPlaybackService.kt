@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.os.Binder
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -30,7 +31,9 @@ import com.amlouwu7.toff.audio.PcmFormat
 import com.amlouwu7.toff.engine.PlaybackEngine
 import com.amlouwu7.toff.library.LibraryRepository
 import com.amlouwu7.toff.library.Track
+import com.amlouwu7.toff.media.AccentPalette
 import com.amlouwu7.toff.media.CoverArtManager
+import java.util.Locale
 
 /**
  * Servicio de reproducción (Fase 1, sin root).
@@ -51,6 +54,7 @@ class ToffPlaybackService : Service() {
         const val ACTION_NEXT = "com.amlouwu7.toff.action.NEXT"
         const val ACTION_PREV = "com.amlouwu7.toff.action.PREV"
         const val ACTION_STOP = "com.amlouwu7.toff.action.STOP"
+        const val ACTION_TOGGLE_SHUFFLE = "com.amlouwu7.toff.action.TOGGLE_SHUFFLE"
         const val ACTION_RESYNC_LIBRARY = "com.amlouwu7.toff.action.RESYNC_LIBRARY"
         const val ACTION_VOL_DOWN = "com.amlouwu7.toff.action.VOL_DOWN"
         const val ACTION_VOL_UP = "com.amlouwu7.toff.action.VOL_UP"
@@ -58,6 +62,7 @@ class ToffPlaybackService : Service() {
 
         private const val TAG = "ToffPlaybackService"
         private const val MEDIA_KEY_DEBOUNCE_MS = 250L
+        private const val CUSTOM_ACTION_SHUFFLE = "com.amlouwu7.toff.custom.SHUFFLE"
     }
 
     private val channelId = "toff_playback"
@@ -175,6 +180,15 @@ class ToffPlaybackService : Service() {
                     // Posición optimista para el seekbar hasta que el engine confirme.
                     refreshNotification(force = false)
                 }
+
+                override fun onCustomAction(action: String?, extras: Bundle?) {
+                    if (action == CUSTOM_ACTION_SHUFFLE) {
+                        engine.toggleShuffle()
+                        refreshNotification(force = true)
+                    } else {
+                        super.onCustomAction(action, extras)
+                    }
+                }
             })
             isActive = true
             MediaButtonReceiver.buildMediaButtonPendingIntent(
@@ -221,6 +235,10 @@ class ToffPlaybackService : Service() {
             ACTION_TOGGLE -> engine.playPause()
             ACTION_NEXT -> engine.next()
             ACTION_PREV -> engine.previous()
+            ACTION_TOGGLE_SHUFFLE -> {
+                engine.toggleShuffle()
+                refreshNotification(force = true)
+            }
             ACTION_STOP -> {
                 engine.stopPlayback()
                 stopSelf()
@@ -369,6 +387,11 @@ class ToffPlaybackService : Service() {
         return maxOf(trackDur, durationOverrideMs)
     }
 
+    private fun fmtTime(ms: Long): String {
+        val totalSec = ms.coerceAtLeast(0L) / 1000L
+        return String.format(Locale.US, "%02d:%02d", totalSec / 60L, totalSec % 60L)
+    }
+
     /** "24-bit / 96 kHz • Bit-Perfect" (o AudioTrack) para la notificación. */
     private fun audioBadge(): String {
         val src = engine.currentSourceFormat ?: engine.currentFormat
@@ -414,8 +437,17 @@ class ToffPlaybackService : Service() {
 
         val durationMs = effectiveDurationMs()
         val elapsedMs = engine.positionMs
+        val elapsedSec = elapsedMs / 1000L
 
-        val key = "$stateStr|${track?.uri}|$title|$sub|$durationMs"
+        val key = buildString {
+            append(stateStr).append('|')
+            append(track?.uri).append('|')
+            append(title).append('|')
+            append(sub).append('|')
+            append(durationMs).append('|')
+            append(engine.shuffleEnabled)
+            if (stateStr == "play") append('|').append(elapsedSec)
+        }
         val metaChanged = force || track !== lastMetaTrack
         if (force || key != lastKey) {
             lastKey = key
@@ -477,14 +509,26 @@ class ToffPlaybackService : Service() {
         } else {
             PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN
         }
+        val shuffleLabel = if (engine.shuffleEnabled) "Aleatorio: ON" else "Aleatorio"
+        val shuffleIcon = if (engine.shuffleEnabled) {
+            R.drawable.ic_shuffle_on
+        } else {
+            R.drawable.ic_shuffle_off
+        }
+        val shuffleAction = PlaybackStateCompat.CustomAction.Builder(
+            CUSTOM_ACTION_SHUFFLE,
+            shuffleLabel,
+            shuffleIcon
+        ).build()
         mediaSession.setPlaybackState(
             PlaybackStateCompat.Builder()
                 .setActions(actions)
+                .addCustomAction(shuffleAction)
                 .setState(
                     pbState,
                     safePos,
                     if (state == "play") 1.0f else 0f,
-                    android.os.SystemClock.elapsedRealtime()
+                    SystemClock.elapsedRealtime()
                 )
                 .build()
         )
@@ -514,6 +558,9 @@ class ToffPlaybackService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val shuffleEnabled = engine.shuffleEnabled
+        val shuffleIcon = if (shuffleEnabled) R.drawable.ic_shuffle_on else R.drawable.ic_shuffle_off
+        val shuffleLabel = if (shuffleEnabled) "Aleatorio: ON" else "Aleatorio"
         val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_toff_notif)
             .setContentTitle(title)
@@ -529,13 +576,21 @@ class ToffPlaybackService : Service() {
                 actionServiceIntent(ACTION_TOGGLE, 2)
             )
             .addAction(android.R.drawable.ic_media_next, "Siguiente", actionServiceIntent(ACTION_NEXT, 3))
+            .addAction(shuffleIcon, shuffleLabel, actionServiceIntent(ACTION_TOGGLE_SHUFFLE, 5))
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cerrar", actionServiceIntent(ACTION_STOP, 4))
             .setStyle(
                 androidx.media.app.NotificationCompat.MediaStyle()
                     .setMediaSession(mediaSession.sessionToken)
                     .setShowActionsInCompactView(0, 1, 2)
             )
-        if (art != null) builder.setLargeIcon(art)
+        if (durationMs > 0L) {
+            val remainingMs = (durationMs - elapsedMs).coerceAtLeast(0L)
+            builder.setSubText("-${fmtTime(remainingMs)} • ${fmtTime(elapsedMs)}")
+        }
+        if (art != null) {
+            builder.setLargeIcon(art)
+            builder.setColor(AccentPalette.fromBitmap(art).primary)
+        }
         return builder.build()
     }
 

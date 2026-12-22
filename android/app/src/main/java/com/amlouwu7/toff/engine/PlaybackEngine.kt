@@ -3,6 +3,7 @@ package com.amlouwu7.toff.engine
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
@@ -13,12 +14,19 @@ import android.util.Log
 import com.amlouwu7.toff.audio.AudioBackendSelector
 import com.amlouwu7.toff.audio.AudioOutputBackend
 import com.amlouwu7.toff.audio.AudioTrackBackend
+import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.audio.PcmFormat
 import com.amlouwu7.toff.audio.UsbDirectBackend
 import com.amlouwu7.toff.library.Track
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.random.Random
 
 /**
@@ -77,6 +85,9 @@ class PlaybackEngine(private val context: Context) {
         private const val KEY_SHUFFLE = "play_shuffle"
         private const val KEY_LOOP = "play_loop"
         private const val KEY_DAC_VOLUME = "dac_volume"
+        private const val KEY_CROSSFADE_ENABLED = "crossfade_enabled"
+        private const val KEY_CROSSFADE_DURATION = "crossfade_duration_ms"
+        private const val KEY_CROSSFADE_ALLOW_USB = "crossfade_allow_usb"
     }
 
     // --- Estado público (lo leen UI/servicio desde su hilo) ---
@@ -111,6 +122,14 @@ class PlaybackEngine(private val context: Context) {
     @Volatile var hardwareVolumePercent: Int = 100
         private set
 
+    /** Crossfade configurable (desactivado por defecto para preservar bit-perfect). */
+    @Volatile var crossfadeEnabled: Boolean = false
+        private set
+    @Volatile var crossfadeDurationMs: Int = 3000
+        private set
+    @Volatile var crossfadeAllowOnUsb: Boolean = false
+        private set
+
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val shuffleOrder = ArrayList<Int>()
 
@@ -137,6 +156,7 @@ class PlaybackEngine(private val context: Context) {
     @Volatile private var backendFlushPending: Boolean = false
     @Volatile private var positionOverrideMs: Long = -1L
     @Volatile private var positionOverrideGen: Long = -1L
+    @Volatile private var autoFadeInArmed: Boolean = false
     private val seekLock = Any()
 
     // --- Cola PCM acotada (productor=decoder → consumidor=writer) ---
@@ -173,6 +193,9 @@ class PlaybackEngine(private val context: Context) {
             LoopMode.OFF
         }
         hardwareVolumePercent = prefs.getInt(KEY_DAC_VOLUME, 100).coerceIn(0, 100)
+        crossfadeEnabled = prefs.getBoolean(KEY_CROSSFADE_ENABLED, false)
+        crossfadeDurationMs = prefs.getInt(KEY_CROSSFADE_DURATION, 3000).coerceIn(1000, 12000)
+        crossfadeAllowOnUsb = prefs.getBoolean(KEY_CROSSFADE_ALLOW_USB, false)
     }
 
     // --- API pública (hilo principal) ---
@@ -248,6 +271,23 @@ class PlaybackEngine(private val context: Context) {
 
     fun adjustHardwareVolume(delta: Int) = setHardwareVolume(hardwareVolumePercent + delta)
 
+    /**
+     * Configura el crossfade entre pistas y lo persiste en toff_prefs.
+     * En USB Direct (bit-perfect) sólo se aplica si [allowOnUsb] es true;
+     * en ese caso las rampas de ganancia alteran el PCM original.
+     */
+    fun setCrossfade(enabled: Boolean, durationMs: Int, allowOnUsb: Boolean = false) {
+        val safeDuration = durationMs.coerceIn(1000, 12000)
+        crossfadeEnabled = enabled
+        crossfadeDurationMs = safeDuration
+        crossfadeAllowOnUsb = allowOnUsb
+        prefs.edit()
+            .putBoolean(KEY_CROSSFADE_ENABLED, enabled)
+            .putInt(KEY_CROSSFADE_DURATION, safeDuration)
+            .putBoolean(KEY_CROSSFADE_ALLOW_USB, allowOnUsb)
+            .apply()
+    }
+
     /** Salto directo (toque en biblioteca/cola). Reancla el orden aleatorio si aplica. */
     fun playAt(index: Int) {
         val size = queueSize()
@@ -276,6 +316,7 @@ class PlaybackEngine(private val context: Context) {
     private fun startAt(index: Int) {
         val size = queueSize()
         if (index < 0 || index >= size) return
+        autoFadeInArmed = false
         // epoch++ invalida los chunks PCM de la pista anterior (mismo mecanismo
         // que el auto-avance): el consumidor los descarta al cambiar de epoch.
         epoch++
@@ -467,6 +508,7 @@ class PlaybackEngine(private val context: Context) {
 
     fun stopPlayback() {
         state = State.STOPPED
+        autoFadeInArmed = false
         epoch++
         targetIndex = -1
         currentIndex = -1
@@ -527,6 +569,7 @@ class PlaybackEngine(private val context: Context) {
         var current: Session? = null
         var pausedNotified = false
         var lastNotifyWall = 0L
+        var fadeInEndMs = 0L
 
         while (!stopRequested) {
             try {
@@ -536,6 +579,8 @@ class PlaybackEngine(private val context: Context) {
                     current!!.track !== trackAt(desired)
 
                 if (needNew) {
+                    val wantAutoFadeIn = autoFadeInArmed
+                    autoFadeInArmed = false
                     val old = current
                     val newTrack = if (state != State.STOPPED && state != State.IDLE &&
                         desired >= 0
@@ -583,6 +628,11 @@ class PlaybackEngine(private val context: Context) {
                         continue
                     }
                     current = newSession
+                    fadeInEndMs = if (wantAutoFadeIn && crossfadeAllowedFor(newSession)) {
+                        crossfadeDurationMs.toLong()
+                    } else {
+                        0L
+                    }
                     // Reset de estado de pista ANTES de publicar (orden de
                     // escritura volatile: el decoder nunca ve eosPending viejo).
                     eosPending = false
@@ -646,6 +696,14 @@ class PlaybackEngine(private val context: Context) {
                 if (chunk != null) {
                     if (chunk.epoch == s.epoch && chunk.seekGen == seekGeneration) {
                         val bytesPerSec = s.format.bytesPerFrame.toLong() * s.format.framesPerSecond
+                        // Crossfade: sólo toca el PCM si el backend lo permite
+                        // (USB Direct queda intacto salvo crossfadeAllowOnUsb).
+                        if (crossfadeAllowedFor(s)) {
+                            applyCrossfadeGainIfNeeded(
+                                chunk.data, chunk.size, s.format,
+                                positionMs, s.track.durationMs, fadeInEndMs
+                            )
+                        }
                         var writeOk = false
                         var writeFailed = false
                         var timeoutRetries = 0
@@ -761,6 +819,170 @@ class PlaybackEngine(private val context: Context) {
         }
         current?.let { closeBackendQuietly(it.backend) }
         session = null
+    }
+
+    /**
+     * ¿Se puede aplicar crossfade sobre la sesión [s]? En USB Direct
+     * (bit-perfect) nunca se toca el PCM salvo permiso explícito.
+     */
+    private fun crossfadeAllowedFor(s: Session): Boolean {
+        if (!crossfadeEnabled || crossfadeDurationMs <= 0) return false
+        if (s.backend.mode == OutputMode.USB_BIT_PERFECT && !crossfadeAllowOnUsb) return false
+        return true
+    }
+
+    /**
+     * Aplica in-place una rampa cosine de salida (últimos [crossfadeDurationMs]
+     * de la pista) y/o de entrada (primeros [crossfadeDurationMs] de la pista
+     * entrante) sobre PCM 16/24/32-bit (y float/8-bit por completitud).
+     * No satura: la ganancia está acotada a [0, 1].
+     */
+    private fun applyCrossfadeGainIfNeeded(
+        pcm: ByteArray,
+        size: Int,
+        format: PcmFormat,
+        startPosMs: Long,
+        trackDurationMs: Long,
+        fadeInEndMs: Long
+    ) {
+        if (size <= 0) return
+        val duration = crossfadeDurationMs.toLong()
+        if (duration <= 0L) return
+        val sampleRate = format.sampleRate
+        val channels = format.channelCount
+        val bytesPerSample = when (format.pcmEncoding) {
+            AudioFormat.ENCODING_PCM_8BIT -> 1
+            AudioFormat.ENCODING_PCM_16BIT -> 2
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
+            AudioFormat.ENCODING_PCM_32BIT -> 4
+            AudioFormat.ENCODING_PCM_FLOAT -> 4
+            else -> return
+        }
+        if (sampleRate <= 0 || channels <= 0) return
+        val frameBytes = bytesPerSample * channels
+        val frames = size / frameBytes
+        if (frames <= 0) return
+
+        val fadeOutStartMs = if (trackDurationMs > duration * 2L) {
+            trackDurationMs - duration
+        } else {
+            -1L
+        }
+        val chunkEndMs = startPosMs + frames * 1000.0 / sampleRate
+        val hasFadeIn = fadeInEndMs > 0L && startPosMs < fadeInEndMs
+        val hasFadeOut = fadeOutStartMs >= 0L && chunkEndMs >= fadeOutStartMs
+        if (!hasFadeIn && !hasFadeOut) return
+
+        val frameMs = 1000.0 / sampleRate.toDouble()
+        val fadeOutStart = fadeOutStartMs.toDouble()
+        val fadeOutSpan = if (hasFadeOut) {
+            (trackDurationMs - fadeOutStartMs).toDouble().coerceAtLeast(1.0)
+        } else {
+            1.0
+        }
+        val fadeInSpan = if (hasFadeIn) fadeInEndMs.toDouble().coerceAtLeast(1.0) else 1.0
+
+        fun gainAt(posMs: Double): Double {
+            var gain = 1.0
+            if (hasFadeOut && posMs >= fadeOutStart) {
+                val t = ((posMs - fadeOutStart) / fadeOutSpan).coerceIn(0.0, 1.0)
+                gain *= 0.5 * (1.0 + cos(PI * t))
+            }
+            if (hasFadeIn && posMs < fadeInEndMs.toDouble()) {
+                val t = (posMs / fadeInSpan).coerceIn(0.0, 1.0)
+                gain *= 0.5 * (1.0 - cos(PI * t))
+            }
+            return gain.coerceIn(0.0, 1.0)
+        }
+
+        val bb = ByteBuffer.wrap(pcm, 0, size).order(ByteOrder.LITTLE_ENDIAN)
+        var posMs = startPosMs.toDouble()
+        var frameOffset = 0
+
+        when (format.pcmEncoding) {
+            AudioFormat.ENCODING_PCM_16BIT -> {
+                for (f in 0 until frames) {
+                    val g = gainAt(posMs)
+                    if (g < 0.9999999) {
+                        for (c in 0 until channels) {
+                            val off = frameOffset + c * 2
+                            val v = bb.getShort(off).toDouble() * g
+                            val s = v.roundToInt().coerceIn(-32768, 32767)
+                            bb.putShort(off, s.toShort())
+                        }
+                    }
+                    frameOffset += frameBytes
+                    posMs += frameMs
+                }
+            }
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                for (f in 0 until frames) {
+                    val g = gainAt(posMs)
+                    if (g < 0.9999999) {
+                        for (c in 0 until channels) {
+                            val off = frameOffset + c * 3
+                            val b0 = pcm[off].toInt() and 0xFF
+                            val b1 = pcm[off + 1].toInt() and 0xFF
+                            val b2 = pcm[off + 2].toInt() and 0xFF
+                            var v = b0 or (b1 shl 8) or (b2 shl 16)
+                            if (v and 0x800000 != 0) v = v or -0x1000000
+                            val s = (v.toDouble() * g).roundToInt()
+                                .coerceIn(-8388608, 8388607)
+                            pcm[off] = (s and 0xFF).toByte()
+                            pcm[off + 1] = ((s shr 8) and 0xFF).toByte()
+                            pcm[off + 2] = ((s shr 16) and 0xFF).toByte()
+                        }
+                    }
+                    frameOffset += frameBytes
+                    posMs += frameMs
+                }
+            }
+            AudioFormat.ENCODING_PCM_32BIT -> {
+                for (f in 0 until frames) {
+                    val g = gainAt(posMs)
+                    if (g < 0.9999999) {
+                        for (c in 0 until channels) {
+                            val off = frameOffset + c * 4
+                            val v = bb.getInt(off).toDouble() * g
+                            val s = v.roundToLong()
+                                .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+                                .toInt()
+                            bb.putInt(off, s)
+                        }
+                    }
+                    frameOffset += frameBytes
+                    posMs += frameMs
+                }
+            }
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                for (f in 0 until frames) {
+                    val g = gainAt(posMs)
+                    if (g < 0.9999999) {
+                        for (c in 0 until channels) {
+                            val off = frameOffset + c * 4
+                            bb.putFloat(off, bb.getFloat(off) * g.toFloat())
+                        }
+                    }
+                    frameOffset += frameBytes
+                    posMs += frameMs
+                }
+            }
+            AudioFormat.ENCODING_PCM_8BIT -> {
+                for (f in 0 until frames) {
+                    val g = gainAt(posMs)
+                    if (g < 0.9999999) {
+                        for (c in 0 until channels) {
+                            val off = frameOffset + c
+                            val v = ((pcm[off].toInt() and 0xFF) - 128).toDouble() * g
+                            val s = v.roundToInt().coerceIn(-128, 127) + 128
+                            pcm[off] = s.toByte()
+                        }
+                    }
+                    frameOffset += frameBytes
+                    posMs += frameMs
+                }
+            }
+        }
     }
 
     /** Productor: decodifica al PCM y lo encola (cola acotada con backpressure). */
@@ -1002,10 +1224,12 @@ class PlaybackEngine(private val context: Context) {
             session = null
             targetIndex = n
             currentIndex = n
+            autoFadeInArmed = true
             epoch++
             // state sigue PLAYING: el writer creará la siguiente sesión
             // (o la misma pista otra vez en LOOP ONE).
         } else {
+            autoFadeInArmed = false
             closeBackendQuietly(session?.backend)
             session = null
             state = State.STOPPED
@@ -1016,6 +1240,7 @@ class PlaybackEngine(private val context: Context) {
 
     private fun handleTrackError(message: String) {
         consecutiveErrors++
+        autoFadeInArmed = false
         notifyError(message)
         closeBackendQuietly(session?.backend)
         session = null

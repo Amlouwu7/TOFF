@@ -1,7 +1,10 @@
 package com.amlouwu7.toff
 
 import android.Manifest
-import android.app.AlertDialog
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import androidx.appcompat.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -11,9 +14,21 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -35,10 +50,12 @@ import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.BaseAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -51,6 +68,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import com.amlouwu7.toff.audio.AudioBackendSelector
 import com.amlouwu7.toff.audio.AudioOutputDiagnostics
 import com.amlouwu7.toff.audio.PcmFormat
@@ -60,6 +78,7 @@ import com.amlouwu7.toff.engine.PlaybackEngine
 import com.amlouwu7.toff.library.LibraryRepository
 import com.amlouwu7.toff.library.MediaStoreAudioWriter
 import com.amlouwu7.toff.library.Track
+import com.amlouwu7.toff.media.AccentPalette
 import com.amlouwu7.toff.media.CoverArtManager
 import com.amlouwu7.toff.media.LyricsManager
 import com.amlouwu7.toff.tidal.AuthOutcome
@@ -106,16 +125,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvAlbum: TextView
     private lateinit var tvAudioSpec: TextView
     private lateinit var tvCounts: TextView
+    private lateinit var tvBrand: TextView
+    private lateinit var nowPlayingCard: View
+    private lateinit var coverFrame: View
+    private lateinit var tvPlaceholderOffline: TextView
+    private lateinit var tvPlaceholderDots: TextView
+    private lateinit var tvSearchLabel: TextView
+    private lateinit var tvSearchClear: TextView
     private lateinit var coverImage: ImageView
     private lateinit var coverPlaceholder: View
     private lateinit var tvTimePos: TextView
     private lateinit var tvTimeDur: TextView
     private lateinit var seekBar: SeekBar
+    private lateinit var btnPlay: TextView
     private lateinit var btnShuffle: TextView
     private lateinit var btnLoop: TextView
     private lateinit var btnLyrics: TextView
     private lateinit var btnUpcoming: TextView
     private lateinit var btnSearch: TextView
+    private lateinit var btnDlLyrics: TextView
+    private lateinit var btnDlCovers: TextView
     private lateinit var tvBatchLine: TextView
 
     // --- Vistas de contenido ---
@@ -154,6 +183,20 @@ class MainActivity : AppCompatActivity() {
 
     // --- Carátulas ---
     private lateinit var coverManager: CoverArtManager
+
+    // --- Paleta dinámica + animación de acento ---
+    private var currentPalette: AccentPalette = AccentPalette.DEFAULT
+    private var accentAnimator: ValueAnimator? = null
+    private var accentAnimating = false
+    private var animFrom: AccentPalette = AccentPalette.DEFAULT
+    private var animTo: AccentPalette = AccentPalette.DEFAULT
+    private var animProgress: Float = 1f
+    private var animSoftness: Float = 0.30f
+    private var lastPlaying = false
+    private var nowCardBorderDrawable: SweepShapeDrawable? = null
+    private var upcomingHeaderBgDrawable: SweepShapeDrawable? = null
+    private var seekProgressFill: SweepShapeDrawable? = null
+    private var seekSecondaryFill: SweepShapeDrawable? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var batchHideRunnable: Runnable? = null
@@ -305,6 +348,7 @@ class MainActivity : AppCompatActivity() {
         coverManager = CoverArtManager(this)
 
         bindViews()
+        applyAccentPalette(currentPalette)
         setupListeners()
         requestRuntimePermissions()
         startForegroundService(Intent(this, ToffPlaybackService::class.java))
@@ -319,16 +363,26 @@ class MainActivity : AppCompatActivity() {
         tvAlbum = findViewById(R.id.tv_album)
         tvAudioSpec = findViewById(R.id.tv_audio_spec)
         tvCounts = findViewById(R.id.tv_counts)
+        tvBrand = findViewById(R.id.tv_brand)
+        nowPlayingCard = findViewById(R.id.now_playing_card)
+        coverFrame = findViewById(R.id.cover_frame)
+        tvPlaceholderOffline = findViewById(R.id.tv_placeholder_offline)
+        tvPlaceholderDots = findViewById(R.id.tv_placeholder_dots)
+        tvSearchLabel = findViewById(R.id.tv_search_label)
+        tvSearchClear = findViewById(R.id.tv_search_clear)
         coverImage = findViewById(R.id.cover_image)
         coverPlaceholder = findViewById(R.id.cover_placeholder)
         tvTimePos = findViewById(R.id.tv_time_pos)
         tvTimeDur = findViewById(R.id.tv_time_dur)
         seekBar = findViewById(R.id.seek_bar)
+        btnPlay = findViewById(R.id.btn_play)
         btnShuffle = findViewById(R.id.btn_shuffle)
         btnLoop = findViewById(R.id.btn_loop)
         btnLyrics = findViewById(R.id.btn_lyrics)
         btnUpcoming = findViewById(R.id.btn_upcoming)
         btnSearch = findViewById(R.id.btn_search)
+        btnDlLyrics = findViewById(R.id.btn_dl_lyrics)
+        btnDlCovers = findViewById(R.id.btn_dl_covers)
         tvBatchLine = findViewById(R.id.tv_batch_line)
 
         libraryView = findViewById(R.id.library_view)
@@ -349,12 +403,13 @@ class MainActivity : AppCompatActivity() {
 
         listTracks.adapter = trackAdapter
         listUpcoming.adapter = upcomingAdapter
+        setupDynamicSeekbar()
     }
 
     private fun setupListeners() {
         findViewById<View>(R.id.btn_menu).setOnClickListener { showUtilitiesMenu() }
         findViewById<View>(R.id.btn_prev).setOnClickListener { service?.playbackEngine()?.previous() }
-        findViewById<View>(R.id.btn_play).setOnClickListener { service?.playPause() }
+        btnPlay.setOnClickListener { service?.playPause() }
         findViewById<View>(R.id.btn_next).setOnClickListener { service?.playbackEngine()?.next() }
         findViewById<View>(R.id.btn_vol_down).setOnClickListener {
             service?.playbackEngine()?.adjustHardwareVolume(-5)
@@ -375,8 +430,8 @@ class MainActivity : AppCompatActivity() {
         btnLyrics.setOnClickListener { toggleContent(ContentMode.LYRICS) }
         btnUpcoming.setOnClickListener { toggleContent(ContentMode.UPCOMING) }
         btnSearch.setOnClickListener { toggleSearch() }
-        findViewById<View>(R.id.btn_dl_lyrics).setOnClickListener { toggleBatchLyrics() }
-        findViewById<View>(R.id.btn_dl_covers).setOnClickListener { toggleBatchCovers() }
+        btnDlLyrics.setOnClickListener { toggleBatchLyrics() }
+        btnDlCovers.setOnClickListener { toggleBatchCovers() }
 
         listTracks.setOnItemClickListener { _, _, position, _ ->
             val tr = filteredTracks.getOrNull(position) ?: return@setOnItemClickListener
@@ -501,24 +556,758 @@ class MainActivity : AppCompatActivity() {
             "📁 Carpeta SAF",
             "TIDAL",
             "↓ Letras (lote)",
-            "↓ Carátulas (lote)"
+            "↓ Carátulas (lote)",
+            "Animación de color",
+            "Crossfade"
         )
-        AlertDialog.Builder(this)
-            .setTitle("Utilidades TOFF")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> onUsbDirectClicked()
-                    1 -> onUsbInfoClicked()
-                    2 -> showAudioStatusDialog()
-                    3 -> scanLibrary()
-                    4 -> openFolderPicker()
-                    5 -> showTidalDialog()
-                    6 -> toggleBatchLyrics()
-                    7 -> toggleBatchCovers()
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("Utilidades TOFF")
+                .setItems(items) { _, which ->
+                    when (which) {
+                        0 -> onUsbDirectClicked()
+                        1 -> onUsbInfoClicked()
+                        2 -> showAudioStatusDialog()
+                        3 -> scanLibrary()
+                        4 -> openFolderPicker()
+                        5 -> showTidalDialog()
+                        6 -> toggleBatchLyrics()
+                        7 -> toggleBatchCovers()
+                        8 -> showAccentAnimationDialog()
+                        9 -> showCrossfadeDialog()
+                    }
+                }
+                .setNegativeButton("Cerrar", null)
+        )
+    }
+
+    // ================= Paleta dinámica / animación de acento =================
+
+    private fun dpPx(dp: Float): Float = dp * resources.displayMetrics.density
+    private fun dpInt(dp: Float): Int = dpPx(dp).toInt().coerceAtLeast(1)
+
+    private fun accentAnimEnabled(): Boolean =
+        prefs.getBoolean("accent_anim_enabled", true)
+
+    private fun accentAnimDurationMs(): Int =
+        prefs.getInt("accent_anim_duration_ms", 600).coerceIn(0, 2000)
+
+    private fun accentAnimSoftnessPercent(): Int =
+        prefs.getInt("accent_anim_softness", 30).coerceIn(10, 80)
+
+    private fun accentAnimSoftness(): Float = accentAnimSoftnessPercent() / 100f
+
+    private fun localProgressFor(view: View, progress: Float, softness: Float): Float {
+        if (view.width <= 0 || view.height <= 0) return progress.coerceIn(0f, 1f)
+        val loc = IntArray(2)
+        view.getLocationInWindow(loc)
+        val windowWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val x = loc[0] + view.width / 2f
+        val startNorm = (x / windowWidth).coerceIn(0f, 1f)
+        val soft = softness.coerceAtLeast(0.01f)
+        return ((progress * (1f + soft) - startNorm) / soft).coerceIn(0f, 1f)
+    }
+
+    private fun accentPrimaryFor(view: View): Int {
+        if (!accentAnimating) return currentPalette.primary
+        val t = localProgressFor(view, animProgress, animSoftness)
+        return ColorUtils.blendARGB(animFrom.primary, animTo.primary, t)
+    }
+
+    private fun accentDimFor(view: View): Int {
+        if (!accentAnimating) return currentPalette.dim
+        val t = localProgressFor(view, animProgress, animSoftness)
+        return ColorUtils.blendARGB(animFrom.dim, animTo.dim, t)
+    }
+
+    private fun accentSelectionFor(view: View): Int {
+        if (!accentAnimating) return currentPalette.selectionBg
+        val t = localProgressFor(view, animProgress, animSoftness)
+        return ColorUtils.blendARGB(animFrom.selectionBg, animTo.selectionBg, t)
+    }
+
+    private fun buildSweepShader(
+        view: View,
+        fromColor: Int,
+        toColor: Int,
+        progress: Float,
+        softness: Float
+    ): LinearGradient? {
+        val width = view.width
+        if (width <= 0) return null
+        val loc = IntArray(2)
+        view.getLocationInWindow(loc)
+        val windowWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val soft = softness.coerceIn(0.05f, 0.95f)
+        val leftNorm = loc[0].toFloat() / windowWidth
+        val widthNorm = (width.toFloat() / windowWidth).coerceAtLeast(0.0001f)
+
+        fun colorAt(startNorm: Float): Int {
+            val t = ((progress * (1f + soft) - startNorm) / soft).coerceIn(0f, 1f)
+            return ColorUtils.blendARGB(fromColor, toColor, t)
+        }
+
+        val positions = ArrayList<Float>(4)
+        val colors = ArrayList<Int>(4)
+        fun addStop(pos: Float, color: Int) {
+            val p = pos.coerceIn(0f, 1f)
+            if (positions.isNotEmpty()) {
+                val last = positions[positions.size - 1]
+                if (p <= last + 0.0005f) {
+                    if (kotlin.math.abs(p - last) <= 0.0005f) {
+                        colors[colors.size - 1] = color
+                    }
+                    return
                 }
             }
-            .setNegativeButton("Cerrar", null)
-            .show()
+            positions.add(p)
+            colors.add(color)
+        }
+
+        addStop(0f, colorAt(leftNorm))
+        val newEdge = ((progress * (1f + soft) - soft) - leftNorm) / widthNorm
+        val oldEdge = ((progress * (1f + soft)) - leftNorm) / widthNorm
+        if (newEdge > 0f && newEdge < 1f) addStop(newEdge, toColor)
+        if (oldEdge > 0f && oldEdge < 1f) addStop(oldEdge, fromColor)
+        addStop(1f, colorAt(leftNorm + widthNorm))
+        if (positions.size < 2) return null
+        if (positions[positions.size - 1] < 1f &&
+            1f - positions[positions.size - 1] <= 0.001f
+        ) {
+            positions[positions.size - 1] = 1f
+        }
+        return LinearGradient(
+            0f, 0f, width.toFloat(), 0f,
+            colors.toIntArray(), positions.toFloatArray(), Shader.TileMode.CLAMP
+        )
+    }
+
+    private fun setSolidBackground(view: View, color: Int, radiusDp: Float = 0f) {
+        val existing = view.background as? GradientDrawable
+        val bg = existing?.mutate() as? GradientDrawable ?: GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+        }
+        bg.cornerRadius = dpPx(radiusDp)
+        bg.setColor(color)
+        if (view.background !== bg) view.setBackground(bg)
+    }
+
+    private fun setRoundedStrokeBackground(
+        view: View,
+        fillColor: Int,
+        strokeColor: Int,
+        radiusDp: Float,
+        strokeDp: Float = 1f
+    ) {
+        val existing = view.background as? GradientDrawable
+        val bg = existing?.mutate() as? GradientDrawable ?: GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+        }
+        bg.cornerRadius = dpPx(radiusDp)
+        bg.setColor(fillColor)
+        bg.setStroke(dpInt(strokeDp), strokeColor)
+        if (view.background !== bg) view.setBackground(bg)
+    }
+
+    private fun setupDynamicSeekbar() {
+        val track = SweepShapeDrawable(cornerRadius = dpPx(1f), fillColor = 0xFF2A2A2A.toInt())
+        val progressFill = SweepShapeDrawable(
+            cornerRadius = dpPx(1f), fillColor = currentPalette.primary
+        )
+        val secondaryFill = SweepShapeDrawable(
+            cornerRadius = dpPx(1f), fillColor = currentPalette.dim
+        )
+        seekProgressFill = progressFill
+        seekSecondaryFill = secondaryFill
+        val secondaryClip = ClipDrawable(secondaryFill, Gravity.START, ClipDrawable.HORIZONTAL)
+        val progressClip = ClipDrawable(progressFill, Gravity.START, ClipDrawable.HORIZONTAL)
+        val layer = LayerDrawable(arrayOf<Drawable>(track, secondaryClip, progressClip))
+        layer.setId(0, android.R.id.background)
+        layer.setId(1, android.R.id.secondaryProgress)
+        layer.setId(2, android.R.id.progress)
+        for (i in 0 until 3) {
+            layer.setLayerHeight(i, dpInt(2f))
+            layer.setLayerGravity(i, Gravity.CENTER_VERTICAL)
+        }
+        seekBar.progressDrawable = layer
+    }
+
+    private fun applyToggleState(view: TextView, active: Boolean, primary: Int, selectionBg: Int) {
+        if (active) {
+            setSolidBackground(view, selectionBg, 3f)
+            view.setTextColor(primary)
+            view.setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+        } else {
+            view.setBackgroundColor(Color.TRANSPARENT)
+            view.setTextColor(0xFFEEEEEE.toInt())
+            view.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
+        }
+    }
+
+    private fun forEachToggle(action: (TextView, Boolean) -> Unit) {
+        val eng = service?.playbackEngine()
+        action(btnShuffle, eng?.shuffleEnabled == true)
+        action(btnLoop, eng != null && eng.loopMode != PlaybackEngine.LoopMode.OFF)
+        action(btnLyrics, contentMode == ContentMode.LYRICS)
+        action(btnUpcoming, contentMode == ContentMode.UPCOMING)
+        action(btnSearch, searchActive || searchQuery.isNotEmpty())
+    }
+
+    private fun updateButtonStates() {
+        forEachToggle { view, active ->
+            applyToggleState(
+                view, active,
+                accentPrimaryFor(view), accentSelectionFor(view)
+            )
+        }
+        applyToggleState(
+            btnDlLyrics, true,
+            accentPrimaryFor(btnDlLyrics), accentSelectionFor(btnDlLyrics)
+        )
+        applyToggleState(
+            btnDlCovers, true,
+            accentPrimaryFor(btnDlCovers), accentSelectionFor(btnDlCovers)
+        )
+    }
+
+    private fun refreshActiveLyricPalette() {
+        val lyr = currentLyrics ?: return
+        if (lyr.status != LyricsManager.Status.READY || lyr.lines.isEmpty()) return
+        if (lyr.mode != LyricsManager.Mode.SYNCED) return
+        val idx = activeLyricIndex
+        val view = lyricViews.getOrNull(idx) ?: return
+        val line = lyr.lines.getOrNull(idx) ?: return
+        view.setBackgroundColor(accentSelectionFor(view))
+        view.text = styledLine("▸ ", accentPrimaryFor(view), line.text, 0xFFFFFFFF.toInt())
+        view.setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+    }
+
+    private fun applyAccentPalette(palette: AccentPalette) {
+        val old = accentAnimator
+        accentAnimator = null
+        if (old != null) {
+            try {
+                old.cancel()
+            } catch (_: Throwable) {
+            }
+        }
+        accentAnimating = false
+        currentPalette = palette
+        animFrom = palette
+        animTo = palette
+        animProgress = 1f
+        nowCardBorderDrawable = null
+        upcomingHeaderBgDrawable = null
+
+        tvBrand.setTextColor(palette.primary)
+        val cardBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(Color.BLACK)
+            setStroke(dpInt(1f), palette.primary)
+            cornerRadius = dpPx(10f)
+        }
+        nowPlayingCard.background = cardBg
+        setRoundedStrokeBackground(coverFrame, Color.BLACK, palette.primary, 2f, 1f)
+        setRoundedStrokeBackground(searchRow, Color.BLACK, palette.dim, 4f, 1f)
+        tvPlaceholderOffline.setTextColor(palette.primary)
+        tvPlaceholderDots.setTextColor(palette.primary)
+        tvPlayState.setTextColor(if (lastPlaying) palette.primary else 0xFF888888.toInt())
+        tvArtist.setTextColor(palette.primary)
+        seekProgressFill?.setFillColor(palette.primary)
+        seekSecondaryFill?.setFillColor(palette.dim)
+        btnPlay.setTextColor(palette.primary)
+        tvBatchLine.setTextColor(palette.primary)
+        tvSearchLabel.setTextColor(palette.primary)
+        tvSearchClear.setTextColor(palette.primary)
+        tvLyricsHeader.paint.shader = null
+        tvLyricsHeader.setTextColor(palette.primary)
+        tvUpcomingHeader.paint.shader = null
+        tvUpcomingHeader.setTextColor(palette.primary)
+        setSolidBackground(tvUpcomingHeader, palette.selectionBg, 0f)
+        tvLibraryHeader.paint.shader = null
+        tvLibraryHeader.setTextColor(palette.primary)
+
+        updateButtonStates()
+        refreshActiveLyricPalette()
+        trackAdapter.notifyDataSetChanged()
+        upcomingAdapter.notifyDataSetChanged()
+    }
+
+    private fun applyNowCardBorderSweep(
+        fromColor: Int,
+        toColor: Int,
+        progress: Float,
+        softness: Float
+    ) {
+        val border = nowCardBorderDrawable ?: SweepShapeDrawable(
+            cornerRadius = dpPx(10f),
+            fillColor = Color.BLACK,
+            strokeWidth = dpPx(1f),
+            strokeColor = fromColor
+        ).also {
+            nowCardBorderDrawable = it
+            nowPlayingCard.background = it
+        }
+        val shader = buildSweepShader(nowPlayingCard, fromColor, toColor, progress, softness)
+        if (shader != null) {
+            border.setStrokeShader(shader)
+        } else {
+            border.setStrokeColor(
+                ColorUtils.blendARGB(
+                    fromColor, toColor, localProgressFor(nowPlayingCard, progress, softness)
+                )
+            )
+        }
+    }
+
+    private fun applyTextSweep(
+        view: TextView,
+        fromColor: Int,
+        toColor: Int,
+        progress: Float,
+        softness: Float
+    ) {
+        val shader = buildSweepShader(view, fromColor, toColor, progress, softness)
+        if (shader != null) {
+            view.paint.shader = shader
+            view.invalidate()
+        } else {
+            view.paint.shader = null
+            view.setTextColor(
+                ColorUtils.blendARGB(
+                    fromColor, toColor, localProgressFor(view, progress, softness)
+                )
+            )
+        }
+    }
+
+    private fun applyUpcomingHeaderBgSweep(
+        fromColor: Int,
+        toColor: Int,
+        progress: Float,
+        softness: Float
+    ) {
+        val bg = upcomingHeaderBgDrawable ?: SweepShapeDrawable().also {
+            upcomingHeaderBgDrawable = it
+            tvUpcomingHeader.background = it
+        }
+        val shader = buildSweepShader(tvUpcomingHeader, fromColor, toColor, progress, softness)
+        if (shader != null) {
+            bg.setFillShader(shader)
+        } else {
+            bg.setFillColor(
+                ColorUtils.blendARGB(
+                    fromColor, toColor,
+                    localProgressFor(tvUpcomingHeader, progress, softness)
+                )
+            )
+        }
+    }
+
+    private fun applyAccentFrame(progress: Float) {
+        animProgress = progress.coerceIn(0f, 1f)
+        accentAnimating = true
+        val p = animProgress
+        val from = animFrom
+        val to = animTo
+        val soft = animSoftness
+
+        tvBrand.setTextColor(accentPrimaryFor(tvBrand))
+        tvPlaceholderOffline.setTextColor(accentPrimaryFor(tvPlaceholderOffline))
+        tvPlaceholderDots.setTextColor(accentPrimaryFor(tvPlaceholderDots))
+        tvPlayState.setTextColor(
+            if (lastPlaying) accentPrimaryFor(tvPlayState) else 0xFF888888.toInt()
+        )
+        tvArtist.setTextColor(accentPrimaryFor(tvArtist))
+        btnPlay.setTextColor(accentPrimaryFor(btnPlay))
+        tvBatchLine.setTextColor(accentPrimaryFor(tvBatchLine))
+        tvSearchLabel.setTextColor(accentPrimaryFor(tvSearchLabel))
+        tvSearchClear.setTextColor(accentPrimaryFor(tvSearchClear))
+        tvLyricsHeader.paint.shader = null
+        tvLyricsHeader.setTextColor(accentPrimaryFor(tvLyricsHeader))
+
+        setRoundedStrokeBackground(coverFrame, Color.BLACK, accentPrimaryFor(coverFrame), 2f, 1f)
+        setRoundedStrokeBackground(searchRow, Color.BLACK, accentDimFor(searchRow), 4f, 1f)
+        applyNowCardBorderSweep(from.primary, to.primary, p, soft)
+        applyTextSweep(tvUpcomingHeader, from.primary, to.primary, p, soft)
+        applyUpcomingHeaderBgSweep(from.selectionBg, to.selectionBg, p, soft)
+        applyTextSweep(tvLibraryHeader, from.primary, to.primary, p, soft)
+
+        val progressShader = buildSweepShader(seekBar, from.primary, to.primary, p, soft)
+        if (progressShader != null) {
+            seekProgressFill?.setFillShader(progressShader)
+        } else {
+            seekProgressFill?.setFillColor(accentPrimaryFor(seekBar))
+        }
+        val secondaryShader = buildSweepShader(seekBar, from.dim, to.dim, p, soft)
+        if (secondaryShader != null) {
+            seekSecondaryFill?.setFillShader(secondaryShader)
+        } else {
+            seekSecondaryFill?.setFillColor(accentDimFor(seekBar))
+        }
+
+        updateButtonStates()
+        refreshActiveLyricPalette()
+        trackAdapter.notifyDataSetChanged()
+        upcomingAdapter.notifyDataSetChanged()
+    }
+
+    private fun startAccentAnimation(
+        from: AccentPalette,
+        to: AccentPalette,
+        finalPalette: AccentPalette,
+        updateCurrent: Boolean,
+        force: Boolean
+    ) {
+        val old = accentAnimator
+        accentAnimator = null
+        if (old != null) {
+            try {
+                old.cancel()
+            } catch (_: Throwable) {
+            }
+        }
+        if (updateCurrent) currentPalette = finalPalette
+        val duration = accentAnimDurationMs()
+        if (!force && (!accentAnimEnabled() || duration <= 0)) {
+            applyAccentPalette(finalPalette)
+            return
+        }
+        if (duration <= 0) {
+            applyAccentPalette(finalPalette)
+            return
+        }
+        animFrom = from
+        animTo = to
+        animSoftness = accentAnimSoftness()
+        animProgress = 0f
+        accentAnimating = true
+        val anim = ValueAnimator.ofFloat(0f, 1f)
+        anim.duration = duration.toLong()
+        anim.interpolator = DecelerateInterpolator()
+        anim.addUpdateListener { a ->
+            if (accentAnimator === anim) {
+                val value = (a.animatedValue as? Float) ?: 0f
+                applyAccentFrame(value)
+            }
+        }
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (accentAnimator === anim) {
+                    accentAnimator = null
+                    applyAccentPalette(finalPalette)
+                }
+            }
+        })
+        accentAnimator = anim
+        applyAccentFrame(0f)
+        anim.start()
+    }
+
+    private fun animateAccentTo(target: AccentPalette) {
+        if (target == currentPalette && !accentAnimating) {
+            applyAccentPalette(target)
+            return
+        }
+        if (!accentAnimEnabled() || accentAnimDurationMs() <= 0) {
+            applyAccentPalette(target)
+            return
+        }
+        startAccentAnimation(
+            from = currentPalette,
+            to = target,
+            finalPalette = target,
+            updateCurrent = true,
+            force = false
+        )
+    }
+
+    private fun previewAccentAnimation() {
+        val actual = currentPalette
+        if (accentAnimDurationMs() <= 0) return
+        if (actual != AccentPalette.DEFAULT) {
+            startAccentAnimation(
+                from = AccentPalette.DEFAULT,
+                to = actual,
+                finalPalette = actual,
+                updateCurrent = false,
+                force = true
+            )
+        } else {
+            val demo = AccentPalette(
+                primary = 0xFF2F7DE1.toInt(),
+                dim = 0xFF1A4A8A.toInt(),
+                selectionBg = 0xFF0A1A30.toInt()
+            )
+            startAccentAnimation(
+                from = AccentPalette.DEFAULT,
+                to = demo,
+                finalPalette = AccentPalette.DEFAULT,
+                updateCurrent = false,
+                force = true
+            )
+        }
+    }
+
+    // ================= Diálogos OLED =================
+
+    private fun oledDialogBuilder(): AlertDialog.Builder =
+        AlertDialog.Builder(this, R.style.Theme_TOFF_Dialog)
+
+    private fun showOledDialog(builder: AlertDialog.Builder): AlertDialog {
+        val dialog = builder.create()
+        dialog.setOnShowListener {
+            val strokePx = dpInt(1f)
+            val window = dialog.window
+            if (window != null) {
+                val raw = window.decorView.background
+                val gd = raw?.mutate() as? GradientDrawable
+                if (gd != null) {
+                    gd.setStroke(strokePx, currentPalette.primary)
+                    if (window.decorView.background !== gd) {
+                        window.setBackgroundDrawable(gd)
+                    }
+                    gd.invalidateSelf()
+                } else {
+                    val fallback = (ContextCompat.getDrawable(this, R.drawable.bg_dialog_oled)
+                        ?.mutate() as? GradientDrawable) ?: GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dpPx(10f)
+                        setColor(Color.BLACK)
+                    }
+                    fallback.setStroke(strokePx, currentPalette.primary)
+                    window.setBackgroundDrawable(fallback)
+                }
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(currentPalette.primary)
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(currentPalette.primary)
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setTextColor(currentPalette.primary)
+        }
+        dialog.show()
+        return dialog
+    }
+
+    private fun showAccentAnimationDialog() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpInt(20f), dpInt(8f), dpInt(20f), dpInt(4f))
+        }
+
+        val cbEnabled = CheckBox(this).apply {
+            text = "Activar animación de color"
+            typeface = Typeface.MONOSPACE
+            setTextColor(0xFFEEEEEE.toInt())
+            buttonTintList = ColorStateList.valueOf(currentPalette.primary)
+            isChecked = accentAnimEnabled()
+        }
+
+        val tvDuration = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            setTextSize(11f)
+            setTextColor(0xFFCCCCCC.toInt())
+        }
+        val initialDuration = prefs.getInt("accent_anim_duration_ms", 600).coerceIn(150, 2000)
+        val sbDuration = SeekBar(this).apply {
+            max = 37 // 150..2000 ms en pasos de 50 ms
+            progress = ((initialDuration - 150) / 50).coerceIn(0, 37)
+            progressTintList = ColorStateList.valueOf(currentPalette.primary)
+            thumbTintList = ColorStateList.valueOf(currentPalette.primary)
+        }
+        fun updateDurationLabel() {
+            val ms = 150 + sbDuration.progress * 50
+            tvDuration.text = "Duración del barrido: $ms ms"
+        }
+        updateDurationLabel()
+        sbDuration.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                updateDurationLabel()
+                if (fromUser) {
+                    val ms = 150 + progress * 50
+                    prefs.edit().putInt("accent_anim_duration_ms", ms).apply()
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        val tvSoftness = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            setTextSize(11f)
+            setTextColor(0xFFCCCCCC.toInt())
+        }
+        val sbSoftness = SeekBar(this).apply {
+            max = 70 // 10..80 %
+            progress = (accentAnimSoftnessPercent() - 10).coerceIn(0, 70)
+            progressTintList = ColorStateList.valueOf(currentPalette.primary)
+            thumbTintList = ColorStateList.valueOf(currentPalette.primary)
+        }
+        fun updateSoftnessLabel() {
+            tvSoftness.text = "Suavidad del degradado: ${10 + sbSoftness.progress}%"
+        }
+        updateSoftnessLabel()
+        sbSoftness.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                updateSoftnessLabel()
+                if (fromUser) {
+                    prefs.edit().putInt("accent_anim_softness", 10 + progress).apply()
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        cbEnabled.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean("accent_anim_enabled", checked).apply()
+        }
+
+        val btnPreview = Button(this).apply {
+            text = "Probar vista previa"
+            typeface = Typeface.MONOSPACE
+            isAllCaps = false
+            setTextColor(currentPalette.primary)
+            setBackgroundColor(currentPalette.selectionBg)
+            setOnClickListener { previewAccentAnimation() }
+        }
+
+        root.addView(cbEnabled)
+        root.addView(tvDuration)
+        root.addView(sbDuration)
+        root.addView(tvSoftness)
+        root.addView(sbSoftness)
+        root.addView(
+            btnPreview,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpInt(10f) }
+        )
+
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("Animación de color")
+                .setView(root)
+                .setPositiveButton("Cerrar", null)
+        )
+    }
+
+    private fun showCrossfadeDialog() {
+        val eng = service?.playbackEngine()
+        val enabled0 = eng?.crossfadeEnabled ?: prefs.getBoolean("crossfade_enabled", false)
+        val duration0 = (eng?.crossfadeDurationMs
+            ?: prefs.getInt("crossfade_duration_ms", 3000)).coerceIn(1000, 12000)
+        val allow0 = eng?.crossfadeAllowOnUsb
+            ?: prefs.getBoolean("crossfade_allow_usb", false)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpInt(20f), dpInt(8f), dpInt(20f), dpInt(4f))
+        }
+
+        val cbEnabled = CheckBox(this).apply {
+            text = "Activar crossfade entre pistas"
+            typeface = Typeface.MONOSPACE
+            setTextColor(0xFFEEEEEE.toInt())
+            buttonTintList = ColorStateList.valueOf(currentPalette.primary)
+            isChecked = enabled0
+        }
+        val tvDuration = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            setTextSize(11f)
+            setTextColor(0xFFCCCCCC.toInt())
+        }
+        val sbDuration = SeekBar(this).apply {
+            max = 12 // 0 s = desactivado; 1..12 s
+            progress = (duration0 / 1000).coerceIn(1, 12)
+            progressTintList = ColorStateList.valueOf(currentPalette.primary)
+            thumbTintList = ColorStateList.valueOf(currentPalette.primary)
+        }
+        val cbAllowUsb = CheckBox(this).apply {
+            text = "Permitir en USB Direct (desactiva bit-perfect)"
+            typeface = Typeface.MONOSPACE
+            setTextColor(0xFFEEEEEE.toInt())
+            buttonTintList = ColorStateList.valueOf(currentPalette.primary)
+            isChecked = allow0
+        }
+        val tvNote = TextView(this).apply {
+            text = "Aviso: en USB Direct el crossfade aplica rampas de ganancia " +
+                "al PCM y deja de ser bit-perfect. Desactivado por defecto para " +
+                "preservar el motor USB bit-perfect."
+            typeface = Typeface.MONOSPACE
+            setTextSize(10f)
+            setTextColor(0xFF888888.toInt())
+            setPadding(0, 0, 0, dpInt(8f))
+        }
+
+        var suppress = false
+        fun updateDurationLabel() {
+            val sec = sbDuration.progress
+            tvDuration.text = if (sec <= 0) {
+                "Duración: 0 s (desactivado)"
+            } else {
+                "Duración: $sec s"
+            }
+        }
+        fun applyCrossfadeFromUi() {
+            if (suppress) return
+            val sec = sbDuration.progress
+            if (sec <= 0 && cbEnabled.isChecked) {
+                suppress = true
+                cbEnabled.isChecked = false
+                suppress = false
+            }
+            val enabled = cbEnabled.isChecked && sec > 0
+            val durationMs = if (sec <= 0) 1000 else (sec * 1000).coerceIn(1000, 12000)
+            val allowUsb = cbAllowUsb.isChecked
+            val engineNow = service?.playbackEngine()
+            if (engineNow != null) {
+                engineNow.setCrossfade(enabled, durationMs, allowUsb)
+            } else {
+                prefs.edit()
+                    .putBoolean("crossfade_enabled", enabled)
+                    .putInt("crossfade_duration_ms", durationMs)
+                    .putBoolean("crossfade_allow_usb", allowUsb)
+                    .apply()
+            }
+        }
+        updateDurationLabel()
+
+        sbDuration.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (suppress) return
+                updateDurationLabel()
+                if (fromUser) applyCrossfadeFromUi()
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+        cbEnabled.setOnCheckedChangeListener { _, checked ->
+            if (suppress) return@setOnCheckedChangeListener
+            if (checked && sbDuration.progress == 0) {
+                suppress = true
+                sbDuration.progress = 1
+                suppress = false
+                updateDurationLabel()
+            }
+            applyCrossfadeFromUi()
+        }
+        cbAllowUsb.setOnCheckedChangeListener { _, _ -> applyCrossfadeFromUi() }
+
+        root.addView(cbEnabled)
+        root.addView(tvDuration)
+        root.addView(sbDuration)
+        root.addView(cbAllowUsb)
+        root.addView(tvNote)
+
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("Crossfade")
+                .setView(root)
+                .setPositiveButton("Guardar") { _, _ -> applyCrossfadeFromUi() }
+                .setNegativeButton("Cerrar", null)
+        )
     }
 
     private fun showAudioStatusDialog() {
@@ -538,11 +1327,12 @@ class MainActivity : AppCompatActivity() {
             setTextIsSelectable(true)
         }
         scroll.addView(tv)
-        AlertDialog.Builder(this)
-            .setTitle("Estado de audio")
-            .setView(scroll)
-            .setPositiveButton("Cerrar", null)
-            .show()
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("Estado de audio")
+                .setView(scroll)
+                .setPositiveButton("Cerrar", null)
+        )
     }
 
     private fun buildAudioStatusText(eng: PlaybackEngine): String {
@@ -646,20 +1436,21 @@ class MainActivity : AppCompatActivity() {
             setTextIsSelectable(true)
         }
         scroll.addView(tv)
-        AlertDialog.Builder(this)
-            .setTitle("Info USB")
-            .setView(scroll)
-            .setPositiveButton("Copiar") { _, _ ->
-                try {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("usb_info", dump))
-                    Toast.makeText(this, "Copiado al portapapeles", Toast.LENGTH_SHORT).show()
-                } catch (_: Throwable) {
-                    Toast.makeText(this, "No se pudo copiar", Toast.LENGTH_SHORT).show()
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("Info USB")
+                .setView(scroll)
+                .setPositiveButton("Copiar") { _, _ ->
+                    try {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("usb_info", dump))
+                        Toast.makeText(this, "Copiado al portapapeles", Toast.LENGTH_SHORT).show()
+                    } catch (_: Throwable) {
+                        Toast.makeText(this, "No se pudo copiar", Toast.LENGTH_SHORT).show()
+                    }
                 }
-            }
-            .setNegativeButton("Cerrar", null)
-            .show()
+                .setNegativeButton("Cerrar", null)
+        )
     }
 
     // ================= Permisos / biblioteca =================
@@ -819,13 +1610,16 @@ class MainActivity : AppCompatActivity() {
         val state = eng.state
         val playing = state == PlaybackEngine.State.PLAYING
         val paused = state == PlaybackEngine.State.PAUSED
+        lastPlaying = playing
 
         tvPlayState.text = when {
             playing -> "▸ PLAY"
             paused -> "‖ PAUSE"
             else -> "■ STOP"
         }
-        tvPlayState.setTextColor(if (playing) 0xFFEB2337.toInt() else 0xFF888888.toInt())
+        tvPlayState.setTextColor(
+            if (playing) currentPalette.primary else 0xFF888888.toInt()
+        )
         tvVolume.text = "Vol: ${eng.hardwareVolumePercent}%"
 
         tvTitle.text = track?.title?.takeIf { it.isNotBlank() } ?: "Sin reproducción"
@@ -834,7 +1628,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             track.artist.ifBlank { "—" }
         }
-        tvArtist.setTextColor(0xFFEB2337.toInt())
+        tvArtist.setTextColor(currentPalette.primary)
         tvAlbum.text = if (track == null) "—" else track.album.ifBlank { "—" }
         tvAudioSpec.text = audioSpecLine(eng, track)
         val loopTxt = when (eng.loopMode) {
@@ -911,27 +1705,6 @@ class MainActivity : AppCompatActivity() {
         return if (rate % 1000 == 0) "${rate / 1000} kHz" else String.format("%.1f", rate / 1000.0) + " kHz"
     }
 
-    private fun updateButtonStates() {
-        val eng = service?.playbackEngine() ?: return
-        setToggleActive(btnShuffle, eng.shuffleEnabled)
-        setToggleActive(btnLoop, eng.loopMode != PlaybackEngine.LoopMode.OFF)
-        setToggleActive(btnLyrics, contentMode == ContentMode.LYRICS)
-        setToggleActive(btnUpcoming, contentMode == ContentMode.UPCOMING)
-        setToggleActive(btnSearch, searchActive || searchQuery.isNotEmpty())
-    }
-
-    private fun setToggleActive(view: TextView, active: Boolean) {
-        if (active) {
-            view.setBackgroundResource(R.drawable.bg_toggle_active)
-            view.setTextColor(0xFFEB2337.toInt())
-            view.setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-        } else {
-            view.setBackgroundColor(Color.TRANSPARENT)
-            view.setTextColor(0xFFEEEEEE.toInt())
-            view.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
-        }
-    }
-
     private fun updatePositionUi(positionMs: Long, durationMs: Long) {
         if (!isSeeking) {
             tvTimePos.text = fmtTime(positionMs)
@@ -976,10 +1749,12 @@ class MainActivity : AppCompatActivity() {
             coverImage.setImageBitmap(bitmap)
             coverImage.visibility = View.VISIBLE
             coverPlaceholder.visibility = View.GONE
+            animateAccentTo(AccentPalette.fromBitmap(bitmap))
         } else {
             coverImage.setImageDrawable(null)
             coverImage.visibility = View.GONE
             coverPlaceholder.visibility = View.VISIBLE
+            applyAccentPalette(AccentPalette.DEFAULT)
         }
     }
 
@@ -1097,10 +1872,11 @@ class MainActivity : AppCompatActivity() {
             if (synced) {
                 val isActive = i == newActive
                 val isPast = i < newActive
-                val bg = if (isActive) 0xFF20080C.toInt() else Color.TRANSPARENT
+                val prim = accentPrimaryFor(view)
+                val bg = if (isActive) accentSelectionFor(view) else Color.TRANSPARENT
                 view.setBackgroundColor(bg)
-                val prefix = if (isActive) "▸ " else if (isPast) "♪ " else "♪ "
-                val prefixColor = if (isActive) 0xFFEB2337.toInt() else 0xFF888888.toInt()
+                val prefix = if (isActive) "▸ " else "♪ "
+                val prefixColor = if (isActive) prim else 0xFF888888.toInt()
                 val textColor = when {
                     isActive -> 0xFFFFFFFF.toInt()
                     isPast -> 0xFF888888.toInt()
@@ -1307,15 +2083,17 @@ class MainActivity : AppCompatActivity() {
             val tr = items[position]
             val eng = service?.playbackEngine()
             val isCurrent = eng?.currentTrack?.uri == tr.uri
-            view.setBackgroundColor(if (isCurrent) 0xFF20080C.toInt() else Color.TRANSPARENT)
+            val prim = accentPrimaryFor(view)
+            val selBg = accentSelectionFor(view)
+            view.setBackgroundColor(if (isCurrent) selBg else Color.TRANSPARENT)
             val prefix = view.findViewById<TextView>(R.id.tv_track_prefix)
             val title = view.findViewById<TextView>(R.id.tv_track_title)
             val dur = view.findViewById<TextView>(R.id.tv_track_duration)
             prefix.text = if (isCurrent) "▸" else " "
-            prefix.setTextColor(0xFFEB2337.toInt())
+            prefix.setTextColor(prim)
             val artist = tr.artist.trim()
             title.text = if (artist.isEmpty()) tr.title else "${tr.title} - $artist"
-            title.setTextColor(if (isCurrent) 0xFFEB2337.toInt() else 0xFFEEEEEE.toInt())
+            title.setTextColor(if (isCurrent) prim else 0xFFEEEEEE.toInt())
             title.setTypeface(Typeface.MONOSPACE, if (isCurrent) Typeface.BOLD else Typeface.NORMAL)
             dur.text = fmtTime(tr.durationMs)
             dur.setTextColor(0xFF888888.toInt())
@@ -1342,8 +2120,8 @@ class MainActivity : AppCompatActivity() {
             label.text = "[${item.label}]"
             label.setTextColor(
                 when (item.label) {
-                    "LOOP" -> 0xFFEB2337.toInt()
-                    "RND" -> 0xFF8C1623.toInt()
+                    "LOOP" -> accentPrimaryFor(view)
+                    "RND" -> accentDimFor(view)
                     else -> 0xFF888888.toInt()
                 }
             )
@@ -1383,6 +2161,21 @@ class MainActivity : AppCompatActivity() {
         spTidalQuality = view.findViewById(R.id.sp_tidal_quality)
         val etClientId = view.findViewById<EditText>(R.id.et_tidal_client_id)
         val etSearch = view.findViewById<EditText>(R.id.et_tidal_search)
+        val btnLogin = view.findViewById<Button>(R.id.btn_tidal_login)
+        val btnImport = view.findViewById<Button>(R.id.btn_tidal_import)
+        val btnLogout = view.findViewById<Button>(R.id.btn_tidal_logout)
+        val btnSearch = view.findViewById<Button>(R.id.btn_tidal_search)
+        val accent = currentPalette.primary
+        val selectionBg = currentPalette.selectionBg
+        listOf(btnLogin, btnImport, btnLogout, btnSearch).forEach { btn ->
+            btn.setTextColor(accent)
+            btn.setBackgroundColor(selectionBg)
+        }
+        tvTidalProgress?.setTextColor(accent)
+        listOf(etClientId, etSearch).forEach { et ->
+            et.setTextColor(0xFFEEEEEE.toInt())
+            et.setHintTextColor(0xFF888888.toInt())
+        }
 
         etClientId.setText(
             prefs.getString("tidal_client_id", TidalAuthManager.DEFAULT_CLIENT_ID)
@@ -1395,28 +2188,29 @@ class MainActivity : AppCompatActivity() {
 
         updateTidalSession()
 
-        view.findViewById<Button>(R.id.btn_tidal_login).setOnClickListener {
+        btnLogin.setOnClickListener {
             val cid = etClientId.text.toString().trim()
                 .ifBlank { TidalAuthManager.DEFAULT_CLIENT_ID }
             prefs.edit().putString("tidal_client_id", cid).apply()
             startTidalLogin(cid)
         }
-        view.findViewById<Button>(R.id.btn_tidal_import).setOnClickListener {
+        btnImport.setOnClickListener {
             tidalImportLauncher.launch(arrayOf("*/*"))
         }
-        view.findViewById<Button>(R.id.btn_tidal_logout).setOnClickListener {
+        btnLogout.setOnClickListener {
             tidalAuthMgr().clearSession()
             updateTidalSession()
         }
-        view.findViewById<Button>(R.id.btn_tidal_search).setOnClickListener {
+        btnSearch.setOnClickListener {
             doTidalSearch(etSearch.text.toString().trim())
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("TOFF × TIDAL — descargas nativas")
-            .setView(view)
-            .setPositiveButton("Cerrar", null)
-            .show()
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("TOFF × TIDAL — descargas nativas")
+                .setView(view)
+                .setPositiveButton("Cerrar", null)
+        )
     }
 
     private fun updateTidalSession() {
@@ -1450,37 +2244,38 @@ class MainActivity : AppCompatActivity() {
             setTextColor(0xFFFFFFFF.toInt())
             setHintTextColor(0xFF888888.toInt())
         }
-        AlertDialog.Builder(this)
-            .setTitle("Pegar URL de redirección")
-            .setMessage(
-                "1) Inicia sesión en TIDAL en el navegador.\n" +
-                    "2) Al terminar, copia la URL completa de redirección " +
-                    "(…?code=…)\n" +
-                    "3) Pégala aquí para intercambiar el code por tokens (PKCE)."
-            )
-            .setView(input)
-            .setPositiveButton("Intercambiar") { _, _ ->
-                val p = pendingTidalLogin ?: return@setPositiveButton
-                val text = input.text.toString().trim()
-                Thread {
-                    val outcome = tidalAuthMgr().completePkceLogin(p, text, clientId)
-                    runOnUiThread {
-                        if (outcome.ok && outcome.session != null) {
-                            Toast.makeText(this, "Sesión TIDAL OK", Toast.LENGTH_SHORT).show()
-                            tvTidalProgress?.text = ""
-                            updateTidalSession()
-                        } else {
-                            val reason = outcome.error ?: "error desconocido"
-                            tvTidalProgress?.text = "Login fallido: $reason"
-                            Toast.makeText(
-                                this, "Login fallido: ${reason.take(140)}", Toast.LENGTH_LONG
-                            ).show()
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("Pegar URL de redirección")
+                .setMessage(
+                    "1) Inicia sesión en TIDAL en el navegador.\n" +
+                        "2) Al terminar, copia la URL completa de redirección " +
+                        "(…?code=…)\n" +
+                        "3) Pégala aquí para intercambiar el code por tokens (PKCE)."
+                )
+                .setView(input)
+                .setPositiveButton("Intercambiar") { _, _ ->
+                    val p = pendingTidalLogin ?: return@setPositiveButton
+                    val text = input.text.toString().trim()
+                    Thread {
+                        val outcome = tidalAuthMgr().completePkceLogin(p, text, clientId)
+                        runOnUiThread {
+                            if (outcome.ok && outcome.session != null) {
+                                Toast.makeText(this, "Sesión TIDAL OK", Toast.LENGTH_SHORT).show()
+                                tvTidalProgress?.text = ""
+                                updateTidalSession()
+                            } else {
+                                val reason = outcome.error ?: "error desconocido"
+                                tvTidalProgress?.text = "Login fallido: $reason"
+                                Toast.makeText(
+                                    this, "Login fallido: ${reason.take(140)}", Toast.LENGTH_LONG
+                                ).show()
+                            }
                         }
-                    }
-                }.start()
-            }
-            .setNegativeButton("Cancelar", null)
-            .show()
+                    }.start()
+                }
+                .setNegativeButton("Cancelar", null)
+        )
     }
 
     private fun doTidalSearch(query: String) {
@@ -1544,8 +2339,8 @@ class MainActivity : AppCompatActivity() {
                 text = "⬇ Descargar todas (saltando existentes)"
                 textSize = 12f
                 typeface = Typeface.MONOSPACE
-                setTextColor(0xFFEB2337.toInt())
-                setBackgroundColor(0xFF20080C.toInt())
+                setTextColor(currentPalette.primary)
+                setBackgroundColor(currentPalette.selectionBg)
                 setOnClickListener { downloadTidalBatch(results, currentTidalQuality()) }
             }
             container.addView(batchBtn)
@@ -1699,8 +2494,8 @@ class MainActivity : AppCompatActivity() {
             text = "⬇"
             textSize = 12f
             typeface = Typeface.MONOSPACE
-            setTextColor(0xFFEB2337.toInt())
-            setBackgroundColor(0xFF20080C.toInt())
+            setTextColor(currentPalette.primary)
+            setBackgroundColor(currentPalette.selectionBg)
             setOnClickListener { downloadTidalTrack(r, currentTidalQuality()) }
         }
         row.addView(info)
