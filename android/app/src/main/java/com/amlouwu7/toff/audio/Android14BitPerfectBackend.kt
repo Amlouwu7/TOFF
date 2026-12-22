@@ -229,6 +229,17 @@ class Android14BitPerfectBackend(private val context: Context) : AudioOutputBack
         }
     }
 
+    /** Descarta el buffer de AudioTrack en pausa y reanuda (seek). */
+    override fun flush() {
+        val t = track ?: return
+        try {
+            t.pause()
+            t.flush()
+            t.play()
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun diagnostics(): String {
         val t = track ?: return "sin abrir"
         val bufMs = if (bytesPerSecond > 0) bufferBytes * 1000L / bytesPerSecond else 0L

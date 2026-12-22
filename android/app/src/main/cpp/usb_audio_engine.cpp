@@ -98,6 +98,14 @@ struct Engine {
     atomic_uint ringRead;  /* consume hilo iso (en samples) */
     atomic_uint ringWrite; /* produce nativeWrite (en samples) */
 
+    /* Fade de software (~8 ms) y flush de seek/cambio de pista: el hilo iso
+     * aplica la rampa de ganancia y descarta el ring al ver un flushSeq nuevo. */
+    atomic_int gainTargetQ16; /* 0..256 (256 = ganancia unidad) */
+    atomic_int gainCurQ16;    /* ganancia aplicada actualmente */
+    atomic_uint flushSeq;     /* lo incrementa nativeFlush() */
+    atomic_uint flushApplied; /* último flushSeq aplicado por el hilo iso */
+    atomic_long minSeekGen;   /* generación mínima aceptada (aborta writes viejos) */
+
     Urb urbs[MAX_URBS];
     int numUrbs;
     pthread_t isoThread;
@@ -192,13 +200,16 @@ static inline uint32_t ring_used(const Engine *e) {
 static inline uint32_t ring_free(const Engine *e) {
     return e->ringCap - 1 - ring_used(e);
 }
-static int ring_push(Engine *e, const int32_t *src, int samples) {
+static int ring_push(Engine *e, const int32_t *src, int samples, unsigned gen) {
+    if (atomic_load_explicit(&e->flushSeq, memory_order_acquire) != gen) return -3;
     if ((uint32_t)samples > ring_free(e)) {
         int waited = 0;
         while (ring_free(e) == 0 && waited < 300 && atomic_load(&e->running)) {
+            if (atomic_load_explicit(&e->flushSeq, memory_order_acquire) != gen) return -3;
             usleep(1000);
             waited++;
         }
+        if (atomic_load_explicit(&e->flushSeq, memory_order_acquire) != gen) return -3;
         if ((uint32_t)samples > ring_free(e)) samples = (int)ring_free(e);
         /* Nunca partir un frame por la mitad: el recorte por ring lleno baja a
          * múltiplo de channels (un frame a medias desalinearía TODO el stream:
@@ -211,6 +222,8 @@ static int ring_push(Engine *e, const int32_t *src, int samples) {
     for (int i = 0; i < samples; i++) {
         e->ringBuf[(w + (uint32_t)i) & (e->ringCap - 1)] = src[i];
     }
+    /* Si llegó un flush durante la copia, no publicar muestras viejas. */
+    if (atomic_load_explicit(&e->flushSeq, memory_order_acquire) != gen) return -3;
     atomic_store_explicit(&e->ringWrite, (w + (uint32_t)samples) & (e->ringCap - 1),
                           memory_order_release);
     return samples;
@@ -373,14 +386,9 @@ static int fu_set_volume(Engine *e, int percent) {
     e->lastMuteOk = 0;
     e->lastVolOk = 0;
     if (e->featureUnitId <= 0) return -1;
-    /* 1) Asegurar UNMUTE (Mute=0) para que el DAC no quede en silencio:
-     *    Master (Ch0) y Ch1/Ch2; se cuentan los SET_CUR aceptados. */
-    uint8_t unmute = 0;
-    int muteOk = 0;
-    for (int ch = 0; ch <= 2; ch++) {
-        if (fu_set_ctrl(e, FU_MUTE_CONTROL, ch, &unmute, 1) >= 0) muteOk++;
-    }
-    /* 2) Volumen en 1/256 dB (0 = 0 dB = bit-perfect). 0% ~ -50 dB aprox. */
+    /* 1) Volumen en 1/256 dB (0 = 0 dB = bit-perfect). 0% ~ -50 dB aprox.
+     *    Se aplica ANTES del unmute: si el DAC estaba muteado no suena un
+     *    instante al volumen anterior/máximo antes de atenuar. */
     int db_x256 = (percent >= 100) ? 0 : (-(100 - percent)) * 256 / 2;
     uint8_t buf[2];
     buf[0] = (uint8_t)(db_x256 & 0xFF);
@@ -389,10 +397,17 @@ static int fu_set_volume(Engine *e, int percent) {
     for (int ch = 0; ch <= 2; ch++) {
         if (fu_set_ctrl(e, FU_MASTER_VOLUME, ch, buf, 2) >= 0) volOk++;
     }
+    /* 2) Asegurar UNMUTE (Mute=0) al final: Master (Ch0) y Ch1/Ch2; se cuentan
+     *    los SET_CUR aceptados. */
+    uint8_t unmute = 0;
+    int muteOk = 0;
+    for (int ch = 0; ch <= 2; ch++) {
+        if (fu_set_ctrl(e, FU_MUTE_CONTROL, ch, &unmute, 1) >= 0) muteOk++;
+    }
     e->lastMuteOk = muteOk;
     e->lastVolOk = volOk;
-    LOGI("fu_set_volume(FU=%d, %d%%): muteOk=%d volOk=%d db_x256=%d",
-         e->featureUnitId, percent, muteOk, volOk, db_x256);
+    LOGI("fu_set_volume(FU=%d, %d%%): volOk=%d muteOk=%d db_x256=%d",
+         e->featureUnitId, percent, volOk, muteOk, db_x256);
     /* Ningún control aceptado => el DAC no tiene FU aplicable o está inaccesible:
      * devolver error para que Kotlin no lo dé por aplicado en silencio. */
     return (muteOk > 0 || volOk > 0) ? 0 : -1;
@@ -424,6 +439,15 @@ static void *iso_thread(void *arg) {
         return nullptr;
     }
     toff_acc_init(&e->acc);
+
+    /* Fade de software y mini fade-out al flush: estado local del hilo iso. */
+    int32_t *lastFrame = (int32_t *)calloc((size_t)e->channels, sizeof(int32_t));
+    double gain = (double)atomic_load(&e->gainCurQ16) / 256.0;
+    const double gainStep = 1.0 / ((double)e->sampleRate * 0.008);
+    unsigned appliedFlush = atomic_load(&e->flushSeq);
+    atomic_store(&e->flushApplied, appliedFlush);
+    int flushFadeTotal = 0;
+    int flushFadeRemaining = 0;
 
     /* Empaqueta los frames del tick (en el ring viajan SAMPLES = frames ×
      * channels) al buffer del URB y reparte la carga entre los paquetes iso.
@@ -458,15 +482,90 @@ static void *iso_thread(void *arg) {
         if (wantFrames > maxFrames) wantFrames = maxFrames;
         if (wantFrames > pcmFrames) wantFrames = pcmFrames;
         int wantSamples = wantFrames * e->channels;
-        int gotSamples = ring_pull(e, pcm, wantSamples);
-        int hadData = gotSamples > 0;
-        if (gotSamples < wantSamples) {
-            if (!leadIn) atomic_fetch_add(&e->underruns, 1);
-            memset(pcm, 0, (size_t)wantSamples * sizeof(int32_t));
-            gotSamples = wantSamples;
+        unsigned fseq = atomic_load(&e->flushSeq);
+        if (fseq != appliedFlush) {
+            appliedFlush = fseq;
+            /* Descarta todo lo encolado antes del seek/flush. Las escrituras
+             * nuevas esperan a flushApplied, así que no se pierden. */
+            atomic_store_explicit(&e->ringRead,
+                                  atomic_load_explicit(&e->ringWrite, memory_order_acquire),
+                                  memory_order_release);
+            toff_acc_init(&e->acc);
+            e->packetAcc = 0.0;
+            leadIn = 1;
+            flushFadeTotal = (int)((double)e->sampleRate * 0.006);
+            if (flushFadeTotal < 1) flushFadeTotal = 1;
+            flushFadeRemaining = flushFadeTotal;
+            atomic_store_explicit(&e->flushApplied, appliedFlush, memory_order_release);
         }
-        if (hadData) leadIn = 0;
+        int gotSamples;
+        int gotRealData = 0;
+        int flushingFade = 0;
+        if (flushFadeRemaining > 0 && lastFrame) {
+            flushingFade = 1;
+            /* Mini fade-out (~6 ms) desde el último frame emitido a silencio:
+             * evita el click del seek sin reproducir el ring viejo. */
+            int ch = e->channels;
+            for (int f = 0; f < wantFrames; f++) {
+                double k = (flushFadeRemaining > 0)
+                    ? (double)flushFadeRemaining / (double)flushFadeTotal : 0.0;
+                for (int c = 0; c < ch; c++) {
+                    pcm[f * ch + c] = (int32_t)((double)lastFrame[c] * k);
+                }
+                if (flushFadeRemaining > 0) flushFadeRemaining--;
+            }
+            gotSamples = wantSamples;
+        } else {
+            if (flushFadeRemaining > 0) flushFadeRemaining = 0;
+            gotSamples = ring_pull(e, pcm, wantSamples);
+            int hadData = gotSamples > 0;
+            gotRealData = hadData;
+            if (gotSamples < wantSamples) {
+                if (!leadIn) atomic_fetch_add(&e->underruns, 1);
+                memset(pcm, 0, (size_t)wantSamples * sizeof(int32_t));
+                gotSamples = wantSamples;
+            }
+            if (hadData) leadIn = 0;
+        }
         int gotFrames = gotSamples / e->channels;
+        /* Rampa suave de ganancia (~8 ms full-scale): fade-in al abrir/unmute
+         * y fade-out al parar/reconfigurar sin click. Durante el mini fade de
+         * flush no se aplica (la rampa reinicia en 0 al terminar). */
+        if (!flushingFade) {
+            double targetGain = (double)atomic_load(&e->gainTargetQ16) / 256.0;
+            if (gain < targetGain && !gotRealData) {
+                /* Lead-in/silencio antes del primer PCM real: conserva la
+                 * ganancia en 0 para que el fade-in ocurra sobre audio real. */
+            } else if (gain != targetGain) {
+                for (int i = 0; i < gotSamples; i++) {
+                    if (gain < targetGain) {
+                        gain += gainStep;
+                        if (gain > targetGain) gain = targetGain;
+                    } else if (gain > targetGain) {
+                        gain -= gainStep;
+                        if (gain < targetGain) gain = targetGain;
+                    }
+                    if (gain != 1.0) pcm[i] = (int32_t)((double)pcm[i] * gain);
+                }
+                int curQ = (int)(gain * 256.0 + 0.5);
+                if (curQ < 0) curQ = 0; else if (curQ > 256) curQ = 256;
+                atomic_store(&e->gainCurQ16, curQ);
+            } else if (gain == 0.0) {
+                memset(pcm, 0, (size_t)gotSamples * sizeof(int32_t));
+            } else if (gain != 1.0) {
+                for (int i = 0; i < gotSamples; i++) {
+                    pcm[i] = (int32_t)((double)pcm[i] * gain);
+                }
+            }
+        } else if (flushFadeRemaining == 0) {
+            /* El ring nuevo entra desde silencio con fade-in (~8 ms). */
+            gain = 0.0;
+            atomic_store(&e->gainCurQ16, 0);
+        }
+        if (lastFrame && gotFrames > 0) {
+            int lastBase = (gotFrames - 1) * e->channels;
+            for (int c = 0; c < e->channels; c++) lastFrame[c] = pcm[lastBase + c];
+        }
         toff_pack_frames(pcm, gotFrames, e->channels, e->fmt, u.buffer, u.buffer_length);
         /* Reparte gotFrames frames entre numPackets paquetes con cadencia
          * EXACTA por paquete (acumulador fraccional persistente sobre
@@ -569,6 +668,7 @@ static void *iso_thread(void *arg) {
         atomic_store(&e->running, 0);
         atomic_store(&e->stopRequested, 1);
         atomic_store(&e->initDone, 1);
+        free(lastFrame);
         free(pcm);
         return nullptr;
     }
@@ -662,6 +762,7 @@ static void *iso_thread(void *arg) {
     atomic_store(&e->urbActive, 0);
     atomic_store(&e->running, 0);
     atomic_store(&e->stopRequested, 1);
+    free(lastFrame);
     free(pcm);
     LOGI("iso_thread sale: underruns=%ld framesSent=%ld urbErrors=%ld",
          (long)atomic_load(&e->underruns), (long)atomic_load(&e->framesSent),
@@ -799,6 +900,13 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
     }
     atomic_init(&e->ringRead, 0);
     atomic_init(&e->ringWrite, 0);
+    /* Arranca en ganancia 0: nativeSetVolume() la sube a 1 tras aplicar el
+     * volumen y hacer unmute al FU (fade-in ~8 ms sin click). */
+    atomic_init(&e->gainTargetQ16, 0);
+    atomic_init(&e->gainCurQ16, 0);
+    atomic_init(&e->flushSeq, 0);
+    atomic_init(&e->flushApplied, 0);
+    atomic_init(&e->minSeekGen, 0);
     atomic_init(&e->running, 1);
     atomic_init(&e->stopRequested, 0);
     atomic_init(&e->initDone, 0);
@@ -888,13 +996,29 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
 
 JNIEXPORT jint JNICALL
 Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeWrite(
-    JNIEnv *env, jobject thiz, jlong handle, jbyteArray pcm, jint offset, jint length) {
+    JNIEnv *env, jobject thiz, jlong handle, jbyteArray pcm, jint offset, jint length,
+    jlong seekGen) {
     (void)thiz;
     Engine *e = (Engine *)(intptr_t)handle;
     /* Válido también para dispositivos async (attr=0x05, fb=1): el hilo iso
      * drena el ring con la cadencia nominal independientemente del feedback. */
     if (!e || !atomic_load(&e->running)) return -1;
     if (offset < 0 || length <= 0 || (length & 3) != 0) return -1;
+    /* Un chunk de una posición anterior al último seek se descarta antes de
+     * tocar el ring (evita colar audio viejo si el flush ya terminó). */
+    if (seekGen >= 0 && (long)seekGen < atomic_load(&e->minSeekGen)) return -3;
+    /* Captura la generación de flush al entrar: si llega un flush nuevo
+     * mientras esperábamos, este write es viejo y debe abortar (-3) en vez
+     * de publicar sus muestras con la generación nueva. */
+    unsigned gen = atomic_load_explicit(&e->flushSeq, memory_order_acquire);
+    int waited = 0;
+    while (atomic_load_explicit(&e->flushApplied, memory_order_acquire) != gen) {
+        if (atomic_load_explicit(&e->flushSeq, memory_order_acquire) != gen) return -3;
+        if (!atomic_load(&e->running)) return -1;
+        if (++waited > 250) return -1;
+        usleep(1000);
+    }
+    if (seekGen >= 0 && (long)seekGen < atomic_load(&e->minSeekGen)) return -3;
     int samples = length / 4; /* int32 LE */
     jbyte *src = env->GetByteArrayElements(pcm, NULL);
     if (!src) return -1;
@@ -902,8 +1026,14 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeWrite(
     if (!tmp) { env->ReleaseByteArrayElements(pcm, src, JNI_ABORT); return -12; }
     memcpy(tmp, src + offset, (size_t)samples * sizeof(int32_t));
     env->ReleaseByteArrayElements(pcm, src, JNI_ABORT);
-    int pushed = ring_push(e, tmp, samples);
+    if (!atomic_load(&e->running)) { free(tmp); return -1; }
+    if (seekGen >= 0 && (long)seekGen < atomic_load(&e->minSeekGen)) {
+        free(tmp);
+        return -3;
+    }
+    int pushed = ring_push(e, tmp, samples, gen);
     free(tmp);
+    if (pushed < 0) return pushed; /* -3 = abortado por flush */
     return pushed * 4;
 }
 
@@ -973,16 +1103,66 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeSetVolume(JNIEnv *env, jobje
     if (!(pct >= 0.0f)) pct = 0.0f; /* también atrapa NaN */
     if (pct > 100.0f) pct = 100.0f;
     int p = (int)(pct + 0.5f);
-    return fu_set_volume(e, p) == 0 ? JNI_TRUE : JNI_FALSE;
+    int ok = fu_set_volume(e, p) == 0;
+    /* Tras el volumen/unmute, sube la ganancia de software de 0 a 1 (~8 ms):
+     * el primer audio tras abrir/reconfigurar entra con fade-in, sin click. */
+    if (atomic_load(&e->running)) atomic_store(&e->gainTargetQ16, 256);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
+JNIEXPORT void JNICALL
+Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeFlush(
+    JNIEnv *env, jobject, jlong handle, jlong seekGen) {
+    (void)env;
+    Engine *e = (Engine *)(intptr_t)handle;
+    if (!e) return;
+    if (seekGen >= 0) {
+        long sg = (long)seekGen;
+        long cur = atomic_load(&e->minSeekGen);
+        if (sg > cur) atomic_store(&e->minSeekGen, sg);
+    }
+    /* Marca flush atómico: el hilo iso descarta el ring y aplica un mini
+     * fade-out (~6 ms); ring_push/nativeWrite en vuelo lo detectan y abortan
+     * en <=1 ms en vez de esperar hasta 300 ms. */
+    atomic_fetch_add(&e->flushSeq, 1);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeGetAltSetting(JNIEnv *env, jobject, jlong handle) {
+    (void)env;
+    Engine *e = (Engine *)(intptr_t)handle;
+    return e ? (jint)e->altSetting : -1;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativePickAlt(
+    JNIEnv *env, jobject, jbyteArray descBlob, jint sampleRate, jint channels, jint bitDepthSrc) {
+    if (!descBlob || sampleRate <= 0 || channels <= 0) return -1;
+    jsize blen = env->GetArrayLength(descBlob);
+    jbyte *b = env->GetByteArrayElements(descBlob, NULL);
+    if (!b) return -1;
+    ToffUsbAudioInfo info;
+    memset(&info, 0, sizeof(info));
+    toff_parse_uac((const uint8_t *)b, (int)blen, &info);
+    env->ReleaseByteArrayElements(descBlob, b, JNI_ABORT);
+    if (!info.valid) return -1;
+    ToffUsbAltSetting alt;
+    memset(&alt, 0, sizeof(alt));
+    int altIdx = toff_pick_alt(&info, sampleRate, channels, bitDepthSrc, &alt);
+    if (altIdx < 0 || alt.epOutMaxPacket <= 0) return -1;
+    return (jint)alt.altSetting;
+}
+
 JNIEXPORT void JNICALL
 Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStop(JNIEnv *env, jobject, jlong handle) {
     (void)env;
     Engine *e = (Engine *)(intptr_t)handle;
     if (!e) return;
-    /* Antes de descartar URBs y cerrar el fd: mutea el FU y deja la interfaz
-     * en alt 0 (idle), best-effort, para que el endpoint isócrono no genere
-     * click al cortar el stream. */
+    /* Fade-out de software (~8 ms) antes de mutear/cortar en seco: evita el
+     * click al cerrar o cambiar de formato. Luego mute FU + alt 0 idle. */
+    atomic_store(&e->gainTargetQ16, 0);
+    for (int i = 0; i < 16 && atomic_load(&e->gainCurQ16) > 0; i++) {
+        usleep(1000);
+    }
     fu_set_mute(e, true);
     set_alt_idle(e);
     usleep(3000);

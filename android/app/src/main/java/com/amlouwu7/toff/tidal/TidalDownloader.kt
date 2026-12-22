@@ -14,7 +14,42 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.ceil
+
+/**
+ * Guard global de descargas TIDAL: impide dos lotes/descargas exclusivas en
+ * paralelo y reserva atómicamente claves (trackId + nombre de archivo) para
+ * que la misma pista nunca se descargue dos veces, aunque se recree la UI.
+ */
+internal object TidalDownloadGuard {
+    private val exclusiveBusy = AtomicBoolean(false)
+    private val lock = Any()
+    private val activeKeys = HashSet<String>()
+
+    fun beginExclusive(): Boolean = exclusiveBusy.compareAndSet(false, true)
+
+    fun endExclusive() {
+        exclusiveBusy.set(false)
+    }
+
+    fun keysFor(trackId: Long, fileName: String): List<String> = listOf(
+        "id:$trackId",
+        "name:${MediaStoreAudioWriter.normalizeName(fileName)}"
+    )
+
+    fun tryReserve(keys: Collection<String>): Boolean = synchronized(lock) {
+        if (keys.any { it in activeKeys }) return@synchronized false
+        activeKeys.addAll(keys)
+        true
+    }
+
+    fun release(keys: Collection<String>) {
+        synchronized(lock) {
+            activeKeys.removeAll(keys.toSet())
+        }
+    }
+}
 
 /**
  * Descarga TIDAL en Kotlin nativo — REGLA DURA: SOLO .flac reales.
@@ -59,7 +94,8 @@ class TidalDownloader(
         val requestedQuality: String,
         val realQuality: String,
         val degraded: Boolean,
-        val message: String
+        val message: String,
+        val skipped: Boolean = false
     )
 
     /** Resultado de producir un FLAC: archivo temporal validado o motivo exacto. */
@@ -85,55 +121,77 @@ class TidalDownloader(
         safTreeUri: Uri?,
         onProgress: (Progress) -> Unit
     ): Result {
-        val session = auth.validSession()
-            ?: return Result(
-                false, null, null, requestedQuality, "—", false,
-                "Sesión TIDAL no válida: " +
-                    (auth.lastSessionError ?: "inicia sesión PKCE o importa auth.json")
+        val expectedName = MediaStoreAudioWriter.cleanFileName(track.artist, track.title, "flac")
+        // Si ya existe en disco/MediaStore/SAF (comparación normalizada) se
+        // omite antes de pedir playbackInfo o descargar bytes.
+        if (MediaStoreAudioWriter.existsAudio(context, expectedName, safTreeUri)) {
+            return Result(
+                false, null, expectedName, requestedQuality, "—", false,
+                "omitida: ya existe $expectedName", skipped = true
             )
-
-        // 1) Track original con la cascada FLAC-only.
-        val orig = attemptFlac(
-            session, track.trackId, track.artist, track.title, track.album,
-            requestedQuality, safTreeUri, onProgress
-        )
-        if (orig.success) return orig
-
-        // 2) Búsqueda automática de alternativa .flac en máxima calidad.
-        val candidates = try {
-            val raw = api.searchFlacCandidates(
-                session, "${track.title} ${track.artist}", 15
-            )
-            TidalParsers.rankFlacAlternatives(
-                track.trackId, track.title, track.artist, track.durationSec, raw
-            )
-        } catch (t: Throwable) {
-            Log.w(TAG, "búsqueda de alternativas falló", t)
-            emptyList()
         }
-        val top = candidates.take(MAX_ALTERNATIVES)
-        var tried = 0
-        for (c in top) {
-            tried++
-            onProgress(Progress("alt $tried/${top.size}", 0))
-            val r = attemptFlac(
-                session, c.trackId, c.artist, c.title, "",
+        val guardKeys = TidalDownloadGuard.keysFor(track.trackId, expectedName)
+        if (!TidalDownloadGuard.tryReserve(guardKeys)) {
+            return Result(
+                false, null, expectedName, requestedQuality, "—", false,
+                "omitida: descarga ya en curso para $expectedName", skipped = true
+            )
+        }
+        try {
+            val session = auth.validSession()
+                ?: return Result(
+                    false, null, null, requestedQuality, "—", false,
+                    "Sesión TIDAL no válida: " +
+                        (auth.lastSessionError ?: "inicia sesión PKCE o importa auth.json")
+                )
+
+            // 1) Track original con la cascada FLAC-only.
+            val orig = attemptFlac(
+                session, track.trackId, track.artist, track.title, track.album,
                 requestedQuality, safTreeUri, onProgress
             )
-            if (r.success) {
-                val usedQ = r.realQuality.substringBefore(" • ")
-                val delta = if (r.degraded) " (Δ $requestedQuality→$usedQ)" else ""
-                return r.copy(
-                    message = "✓ alt FLAC (#${c.trackId}): ${r.realQuality}$delta"
-                )
-            }
-        }
+            if (orig.success) return orig
+            if (orig.skipped) return orig
 
-        // 3) Ninguna alternativa dio .flac → omitir sin escribir nada.
-        return Result(
-            false, null, null, requestedQuality, "—", false,
-            "omitida (sin .flac tras $tried alts · orig: ${orig.message})"
-        )
+            // 2) Búsqueda automática de alternativa .flac en máxima calidad.
+            val candidates = try {
+                val raw = api.searchFlacCandidates(
+                    session, "${track.title} ${track.artist}", 15
+                )
+                TidalParsers.rankFlacAlternatives(
+                    track.trackId, track.title, track.artist, track.durationSec, raw
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "búsqueda de alternativas falló", t)
+                emptyList()
+            }
+            val top = candidates.take(MAX_ALTERNATIVES)
+            var tried = 0
+            for (c in top) {
+                tried++
+                onProgress(Progress("alt $tried/${top.size}", 0))
+                val r = attemptFlac(
+                    session, c.trackId, c.artist, c.title, "",
+                    requestedQuality, safTreeUri, onProgress
+                )
+                if (r.success) {
+                    val usedQ = r.realQuality.substringBefore(" • ")
+                    val delta = if (r.degraded) " (Δ $requestedQuality→$usedQ)" else ""
+                    return r.copy(
+                        message = "✓ alt FLAC (#${c.trackId}): ${r.realQuality}$delta"
+                    )
+                }
+                if (r.skipped) return r
+            }
+
+            // 3) Ninguna alternativa dio .flac → omitir sin escribir nada.
+            return Result(
+                false, null, null, requestedQuality, "—", false,
+                "omitida (sin .flac tras $tried alts · orig: ${orig.message})"
+            )
+        } finally {
+            TidalDownloadGuard.release(guardKeys)
+        }
     }
 
     /**
@@ -150,6 +208,13 @@ class TidalDownloader(
         safTreeUri: Uri?,
         onProgress: (Progress) -> Unit
     ): Result {
+        val fileName = MediaStoreAudioWriter.cleanFileName(artist, title, "flac")
+        if (MediaStoreAudioWriter.existsAudio(context, fileName, safTreeUri)) {
+            return Result(
+                false, null, fileName, requestedQuality, "—", false,
+                "omitida: ya existe $fileName", skipped = true
+            )
+        }
         val cascade = TidalParsers.flacCascadeFor(requestedQuality)
         val firstQ = cascade.first()
         val diags = ArrayList<String>()
@@ -172,7 +237,6 @@ class TidalDownloader(
             }
             val outcome = tryProduceFlac(session, info, tags, onProgress)
             if (outcome.file != null) {
-                val fileName = MediaStoreAudioWriter.cleanFileName(artist, title, "flac")
                 val save = saveFlacToDest(outcome.file, fileName, safTreeUri)
                 outcome.file.delete()
                 if (!save.success) {

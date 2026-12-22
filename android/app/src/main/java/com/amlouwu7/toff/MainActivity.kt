@@ -58,12 +58,14 @@ import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.audio.UsbDirectBackend
 import com.amlouwu7.toff.engine.PlaybackEngine
 import com.amlouwu7.toff.library.LibraryRepository
+import com.amlouwu7.toff.library.MediaStoreAudioWriter
 import com.amlouwu7.toff.library.Track
 import com.amlouwu7.toff.media.CoverArtManager
 import com.amlouwu7.toff.media.LyricsManager
 import com.amlouwu7.toff.tidal.AuthOutcome
 import com.amlouwu7.toff.tidal.TidalApiClient
 import com.amlouwu7.toff.tidal.TidalAuthManager
+import com.amlouwu7.toff.tidal.TidalDownloadGuard
 import com.amlouwu7.toff.tidal.TidalDownloader
 import com.amlouwu7.toff.tidal.TidalParsers
 
@@ -162,7 +164,6 @@ class MainActivity : AppCompatActivity() {
     private var tidalApi: TidalApiClient? = null
     private var tidalDownloader: TidalDownloader? = null
     private var pendingTidalLogin: TidalAuthManager.PendingLogin? = null
-    private var downloadingTidal = false
     private val tidalQualityValues = listOf(
         TidalDownloader.Q_HIRESS, TidalDownloader.Q_LOSSLESS, TidalDownloader.Q_LOW
     )
@@ -1062,7 +1063,17 @@ class MainActivity : AppCompatActivity() {
             }
             if (lyr.mode == LyricsManager.Mode.SYNCED) {
                 tv.setOnClickListener {
-                    service?.playbackEngine()?.seekTo(line.timeMs)
+                    val pos = line.timeMs.coerceAtLeast(0L)
+                    val eng = service?.playbackEngine()
+                    eng?.seekTo(pos)
+                    // Actualización optimista: la letra y el seekbar responden
+                    // al instante sin esperar al siguiente onPosition (500 ms).
+                    val dur = eng?.durationMs ?: 0L
+                    if (dur > 0L) {
+                        seekBar.progress = (pos.coerceIn(0L, dur) * 1000L / dur).toInt()
+                    }
+                    tvTimePos.text = fmtTime(pos)
+                    updateLyricsPosition(pos, forceScroll = true)
                 }
             }
             lyricsContainer.addView(tv)
@@ -1548,100 +1559,122 @@ class MainActivity : AppCompatActivity() {
         results: List<TidalApiClient.SearchResult>,
         quality: String
     ) {
-        if (downloadingTidal) {
+        if (!TidalDownloadGuard.beginExclusive()) {
             Toast.makeText(this, "Ya hay una descarga en curso", Toast.LENGTH_SHORT).show()
             return
         }
-        downloadingTidal = true
-        val safTree = prefs.getString("saf_tree_uri", null)?.let { Uri.parse(it) }
-        val batch = results.toList()
-        val tracksSnapshot = tracks.toList()
-        Thread {
-            var ok = 0
-            var skipped = 0
-            var failed = 0
-            val logLines = ArrayList<String>(MAX_BATCH_LOG_LINES + 1)
-            fun addLog(line: String) {
-                logLines.add(line)
-                while (logLines.size > MAX_BATCH_LOG_LINES) logLines.removeAt(0)
-            }
-            fun renderLog(active: String? = null): String = buildString {
-                append("Lote ($quality): ${batch.size} pistas\n")
-                for (line in logLines) append(line).append('\n')
-                if (!active.isNullOrBlank()) append(active)
-            }
-            var lastProgressKey = ""
-            var lastProgressAt = 0L
-            var lastPostedText = ""
-            fun postProgress(active: String) {
-                val text = renderLog(active)
-                if (text == lastPostedText) return
-                lastPostedText = text
-                runOnUiThread { tvTidalProgress?.text = text }
-            }
-            try {
-                for ((idx, r) in batch.withIndex()) {
-                    val tag = "[${idx + 1}/${batch.size}]"
-                    val exists = tracksSnapshot.any { t ->
-                        t.title.equals(r.title, ignoreCase = true) &&
-                            t.artist.equals(r.artist, ignoreCase = true)
+        try {
+            val safTree = prefs.getString("saf_tree_uri", null)?.let { Uri.parse(it) }
+            val batch = results.toList()
+            val tracksSnapshot = tracks.toList()
+            Thread {
+                var ok = 0
+                var skipped = 0
+                var failed = 0
+                val logLines = ArrayList<String>(MAX_BATCH_LOG_LINES + 1)
+                fun addLog(line: String) {
+                    logLines.add(line)
+                    while (logLines.size > MAX_BATCH_LOG_LINES) logLines.removeAt(0)
+                }
+                fun renderLog(active: String? = null): String = buildString {
+                    append("Lote ($quality): ${batch.size} pistas\n")
+                    for (line in logLines) append(line).append('\n')
+                    if (!active.isNullOrBlank()) append(active)
+                }
+                var lastProgressKey = ""
+                var lastProgressAt = 0L
+                var lastPostedText = ""
+                fun postProgress(active: String) {
+                    val text = renderLog(active)
+                    if (text == lastPostedText) return
+                    lastPostedText = text
+                    runOnUiThread { tvTidalProgress?.text = text }
+                }
+                try {
+                    val libraryKeys = tracksSnapshot.mapTo(HashSet()) { t ->
+                        MediaStoreAudioWriter.normalizeName(t.title) + "\u0000" +
+                            MediaStoreAudioWriter.normalizeName(t.artist)
                     }
-                    if (exists) {
-                        skipped++
-                        addLog("$tag ↷ ya existe: ${r.title}")
-                        postProgress("")
-                        continue
-                    }
-                    postProgress("$tag ⬇ ${r.title}…")
-                    val res = tidalDownloaderMgr().download(r, quality, safTree) progress@{ p ->
-                        val txt = if (p.percent >= 0) {
-                            "${p.phase} ${p.percent}% (${p.bytesDone / 1048576}/${p.bytesTotal / 1048576} MB)"
+                    val seenIds = HashSet<Long>()
+                    val seenNames = HashSet<String>()
+                    for ((idx, r) in batch.withIndex()) {
+                        val tag = "[${idx + 1}/${batch.size}]"
+                        val expectedName = MediaStoreAudioWriter.cleanFileName(
+                            r.artist, r.title, "flac"
+                        )
+                        val dupId = !seenIds.add(r.trackId)
+                        val dupName = !seenNames.add(
+                            MediaStoreAudioWriter.normalizeName(expectedName)
+                        )
+                        val libraryKey =
+                            MediaStoreAudioWriter.normalizeName(r.title) + "\u0000" +
+                                MediaStoreAudioWriter.normalizeName(r.artist)
+                        val exists = libraryKey in libraryKeys ||
+                            dupId || dupName ||
+                            MediaStoreAudioWriter.existsAudio(this, expectedName, safTree)
+                        if (exists) {
+                            skipped++
+                            addLog("$tag ↷ ya existe/duplicada: ${r.title}")
+                            postProgress("")
+                            continue
+                        }
+                        postProgress("$tag ⬇ ${r.title}…")
+                        val res = tidalDownloaderMgr().download(r, quality, safTree) progress@{ p ->
+                            val txt = if (p.percent >= 0) {
+                                "${p.phase} ${p.percent}% (${p.bytesDone / 1048576}/${p.bytesTotal / 1048576} MB)"
+                            } else {
+                                "${p.phase} ${p.bytesDone / 1048576} MB"
+                            }
+                            val key = "${p.phase}|${p.percent}"
+                            val now = SystemClock.elapsedRealtime()
+                            if (key == lastProgressKey && now - lastProgressAt < 400L) {
+                                return@progress
+                            }
+                            if (now - lastProgressAt < 120L && p.percent != 100) {
+                                return@progress
+                            }
+                            lastProgressKey = key
+                            lastProgressAt = now
+                            postProgress("$tag $txt")
+                        }
+                        if (res.success) {
+                            ok++
+                            addLog("$tag ✓ ${res.fileName ?: r.title} (${res.realQuality})")
+                        } else if (res.skipped) {
+                            skipped++
+                            addLog("$tag ↷ ${r.title}: ${res.message}")
                         } else {
-                            "${p.phase} ${p.bytesDone / 1048576} MB"
+                            failed++
+                            addLog("$tag ✗ ${r.title}: ${res.message}")
                         }
-                        val key = "${p.phase}|${p.percent}"
-                        val now = SystemClock.elapsedRealtime()
-                        if (key == lastProgressKey && now - lastProgressAt < 400L) {
-                            return@progress
+                        postProgress("")
+                    }
+                    addLog("Fin lote: $ok descargadas · $skipped omitidas (existentes) · $failed fallidas")
+                    val finalText = renderLog()
+                    runOnUiThread {
+                        tvTidalProgress?.text = finalText
+                        if (ok > 0) {
+                            Toast.makeText(this, "Lote completo: $ok descargadas", Toast.LENGTH_LONG).show()
+                            refreshLibraryAfterDownload()
                         }
-                        if (now - lastProgressAt < 120L && p.percent != 100) {
-                            return@progress
-                        }
-                        lastProgressKey = key
-                        lastProgressAt = now
-                        postProgress("$tag $txt")
                     }
-                    if (res.success) {
-                        ok++
-                        addLog("$tag ✓ ${res.fileName ?: r.title} (${res.realQuality})")
-                    } else {
-                        failed++
-                        addLog("$tag ✗ ${r.title}: ${res.message}")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "downloadTidalBatch falló", t)
+                    val msg = "Lote interrumpido: ${t.javaClass.simpleName}: ${t.message ?: "sin detalle"}"
+                    addLog(msg)
+                    val finalText = renderLog()
+                    runOnUiThread {
+                        tvTidalProgress?.text = finalText
+                        Toast.makeText(this, msg.take(160), Toast.LENGTH_LONG).show()
                     }
-                    postProgress("")
+                } finally {
+                    TidalDownloadGuard.endExclusive()
                 }
-                addLog("Fin lote: $ok descargadas · $skipped omitidas (existentes) · $failed fallidas")
-                val finalText = renderLog()
-                runOnUiThread {
-                    tvTidalProgress?.text = finalText
-                    if (ok > 0) {
-                        Toast.makeText(this, "Lote completo: $ok descargadas", Toast.LENGTH_LONG).show()
-                        refreshLibraryAfterDownload()
-                    }
-                }
-            } catch (t: Throwable) {
-                Log.e(TAG, "downloadTidalBatch falló", t)
-                val msg = "Lote interrumpido: ${t.javaClass.simpleName}: ${t.message ?: "sin detalle"}"
-                addLog(msg)
-                val finalText = renderLog()
-                runOnUiThread {
-                    tvTidalProgress?.text = finalText
-                    Toast.makeText(this, msg.take(160), Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                runOnUiThread { downloadingTidal = false }
-            }
-        }.start()
+            }.start()
+        } catch (t: Throwable) {
+            TidalDownloadGuard.endExclusive()
+            throw t
+        }
     }
 
     private fun buildTidalResultRow(r: TidalApiClient.SearchResult): LinearLayout {
@@ -1676,33 +1709,63 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun downloadTidalTrack(r: TidalApiClient.SearchResult, quality: String) {
-        if (downloadingTidal) {
+        if (!TidalDownloadGuard.beginExclusive()) {
             Toast.makeText(this, "Ya hay una descarga en curso", Toast.LENGTH_SHORT).show()
             return
         }
-        downloadingTidal = true
-        tvTidalProgress?.text = "Iniciando descarga ($quality)…"
-        val safTree = prefs.getString("saf_tree_uri", null)?.let { Uri.parse(it) }
-        Thread {
-            val res = tidalDownloaderMgr().download(r, quality, safTree) { p ->
-                val txt = if (p.percent >= 0) {
-                    "${p.phase} ${p.percent}% (${p.bytesDone / 1048576} MB / ${p.bytesTotal / 1048576} MB)"
-                } else {
-                    "${p.phase} ${p.bytesDone / 1048576} MB"
+        try {
+            tvTidalProgress?.text = "Iniciando descarga ($quality)…"
+            val safTree = prefs.getString("saf_tree_uri", null)?.let { Uri.parse(it) }
+            Thread {
+                try {
+                    val expectedName = MediaStoreAudioWriter.cleanFileName(
+                        r.artist, r.title, "flac"
+                    )
+                    if (MediaStoreAudioWriter.existsAudio(this, expectedName, safTree)) {
+                        runOnUiThread {
+                            tvTidalProgress?.text = "Omitida: ya existe $expectedName"
+                            Toast.makeText(
+                                this, "Ya existe: $expectedName", Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        return@Thread
+                    }
+                    val res = tidalDownloaderMgr().download(r, quality, safTree) { p ->
+                        val txt = if (p.percent >= 0) {
+                            "${p.phase} ${p.percent}% (${p.bytesDone / 1048576} MB / ${p.bytesTotal / 1048576} MB)"
+                        } else {
+                            "${p.phase} ${p.bytesDone / 1048576} MB"
+                        }
+                        runOnUiThread { tvTidalProgress?.text = txt }
+                    }
+                    runOnUiThread {
+                        tvTidalProgress?.text = res.message
+                        if (res.success) {
+                            Toast.makeText(
+                                this, "Descarga completa: ${res.fileName}", Toast.LENGTH_LONG
+                            ).show()
+                            refreshLibraryAfterDownload()
+                        } else if (res.skipped) {
+                            Toast.makeText(
+                                this, res.message.take(140), Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "downloadTidalTrack falló", t)
+                    runOnUiThread {
+                        val msg = "Descarga falló: ${t.javaClass.simpleName}: ${t.message ?: "sin detalle"}"
+                        tvTidalProgress?.text = msg
+                        Toast.makeText(this, msg.take(160), Toast.LENGTH_LONG).show()
+                    }
+                } finally {
+                    TidalDownloadGuard.endExclusive()
                 }
-                runOnUiThread { tvTidalProgress?.text = txt }
-            }
-            runOnUiThread {
-                downloadingTidal = false
-                tvTidalProgress?.text = res.message
-                if (res.success) {
-                    Toast.makeText(
-                        this, "Descarga completa: ${res.fileName}", Toast.LENGTH_LONG
-                    ).show()
-                    refreshLibraryAfterDownload()
-                }
-            }
-        }.start()
+            }.start()
+        } catch (t: Throwable) {
+            TidalDownloadGuard.endExclusive()
+            throw t
+        }
     }
 
     private fun refreshLibraryAfterDownload() {

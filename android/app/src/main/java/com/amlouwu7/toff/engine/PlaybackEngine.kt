@@ -133,13 +133,25 @@ class PlaybackEngine(private val context: Context) {
     @Volatile private var epoch: Int = 0
     @Volatile private var stopRequested: Boolean = false
     @Volatile private var seekRequestMs: Long = -1L
+    @Volatile private var seekGeneration: Long = 0L
+    @Volatile private var backendFlushPending: Boolean = false
     @Volatile private var positionOverrideMs: Long = -1L
+    @Volatile private var positionOverrideGen: Long = -1L
+    private val seekLock = Any()
 
     // --- Cola PCM acotada (productor=decoder → consumidor=writer) ---
 
-    private class Chunk(val epoch: Int, val data: ByteArray, val size: Int)
+    private class Chunk(
+        val epoch: Int,
+        val data: ByteArray,
+        val size: Int,
+        val seekGen: Long
+    )
 
     private val pcmQueue = ArrayBlockingQueue<Chunk>(QUEUE_CAPACITY)
+    // Centinela para despertar al writer de su poll(100 ms) en un seek (así
+    // aplica el flush pendiente de AudioTrack/Android14 de inmediato).
+    private val seekWakeChunk = Chunk(-1, ByteArray(0), 0, -1L)
 
     @Volatile private var eosPending: Boolean = false
     @Volatile private var decodeErrorMessage: String? = null
@@ -269,8 +281,16 @@ class PlaybackEngine(private val context: Context) {
         epoch++
         targetIndex = index
         currentIndex = index
-        seekRequestMs = -1L
-        positionOverrideMs = -1L
+        // Invalidar cualquier seek en vuelo de la pista anterior: aunque el
+        // decoder termine seekToMs(), ya no publicará posición ni tocará la
+        // cola de la pista nueva.
+        synchronized(seekLock) {
+            seekGeneration++
+            seekRequestMs = -1L
+            positionOverrideMs = -1L
+            positionOverrideGen = -1L
+        }
+        backendFlushPending = false
         state = State.PLAYING
         ensureThreads()
         notifyStateChanged()
@@ -411,7 +431,38 @@ class PlaybackEngine(private val context: Context) {
     }
 
     fun seekTo(ms: Long) {
-        seekRequestMs = ms.coerceAtLeast(0L)
+        val target = ms.coerceAtLeast(0L)
+        val be = activeBackend
+        // Generación nueva + petición atómica (no se pierde si el decoder
+        // estaba tomando un seek anterior): invalida chunks viejos incluso si
+        // llegan tarde a la cola y permite abortar una escritura en vuelo.
+        // Para USB el flush nativo se marca DENTRO del lock antes de publicar
+        // la nueva generación: ningún chunk de la posición nueva puede colarse
+        // antes del flush ni ser descartado por él.
+        synchronized(seekLock) {
+            val next = seekGeneration + 1
+            if (be is UsbDirectBackend) {
+                // nativeFlush solo marca flags atómicos: no bloquea.
+                try {
+                    be.flushForSeek(next)
+                } catch (_: Throwable) {
+                }
+            }
+            seekGeneration = next
+            seekRequestMs = target
+            positionMs = target
+        }
+        pcmQueue.clear()
+        if (be is UsbDirectBackend) {
+            backendFlushPending = false
+        } else {
+            // AudioTrack/Android14: el writer (dueño del backend) hará flush
+            // antes de volcar el siguiente chunk.
+            backendFlushPending = true
+        }
+        notifyPosition()
+        // Despierta al writer si estaba esperando cola vacía.
+        pcmQueue.offer(seekWakeChunk)
     }
 
     fun stopPlayback() {
@@ -425,8 +476,13 @@ class PlaybackEngine(private val context: Context) {
         activeBackend = null
         positionMs = 0L
         durationMs = 0L
-        seekRequestMs = -1L
-        positionOverrideMs = -1L
+        synchronized(seekLock) {
+            seekGeneration++
+            seekRequestMs = -1L
+            positionOverrideMs = -1L
+            positionOverrideGen = -1L
+        }
+        backendFlushPending = false
         notifyStateChanged()
         // ToffWriter cierra la sesión y vacía la cola en su próximo ciclo.
     }
@@ -480,26 +536,49 @@ class PlaybackEngine(private val context: Context) {
                     current!!.track !== trackAt(desired)
 
                 if (needNew) {
-                    // Cierra la sesión anterior (backend es de este hilo; el
-                    // decoder lo libera ToffDecoder al ver el cambio de sesión).
-                    if (current != null) {
-                        closeBackendQuietly(current!!.backend)
-                        current = null
-                        session = null
-                        pcmQueue.clear()
+                    val old = current
+                    val newTrack = if (state != State.STOPPED && state != State.IDLE &&
+                        desired >= 0
+                    ) trackAt(desired) else null
+                    var newSession: Session? = null
+                    // Reutiliza el backend USB abierto si el DAC sigue conectado
+                    // y la nueva pista conserva sampleRate/canales/altSetting
+                    // (p. ej. 24-bit -> 16-bit): solo flush suave del ring.
+                    if (old != null && newTrack != null) {
+                        val usb = old.backend as? UsbDirectBackend
+                        if (usb != null && usb.isSessionActive()) {
+                            newSession = createReusedUsbSession(epoch, newTrack, usb)
+                        }
                     }
-                    if (state == State.STOPPED || state == State.IDLE || desired < 0) {
-                        sleepQuiet(50)
-                        continue
-                    }
-                    val track = trackAt(desired)
-                    if (track == null) {
-                        sleepQuiet(50)
-                        continue
-                    }
-                    val newSession = createSession(epoch, track)
                     if (newSession == null) {
-                        handleTrackError("No se pudo abrir: ${track.displayName}")
+                        // Cierra la sesión anterior (backend es de este hilo; el
+                        // decoder lo libera ToffDecoder al ver el cambio de sesión).
+                        if (old != null) {
+                            closeBackendQuietly(old.backend)
+                            current = null
+                            session = null
+                            pcmQueue.clear()
+                        }
+                        backendFlushPending = false
+                        if (state == State.STOPPED || state == State.IDLE || desired < 0) {
+                            sleepQuiet(50)
+                            continue
+                        }
+                        val track = trackAt(desired)
+                        if (track == null) {
+                            sleepQuiet(50)
+                            continue
+                        }
+                        newSession = createSession(epoch, track)
+                    } else {
+                        // Sesión USB reutilizada: descarta audio viejo (cola +
+                        // ring ya flusheado por createReusedUsbSession).
+                        pcmQueue.clear()
+                        backendFlushPending = false
+                    }
+                    if (newSession == null) {
+                        val name = trackAt(desired)?.displayName ?: "pista"
+                        handleTrackError("No se pudo abrir: $name")
                         sleepQuiet(300)
                         continue
                     }
@@ -545,16 +624,27 @@ class PlaybackEngine(private val context: Context) {
                     pausedNotified = false
                 }
 
-                // Seek aplicado por el decoder → adoptar posición.
-                val override = positionOverrideMs
-                if (override >= 0) {
-                    positionMs = override
-                    positionOverrideMs = -1L
+                // Seek aplicado por el decoder → adoptar posición (solo si
+                // corresponde a la generación vigente; un seek más nuevo manda).
+                synchronized(seekLock) {
+                    val overrideMs = positionOverrideMs
+                    if (overrideMs >= 0L) {
+                        if (positionOverrideGen == seekGeneration) positionMs = overrideMs
+                        positionOverrideMs = -1L
+                        positionOverrideGen = -1L
+                    }
                 }
 
                 val chunk = pcmQueue.poll(100, TimeUnit.MILLISECONDS)
+                if (backendFlushPending) {
+                    backendFlushPending = false
+                    try {
+                        s.backend.flush()
+                    } catch (_: Throwable) {
+                    }
+                }
                 if (chunk != null) {
-                    if (chunk.epoch == s.epoch) {
+                    if (chunk.epoch == s.epoch && chunk.seekGen == seekGeneration) {
                         val bytesPerSec = s.format.bytesPerFrame.toLong() * s.format.framesPerSecond
                         var writeOk = false
                         var writeFailed = false
@@ -569,12 +659,28 @@ class PlaybackEngine(private val context: Context) {
                                 )
                                 break
                             }
-                            val ok = s.backend.write(chunk.data, chunk.size)
+                            if (chunk.seekGen != seekGeneration) {
+                                Log.d(TAG, "chunk descartado (seek más reciente)")
+                                break
+                            }
+                            val ok = if (s.backend is UsbDirectBackend) {
+                                s.backend.writeForSeekGeneration(
+                                    chunk.data, chunk.size, chunk.seekGen
+                                )
+                            } else {
+                                s.backend.write(chunk.data, chunk.size)
+                            }
                             if (ok) {
                                 writeOk = true
                                 if (timeoutRetries > 0) {
                                     Log.d(TAG, "write DAC recuperado tras $timeoutRetries timeout(s)")
                                 }
+                                break
+                            }
+                            // Un seek pudo abortar el write con flush nativo:
+                            // es un chunk viejo, no un error del DAC.
+                            if (chunk.seekGen != seekGeneration) {
+                                Log.d(TAG, "write abortado por seek; chunk descartado")
                                 break
                             }
                             val usbErr = (s.backend as? UsbDirectBackend)
@@ -627,11 +733,15 @@ class PlaybackEngine(private val context: Context) {
                         }
                         if (writeFailed) continue
                         if (writeOk && bytesPerSec > 0) {
-                            positionMs += chunk.size.toLong() * 1000L / bytesPerSec
+                            synchronized(seekLock) {
+                                if (chunk.seekGen == seekGeneration) {
+                                    positionMs += chunk.size.toLong() * 1000L / bytesPerSec
+                                }
+                            }
                         }
                     }
-                    // chunk.epoch != s.epoch → obsoleto, se descarta.
-                } else if (eosPending) {
+                    // chunk.epoch/seekGen obsoleto → se descarta.
+                } else if (eosPending && seekRequestMs < 0L) {
                     onTrackFinished()
                 }
                 // Cola vacía sin EOS: el decoder va por detrás; el buffer de
@@ -694,13 +804,29 @@ class PlaybackEngine(private val context: Context) {
                 }
 
                 // Seek: lo aplica el dueño del decoder.
-                val seek = seekRequestMs
-                if (seek >= 0) {
-                    seekRequestMs = -1L
+                val req = takeSeekRequest()
+                if (req != null) {
+                    val seek = req.first
+                    val genAtSeek = req.second
                     if (s.decoder.seekToMs(seek)) {
-                        pcmQueue.clear()
-                        positionOverrideMs = seek
-                        eosPending = false
+                        var notify = false
+                        synchronized(seekLock) {
+                            // Solo publica/limpia si no llegó un seek más nuevo
+                            // (ni un cambio de pista) mientras se ejecutaba.
+                            if (seekGeneration == genAtSeek) {
+                                pcmQueue.clear()
+                                eosPending = false
+                                positionOverrideGen = genAtSeek
+                                positionOverrideMs = seek
+                                positionMs = seek
+                                notify = true
+                            }
+                        }
+                        if (notify) {
+                            // Notifica la nueva posición de inmediato (sin
+                            // esperar al throttle de 500 ms del writer).
+                            notifyPosition()
+                        }
                     }
                     continue
                 }
@@ -710,6 +836,7 @@ class PlaybackEngine(private val context: Context) {
                     continue
                 }
 
+                val genBeforeDecode = seekGeneration
                 val n = try {
                     s.decoder.decodeNext(buf)
                 } catch (_: Throwable) {
@@ -717,14 +844,23 @@ class PlaybackEngine(private val context: Context) {
                 }
                 when {
                     n > 0 -> {
-                        val chunk = Chunk(s.epoch, buf.copyOf(n), n)
+                        val chunk = Chunk(s.epoch, buf.copyOf(n), n, genBeforeDecode)
+                        // Si llegó un seek durante decodeNext(), este PCM es de
+                        // la posición vieja: se descarta (la petición de seek se
+                        // aplica en la siguiente iteración del bucle).
+                        if (chunk.seekGen != seekGeneration || seekRequestMs >= 0L) {
+                            continue
+                        }
                         // Backpressure: si la cola está llena (writer por detrás),
                         // Esperar hueco SIN descartar (descartar causaría glitches).
-                        // Solo se abandona si la sesión muere o se pide stop.
+                        // Solo se abandona si la sesión muere, se pide stop o hay
+                        // un seek más nuevo (pcmQueue.clear() despierta el offer).
                         while (!pcmQueue.offer(chunk, 100, TimeUnit.MILLISECONDS)) {
-                            if (session !== s || s.epoch != epoch || stopRequested) break
+                            if (session !== s || s.epoch != epoch || stopRequested ||
+                                seekRequestMs >= 0L || chunk.seekGen != seekGeneration
+                            ) break
                         }
-                        // Si la sesión murió aquí, el chunk (epoch viejo) se descarta.
+                        // Si la sesión murió o llegó un seek, el chunk viejo se descarta.
                     }
                     n == -1 -> eosPending = true
                     n == -2 -> {
@@ -744,6 +880,50 @@ class PlaybackEngine(private val context: Context) {
     }
 
     // --- Creación / cierre de sesiones ---
+
+    /**
+     * Intenta crear la sesión reutilizando [usb] ya abierto (mismo sampleRate,
+     * canales y alternate setting elegido: p. ej. FLAC 24-bit → 16-bit en un
+     * DAC que comparte alt/subslot). Hace flush del ring en vez de
+     * nativeStop/close/open/nativeStart. Devuelve null si no es reutilizable
+     * (el llamador cerrará y reabrirá de forma normal).
+     */
+    private fun createReusedUsbSession(
+        sessionEpoch: Int,
+        track: Track,
+        usb: UsbDirectBackend
+    ): Session? {
+        if (!FlacNativeDecoder.nativeAvailable) return null
+        val fn = FlacNativeDecoder()
+        var keep = false
+        try {
+            if (fn.prepare(context, track.uri) && fn.awaitFormat()) {
+                val fmt = fn.format
+                if (fmt != null) {
+                    val bitDepth = fn.sourceFormat?.bitsPerSample ?: fmt.bitsPerSample
+                    if (usb.canReuseFor(fmt, bitDepth)) {
+                        usb.sourceBitDepth = bitDepth
+                        // Flush suave del ring (descarta la pista anterior con
+                        // mini fade-out y deja ganancia 0) y reaplica el volumen
+                        // HW actual; nativeSetVolume reactiva el fade-in.
+                        usb.flush()
+                        usb.setVolume(hardwareVolumePercent)
+                        keep = true
+                        return Session(sessionEpoch, track, fn, usb, fmt, fn.sourceFormat)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            if (!keep) {
+                try {
+                    fn.release()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return null
+    }
 
     private fun createSession(sessionEpoch: Int, track: Track): Session? {
         // --- Ruta USB Direct bit-perfect (sólo FLAC vía dr_flac, PCM int32) ---
@@ -813,17 +993,21 @@ class PlaybackEngine(private val context: Context) {
     }
 
     private fun onTrackFinished() {
-        closeBackendQuietly(session?.backend)
-        session = null
         pcmQueue.clear()
         val n = synchronized(tracks) { nextQueueIndexLocked(auto = true) }
         if (n != null && n in 0 until queueSize()) {
+            // Auto-avance: libera el decoder (session=null) pero deja el
+            // backend abierto; si es USB compatible el writer reutilizará la
+            // sesión con solo un flush suave en vez de cerrar/reabrir el DAC.
+            session = null
             targetIndex = n
             currentIndex = n
             epoch++
             // state sigue PLAYING: el writer creará la siguiente sesión
             // (o la misma pista otra vez en LOOP ONE).
         } else {
+            closeBackendQuietly(session?.backend)
+            session = null
             state = State.STOPPED
             notifyStateChanged()
             notifyQueueEnded()
@@ -861,6 +1045,16 @@ class PlaybackEngine(private val context: Context) {
         try {
             dec?.release()
         } catch (_: Throwable) {
+        }
+    }
+
+    private fun takeSeekRequest(): Pair<Long, Long>? = synchronized(seekLock) {
+        val ms = seekRequestMs
+        if (ms < 0L) {
+            null
+        } else {
+            seekRequestMs = -1L
+            ms to seekGeneration
         }
     }
 

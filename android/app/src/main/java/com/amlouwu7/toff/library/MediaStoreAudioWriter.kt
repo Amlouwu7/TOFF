@@ -11,6 +11,7 @@ import android.provider.MediaStore
 import android.util.Log
 import java.io.File
 import java.io.InputStream
+import java.util.Locale
 
 /**
  * Guardado de audio descargado SIN root (Fase 2).
@@ -50,7 +51,12 @@ object MediaStoreAudioWriter {
         safTreeUri: Uri? = null
     ): SaveResult {
         return try {
-            when {
+            if (existsAudio(context, displayName, safTreeUri)) {
+                SaveResult(
+                    false, null, null,
+                    "Ya existe \"$displayName\" — no se duplica"
+                )
+            } else when {
                 safTreeUri != null -> saveToSaf(context, source, displayName, mime, safTreeUri)
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
                     saveToMediaStore(context, source, displayName, mime)
@@ -59,6 +65,89 @@ object MediaStoreAudioWriter {
         } catch (t: Throwable) {
             Log.w(TAG, "saveAudio falló", t)
             SaveResult(false, null, null, "Error al guardar: ${t.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * ¿Ya existe un audio con [displayName] (comparación normalizada: sin
+     * distinguir mayúsculas ni espacios repetidos) en SAF, MediaStore
+     * (Music/TOFF) o el directorio legacy?
+     */
+    fun existsAudio(context: Context, displayName: String, safTreeUri: Uri? = null): Boolean {
+        val target = normalizeName(displayName)
+        if (target.isEmpty()) return false
+        if (safTreeUri != null && existsInSaf(context, displayName, safTreeUri)) {
+            return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            existsInMediaStore(context, displayName)
+        ) {
+            return true
+        }
+        return existsInLegacy(displayName)
+    }
+
+    /** Normaliza nombres para deduplicar (case-insensitive + espacios simples). */
+    fun normalizeName(name: String?): String =
+        (name ?: "").trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+
+    private fun existsInSaf(context: Context, displayName: String, treeUri: Uri): Boolean {
+        val target = normalizeName(displayName)
+        if (target.isEmpty()) return false
+        return try {
+            val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootId)
+            val projection = arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            context.contentResolver.query(
+                childrenUri, projection, null, null, null
+            )?.use { c ->
+                val col = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                if (col < 0) return@use false
+                while (c.moveToNext()) {
+                    if (normalizeName(c.getString(col)) == target) return@use true
+                }
+                false
+            } ?: false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun existsInMediaStore(context: Context, displayName: String): Boolean {
+        val target = normalizeName(displayName)
+        if (target.isEmpty()) return false
+        return try {
+            val projection = arrayOf(MediaStore.Audio.Media.DISPLAY_NAME)
+            val selection = "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
+            val args = arrayOf("$RELATIVE_DIR%")
+            context.contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                args,
+                null
+            )?.use { c ->
+                val col = c.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                if (col < 0) return@use false
+                while (c.moveToNext()) {
+                    if (normalizeName(c.getString(col)) == target) return@use true
+                }
+                false
+            } ?: false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun existsInLegacy(displayName: String): Boolean {
+        val target = normalizeName(displayName)
+        if (target.isEmpty()) return false
+        return try {
+            val dir = File(Environment.getExternalStorageDirectory(), RELATIVE_DIR)
+            if (File(dir, displayName).exists()) return true
+            dir.listFiles()?.any { normalizeName(it.name) == target } == true
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -71,6 +160,9 @@ object MediaStoreAudioWriter {
         mime: String,
         treeUri: Uri
     ): SaveResult {
+        if (existsInSaf(context, displayName, treeUri)) {
+            return SaveResult(false, null, null, "SAF: ya existe \"$displayName\"")
+        }
         val docUri = DocumentsContract.createDocument(
             context.contentResolver, treeUri, mime, displayName
         ) ?: return SaveResult(false, null, null, "SAF: no se pudo crear el documento")
@@ -90,6 +182,9 @@ object MediaStoreAudioWriter {
         displayName: String,
         mime: String
     ): SaveResult {
+        if (existsInMediaStore(context, displayName)) {
+            return SaveResult(false, null, null, "MediaStore: ya existe \"$displayName\"")
+        }
         val values = ContentValues().apply {
             put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Audio.Media.MIME_TYPE, mime)

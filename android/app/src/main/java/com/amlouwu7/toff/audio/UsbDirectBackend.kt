@@ -73,12 +73,20 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     private val handleLock = Any()
     private var descBlob: ByteArray? = null
 
+    // Sesión abierta: se usa para decidir si se puede reutilizar entre pistas
+    // (misma tasa/canales/altSetting sin pasar por nativeStop/alt=0/open).
+    @Volatile private var openedSampleRate: Int = 0
+    @Volatile private var openedChannels: Int = 0
+    @Volatile private var activeAltSetting: Int = -1
+
     // --- JNI (com.amlouwu7.toff.audio.UsbDirectBackend) ---
     private external fun nativeStart(
         fd: Int, descBlob: ByteArray,
         sampleRate: Int, channels: Int, bitDepthSrc: Int
     ): Long
-    private external fun nativeWrite(handle: Long, pcm: ByteArray, offset: Int, length: Int): Int
+    private external fun nativeWrite(
+        handle: Long, pcm: ByteArray, offset: Int, length: Int, seekGen: Long
+    ): Int
     private external fun nativeGetUnderruns(handle: Long): Long
     private external fun nativeGetFramesSent(handle: Long): Long
     private external fun nativeGetUrbErrors(handle: Long): Long
@@ -87,6 +95,11 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     private external fun nativeGetLastStartError(): String
     private external fun nativeSetVolume(handle: Long, percent: Float): Boolean
     private external fun nativeStop(handle: Long)
+    private external fun nativeFlush(handle: Long, seekGen: Long)
+    private external fun nativeGetAltSetting(handle: Long): Int
+    private external fun nativePickAlt(
+        descBlob: ByteArray, sampleRate: Int, channels: Int, bitDepthSrc: Int
+    ): Int
 
     companion object {
         private const val TAG = "UsbDirectBackend"
@@ -310,6 +323,9 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         }
         device = null
         descBlob = null
+        openedSampleRate = 0
+        openedChannels = 0
+        activeAltSetting = -1
     }
 
     override fun open(format: PcmFormat): Boolean {
@@ -358,7 +374,16 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                 return failOpen("nativeStart err=$h (${nativeErr ?: "sin alternate setting para " +
                     "${format.sampleRate}Hz/${format.channelCount}ch/${sourceBitDepth}bit"})")
             }
-            synchronized(handleLock) { handle = h }
+            synchronized(handleLock) {
+                handle = h
+                openedSampleRate = format.sampleRate
+                openedChannels = format.channelCount
+                activeAltSetting = try {
+                    nativeGetAltSetting(h)
+                } catch (_: Throwable) {
+                    -1
+                }
+            }
             // nativeStart ya muteó el FU, pasó por alt 0, aplicó el alt/rate
             // destino, esperó la estabilización (~25 ms) y arrancó los URBs:
             // recién ahora es seguro aplicar UNMUTE (Mute=0) + volumen HW.
@@ -408,7 +433,18 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
      * (con tope) mientras el ring esté lleno: el hilo isócrono lo drena a tasa
      * real, lo que provee el pacing/anti-cortes. false = error o motor parado.
      */
-    override fun write(pcm: ByteArray, size: Int): Boolean {
+    override fun write(pcm: ByteArray, size: Int): Boolean =
+        writeInternal(pcm, size, -1L)
+
+    /**
+     * Escribe [pcm] etiquetado con la generación de seek [seekGen]. El motor
+     * nativo aborta (-3) si llegó un flush más nuevo, incluso si el seek ya
+     * se aplicó antes de entrar aquí.
+     */
+    fun writeForSeekGeneration(pcm: ByteArray, size: Int, seekGen: Long): Boolean =
+        writeInternal(pcm, size, seekGen)
+
+    private fun writeInternal(pcm: ByteArray, size: Int, seekGen: Long): Boolean {
         val h = handle
         if (h == 0L) {
             lastError = "USB Direct sin handle (motor cerrado)"
@@ -422,7 +458,7 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         while (off < size) {
             var exception: String? = null
             val w = try {
-                nativeWrite(h, pcm, off, size - off)
+                nativeWrite(h, pcm, off, size - off, seekGen)
             } catch (t: Throwable) {
                 exception = "${t.javaClass.simpleName}: ${t.message}"
                 -1
@@ -431,6 +467,11 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                 off += w
                 idleSpins = 0
                 continue
+            }
+            if (w == -3) {
+                // Flush nativo (seek/cambio de pista): no es un fallo del DAC.
+                Log.d(TAG, "nativeWrite abortado por flush/seek")
+                return false
             }
             if (w < 0) {
                 lastError = when {
@@ -466,6 +507,85 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     override fun onPausedChanged(paused: Boolean) {
         // En pausa el decodificador deja de producir; el ring drena y los URBs
         // se quedan sin datos (silencio). No se paran los URBs para evitar clics.
+    }
+
+    /** ¿Hay una sesión USB nativa abierta y el DAC sigue presente/permiso? */
+    fun isSessionActive(): Boolean {
+        if (handle == 0L || connection == null || descBlob == null) return false
+        return try {
+            hasPermission(usbManager, device)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * ¿Se puede reutilizar la sesión abierta para [format] sin
+     * nativeStop/close/open/alt=0? Requiere misma tasa, canales y que
+     * toff_pick_alt elija el MISMO alternate setting para [bitDepth].
+     * (En DACs como FreeDSP 16-bit y 24-bit comparten alt/subslot=4.)
+     */
+    fun canReuseFor(format: PcmFormat, bitDepth: Int): Boolean {
+        val h = handle
+        if (h == 0L || connection == null) return false
+        val blob = descBlob ?: return false
+        if (format.sampleRate != openedSampleRate ||
+            format.channelCount != openedChannels
+        ) return false
+        val mgr = usbManager ?: return false
+        val dev = device ?: return false
+        if (!hasPermission(mgr, dev)) return false
+        val stillConnected = try {
+            mgr.deviceList.values.any {
+                it.deviceId == dev.deviceId && it.deviceName == dev.deviceName
+            }
+        } catch (_: Throwable) {
+            true
+        }
+        if (!stillConnected) return false
+        val targetAlt = try {
+            nativePickAlt(blob, format.sampleRate, format.channelCount, bitDepth)
+        } catch (_: Throwable) {
+            -1
+        }
+        if (targetAlt <= 0) return false
+        val curAlt = activeAltSetting
+        if (curAlt <= 0 || targetAlt != curAlt) return false
+        return true
+    }
+
+    /**
+     * Descarta el audio ya encolado en el ring nativo (seek / reutilización de
+     * sesión). Seguro desde cualquier hilo: solo marca un flag atómico que el
+     * hilo iso aplica en microsegundos y despierta cualquier nativeWrite.
+     */
+    override fun flush() {
+        // Sincroniza con releaseConnectionResources/open: el handle no puede
+        // liberarse (nativeStop/free del Engine) mientras nativeFlush lo usa.
+        synchronized(handleLock) {
+            val h = handle
+            if (h == 0L) return
+            try {
+                nativeFlush(h, -1L)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * Flush de seek: además de vaciar el ring (con mini fade), fija la
+     * generación mínima [seekGen] para que cualquier write de una posición
+     * anterior que entre después sea abortado por el motor nativo.
+     */
+    fun flushForSeek(seekGen: Long) {
+        synchronized(handleLock) {
+            val h = handle
+            if (h == 0L) return
+            try {
+                nativeFlush(h, seekGen)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun diagnostics(): String {

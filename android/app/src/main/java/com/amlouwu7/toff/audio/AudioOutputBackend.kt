@@ -114,6 +114,12 @@ interface AudioOutputBackend {
     /** Escribe hasta [size] bytes de [pcm]. false = error de salida. */
     fun write(pcm: ByteArray, size: Int): Boolean
 
+    /**
+     * Descarta el audio ya encolado (seek / cambio de pista). Por defecto no
+     * hace nada; USB Direct lo implementa con flush atómico del ring nativo.
+     */
+    fun flush() {}
+
     /** Pausa/reanuda la entrega al hardware sin perder posición. */
     fun onPausedChanged(paused: Boolean) {}
 
