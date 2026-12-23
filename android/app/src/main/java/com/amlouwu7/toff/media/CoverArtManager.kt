@@ -17,6 +17,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.Normalizer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -27,6 +28,13 @@ import java.util.concurrent.Executors
  *  b) caché local en filesDir/covers/,
  *  c) descarga en segundo plano con las mismas fuentes que _fetch_cover_bytes()
  *     de alpine/toff_ui.py: Deezer (álbum y canción) + iTunes Search (respaldo).
+ *
+ * Las descargas se aceptan SOLO si un candidato supera la puntuación mínima de
+ * coincidencia artista/álbum/título (tras normalizar); si ninguno la supera se
+ * devuelve null (mejor sin carátula que una equivocada). Al cambiar
+ * [CACHE_VERSION] se purgan las descargas antiguas de covers/ para que se
+ * repitan con la nueva lógica; las incrustadas y las locales de carpeta no se
+ * tocan.
  *
  * Los Bitmap se escalan para la tarjeta Now Playing / notificación y se
  * cachean en disco; también hay descarga en lote por álbum único.
@@ -52,6 +60,15 @@ class CoverArtManager private constructor(private val context: Context) {
     companion object {
         private const val USER_AGENT = "TOFF/1.3 (Android)"
         private const val MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
+
+        /**
+         * Versión del formato de la caché de carátulas descargadas. Al subir
+         * se borran únicamente los `<key>.img`/`<key>.tmp` de covers/ (las
+         * erróneas ya cacheadas con la lógica vieja se vuelven a descargar);
+         * las incrustadas y las de carpeta se re-extraen de su fuente, no se
+         * pierden.
+         */
+        private const val CACHE_VERSION = 2
 
         /** Piso/techo de la caché de Bitmap en RAM. */
         private const val MIN_CACHE_BYTES = 8L * 1024 * 1024
@@ -104,7 +121,36 @@ class CoverArtManager private constructor(private val context: Context) {
     private var batchListener: ((BatchState) -> Unit)? = null
 
     private val coversDir: File by lazy {
-        File(context.filesDir, "covers").apply { mkdirs() }
+        File(context.filesDir, "covers").apply {
+            mkdirs()
+            purgeStaleCache()
+        }
+    }
+
+    /**
+     * Borra SOLO las carátulas descargadas de covers/ cuando la versión de la
+     * caché es anterior a [CACHE_VERSION] (marcador `.cache_version`). Así las
+     * carátulas incorrectas ya guardadas con la lógica vieja se vuelven a
+     * descargar con la nueva validación; las incrustadas y las locales de
+     * carpeta no se tocan (se re-extraen de su fuente al hacer falta).
+     */
+    private fun File.purgeStaleCache() {
+        try {
+            val marker = File(this, ".cache_version")
+            val current = try {
+                marker.readText().trim()
+            } catch (_: Throwable) {
+                ""
+            }
+            if (current == CACHE_VERSION.toString()) return
+            listFiles()?.forEach { f ->
+                if (f.isFile && (f.name.endsWith(".img") || f.name.endsWith(".tmp"))) {
+                    f.delete()
+                }
+            }
+            marker.writeText(CACHE_VERSION.toString())
+        } catch (_: Throwable) {
+        }
     }
 
     fun cached(track: Track): Bitmap? = cache.get(cacheKey(track))
@@ -450,63 +496,248 @@ class CoverArtManager private constructor(private val context: Context) {
 
     // ================= Fuentes de descarga (mismas que toff_ui.py) =================
 
+    /** Candidato de carátula: puntuación de coincidencia + URL de la imagen. */
+    private data class Candidate(val score: Int, val url: String)
+
+    /** Puntuación mínima para aceptar un candidato (mejor null que errónea). */
+    private val MIN_SCORE = 4
+
+    private val STOPWORDS = setOf(
+        "the", "a", "an", "de", "del", "la", "las", "los", "el", "un", "una",
+        "y", "e", "o", "u", "en", "con", "para", "por", "sin", "of", "and",
+        "or", "from", "to", "in", "on", "at", "da", "di", "von"
+    )
+
+    /** Contenido entre corchetes: siempre ruido de edición. */
+    private val BRACKET_BLOCK = Regex("\\[[^]]*]")
+
+    /** Paréntesis con créditos/edición: (feat. …), (deluxe), (remastered)… */
+    private val EDITION_BLOCK = Regex("\\([^)]*\\)")
+    private val EDITION_WORDS = Regex(
+        "\\b(feat|featuring|ft|con|with|vs|deluxe|remaster|remastered|edition|" +
+            "explicit|version|mono|stereo|anniversary|bonus|limited|expanded|ep|single)\\b"
+    )
+
+    /** Sufijos con guion al final: "- ep", "- single", "- remastered"… */
+    private val TRAILING_SUFFIX = Regex(
+        "\\s+[-–—:]\\s*\\b(ep|single|deluxe(?:\\s+edition)?|remaster(?:ed)?|" +
+            "explicit|version|mono|stereo|anniversary|edition)\\b.*$",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val NON_ALNUM = Regex("[^a-z0-9]+")
+    private val MARKS = Regex("\\p{M}+")
+
+    /**
+     * Normaliza texto de artista/álbum/título para comparar: minúsculas, sin
+     * acentos/diacríticos (NFD + quitar \\p{M}), sin corchetes, sin paréntesis
+     * de edición/créditos ((feat. …), (deluxe), (remastered)…), sin sufijos
+     * "- ep"/"- single"… y sólo letras/números/espacios.
+     */
+    private fun normalize(s: String): String {
+        var out = s.lowercase()
+        out = Normalizer.normalize(out, Normalizer.Form.NFD)
+        out = MARKS.replace(out, "")
+        out = BRACKET_BLOCK.replace(out, " ")
+        out = EDITION_BLOCK.replace(out) { m ->
+            if (EDITION_WORDS.containsMatchIn(m.value)) " " else m.value
+        }
+        out = TRAILING_SUFFIX.replace(out, " ")
+        return NON_ALNUM.replace(out, " ").trim()
+    }
+
+    /** Tokens significativos (sin stopwords ni letras sueltas). */
+    private fun tokens(normalized: String): Set<String> =
+        normalized.split(' ').filter { it.length > 1 && it !in STOPWORDS }.toSet()
+
+    /**
+     * Coincidencia textual: igualdad normalizada o solape fuerte de tokens
+     * (contención en algún sentido, p. ej. "The X" vs "X", "Sirano & Sirino"
+     * vs "Sirano e Sirino").
+     */
+    private fun textMatches(q: String, r: String): Boolean {
+        val nq = normalize(q)
+        val nr = normalize(r)
+        if (nq.isEmpty() || nr.isEmpty()) return false
+        if (nq == nr) return true
+        val tq = tokens(nq)
+        val tr = tokens(nr)
+        if (tq.isEmpty() || tr.isEmpty()) return false
+        return tq == tr || tr.containsAll(tq) || tq.containsAll(tr)
+    }
+
+    /** Puntos de coincidencia: 3 si es idéntico normalizado, 2 si por tokens. */
+    private fun matchPoints(q: String, r: String): Int =
+        if (normalize(q) == normalize(r)) 3 else 2
+
+    /**
+     * Detecta resultados INVERTIDOS (artist="Frontera"/title="Lentamente"
+     * cuando buscamos artist="Lentamente"/title="Frontera"): nunca aceptar.
+     */
+    private fun looksSwapped(qArtist: String, qTitle: String, rArtist: String, rTitle: String): Boolean {
+        if (qArtist.isBlank() || qTitle.isBlank()) return false
+        return textMatches(qArtist, rTitle) && textMatches(qTitle, rArtist)
+    }
+
+    private fun isVariousArtists(s: String): Boolean {
+        val n = normalize(s)
+        return n == "va" || n == "v a" || n == "various" || n == "varios" ||
+            n == "varie" || n == "varia" ||
+            n.contains("various artists") || n.contains("varios artistas")
+    }
+
+    /**
+     * Búsqueda de ÁLBUM: exige coincidencia de artista y de álbum.
+     * Devuelve -1 si se rechaza.
+     */
+    private fun scoreAlbumCandidate(
+        qArtist: String, qAlbum: String, rArtist: String, rAlbum: String
+    ): Int {
+        if (qArtist.isBlank() || qAlbum.isBlank()) return -1
+        if (!textMatches(qArtist, rArtist)) return -1
+        if (!textMatches(qAlbum, rAlbum)) return -1
+        return matchPoints(qArtist, rArtist) + matchPoints(qAlbum, rAlbum)
+    }
+
+    /**
+     * Búsqueda de TÍTULO/canción: exige coincidencia de artista y de título
+     * (puntos extra si además coincide el álbum). "Various Artists" sólo se
+     * acepta con álbum + título coincidentes. Devuelve -1 si se rechaza.
+     */
+    private fun scoreTrackCandidate(
+        qArtist: String, qTitle: String, qAlbum: String,
+        rArtist: String, rTitle: String, rAlbum: String
+    ): Int {
+        if (qArtist.isBlank() || qTitle.isBlank()) return -1
+        if (looksSwapped(qArtist, qTitle, rArtist, rTitle)) return -1
+        val va = isVariousArtists(rArtist)
+        if (va) {
+            // Compilación: sólo con álbum Y título coincidentes.
+            if (!textMatches(qAlbum, rAlbum) || !textMatches(qTitle, rTitle)) return -1
+        } else {
+            if (!textMatches(qArtist, rArtist)) return -1
+            if (!textMatches(qTitle, rTitle)) return -1
+        }
+        var score = if (va) 1 else matchPoints(qArtist, rArtist)
+        score += matchPoints(qTitle, rTitle)
+        if (textMatches(qAlbum, rAlbum)) score += matchPoints(qAlbum, rAlbum)
+        return score
+    }
+
+    /**
+     * Reúne candidatos de Deezer (consulta estructurada y libre, álbum y
+     * canción) e iTunes (respaldo), los puntúa/valida y descarga el de MAYOR
+     * puntuación que supere [MIN_SCORE]. Si ninguno la supera, null.
+     */
     private fun fetchCoverBytes(track: Track): ByteArray? {
         val (artist, title) = resolvedArtistTitle(track)
-        val album = MetadataResolver.cleanAlbum(track.album, track.filePath)
-        val queries = ArrayList<Pair<String, String>>()
-        if (artist.isNotEmpty() && album.isNotEmpty()) {
-            queries.add("album" to "$artist $album".trim())
-        }
-        if (artist.isNotEmpty() && title.isNotEmpty()) {
-            queries.add("track" to "$artist $title".trim())
-        } else if (title.isNotEmpty()) {
-            queries.add("track" to title)
-        }
-        if (queries.isEmpty()) return null
+        val qArtist = artist.trim()
+        val qTitle = title.trim()
+        val qAlbum = MetadataResolver.cleanAlbum(track.album, track.filePath).trim()
+        // Sin artista no hay nada que validar: mejor sin carátula que errónea.
+        if (qArtist.isEmpty()) return null
 
-        // 1. Deezer API (álbum y luego canción)
-        for ((ep, qTerm) in queries) {
-            try {
-                val q = "q=" + enc(qTerm) + "&limit=3"
-                val data = httpGetJson("https://api.deezer.com/search/$ep?$q") as? JSONObject
-                    ?: continue
-                val arr = data.optJSONArray("data") ?: continue
-                for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val srcObj = if (ep == "album") item else item.optJSONObject("album")
-                    val imgUrl = srcObj?.optString("cover_big").orEmpty().ifBlank {
-                        srcObj?.optString("cover_xl").orEmpty()
-                    }.ifBlank {
-                        srcObj?.optString("cover_medium").orEmpty()
-                    }
-                    if (imgUrl.isNotBlank()) {
-                        val raw = downloadImage(imgUrl)
-                        if (raw != null) return raw
-                    }
-                }
-            } catch (_: Throwable) {
-            }
+        val candidates = ArrayList<Candidate>()
+        // 1. Deezer: estructurada primero, luego búsqueda libre.
+        if (qAlbum.isNotEmpty()) {
+            candidates += deezerCandidates("album", "artist:\"$qArtist\" album:\"$qAlbum\"", true, qArtist, qAlbum, qTitle)
+            candidates += deezerCandidates("album", "$qArtist $qAlbum", true, qArtist, qAlbum, qTitle)
         }
-        // 2. iTunes Search API (respaldo álbum y canción)
-        for ((ep, qTerm) in queries) {
-            try {
-                val ent = if (ep == "album") "album" else "song"
-                val q2 = "term=" + enc(qTerm) + "&entity=$ent&limit=3"
-                val data2 = httpGetJson("https://itunes.apple.com/search?$q2") as? JSONObject
-                    ?: continue
-                val arr = data2.optJSONArray("results") ?: continue
-                for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val art100 = item.optString("artworkUrl100")
-                    if (art100.isNotBlank()) {
-                        val raw = downloadImage(art100.replace("100x100bb", "600x600bb"))
-                        if (raw != null) return raw
-                    }
-                }
-            } catch (_: Throwable) {
-            }
+        if (qTitle.isNotEmpty()) {
+            candidates += deezerCandidates("track", "artist:\"$qArtist\" track:\"$qTitle\"", false, qArtist, qAlbum, qTitle)
+            candidates += deezerCandidates("track", "$qArtist $qTitle", false, qArtist, qAlbum, qTitle)
+        }
+        // 2. iTunes Search API (respaldo álbum y canción).
+        if (qAlbum.isNotEmpty()) {
+            candidates += itunesCandidates("album", qArtist, qAlbum, qTitle)
+        }
+        if (qTitle.isNotEmpty()) {
+            candidates += itunesCandidates("song", qArtist, qAlbum, qTitle)
+        }
+        if (candidates.isEmpty()) return null
+
+        val best = candidates.filter { it.score >= MIN_SCORE }.sortedByDescending { it.score }
+        for (c in best) {
+            val raw = downloadImage(c.url)
+            if (raw != null && raw.isNotEmpty()) return raw
         }
         return null
+    }
+
+    /** Consulta Deezer (endpoint album o track) y puntuación de sus resultados. */
+    private fun deezerCandidates(
+        ep: String, rawQuery: String, isAlbum: Boolean,
+        qArtist: String, qAlbum: String, qTitle: String
+    ): List<Candidate> {
+        val out = ArrayList<Candidate>()
+        try {
+            val data = httpGetJson(
+                "https://api.deezer.com/search/$ep?q=" + enc(rawQuery) + "&limit=10"
+            ) as? JSONObject ?: return out
+            val arr = data.optJSONArray("data") ?: return out
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val rArtist = item.optJSONObject("artist")?.optString("name").orEmpty()
+                val rName = item.optString("title")
+                val rAlbum: String
+                val cover: String
+                if (isAlbum) {
+                    rAlbum = rName
+                    cover = deezerCover(item)
+                } else {
+                    val alb = item.optJSONObject("album") ?: continue
+                    rAlbum = alb.optString("title")
+                    cover = deezerCover(alb)
+                }
+                if (cover.isBlank()) continue
+                val score = if (isAlbum) {
+                    scoreAlbumCandidate(qArtist, qAlbum, rArtist, rAlbum)
+                } else {
+                    scoreTrackCandidate(qArtist, qTitle, qAlbum, rArtist, rName, rAlbum)
+                }
+                if (score > 0) out += Candidate(score, cover)
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
+    private fun deezerCover(o: JSONObject): String =
+        o.optString("cover_big").orEmpty().ifBlank {
+            o.optString("cover_xl").orEmpty()
+        }.ifBlank {
+            o.optString("cover_medium").orEmpty()
+        }
+
+    /** Consulta iTunes Search (entity album o song) y puntuación de resultados. */
+    private fun itunesCandidates(
+        entity: String, qArtist: String, qAlbum: String, qTitle: String
+    ): List<Candidate> {
+        val out = ArrayList<Candidate>()
+        try {
+            val term = if (entity == "album") "$qArtist $qAlbum".trim() else "$qArtist $qTitle".trim()
+            if (term.isEmpty()) return out
+            val data = httpGetJson(
+                "https://itunes.apple.com/search?term=" + enc(term) +
+                    "&entity=$entity&limit=10"
+            ) as? JSONObject ?: return out
+            val arr = data.optJSONArray("results") ?: return out
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val art = item.optString("artworkUrl100")
+                if (art.isBlank()) continue
+                val rArtist = item.optString("artistName")
+                val rAlbum = item.optString("collectionName")
+                val score = if (entity == "album") {
+                    scoreAlbumCandidate(qArtist, qAlbum, rArtist, rAlbum)
+                } else {
+                    scoreTrackCandidate(qArtist, qTitle, qAlbum, rArtist, item.optString("trackName"), rAlbum)
+                }
+                if (score > 0) out += Candidate(score, art.replace("100x100bb", "600x600bb"))
+            }
+        } catch (_: Throwable) {
+        }
+        return out
     }
 
     private fun httpGetJson(url: String): Any? {
