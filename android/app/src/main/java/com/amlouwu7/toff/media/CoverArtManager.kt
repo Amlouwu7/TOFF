@@ -1,11 +1,13 @@
 package com.amlouwu7.toff.media
 
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.os.Handler
 import android.os.Looper
+import android.util.LruCache
 import com.amlouwu7.toff.library.Track
 import com.amlouwu7.toff.metadata.FlacTags
 import com.amlouwu7.toff.metadata.MetadataResolver
@@ -28,8 +30,14 @@ import java.util.concurrent.Executors
  *
  * Los Bitmap se escalan para la tarjeta Now Playing / notificación y se
  * cachean en disco; también hay descarga en lote por álbum único.
+ *
+ * La caché en RAM es un [LruCache] acotado en bytes (1/16 del maxMemory,
+ * entre 8 y 24 MB) para que sesiones largas no hagan crecer el heap sin
+ * límite. [getInstance] comparte UNA sola instancia entre MainActivity y
+ * ToffPlaybackService (antes cada uno tenía su propio mapa de Bitmap y los
+ * duplicaba en RAM).
  */
-class CoverArtManager(private val context: Context) {
+class CoverArtManager private constructor(private val context: Context) {
 
     data class BatchState(
         val running: Boolean = false,
@@ -44,13 +52,48 @@ class CoverArtManager(private val context: Context) {
     companion object {
         private const val USER_AGENT = "TOFF/1.3 (Android)"
         private const val MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
+
+        /** Piso/techo de la caché de Bitmap en RAM. */
+        private const val MIN_CACHE_BYTES = 8L * 1024 * 1024
+        private const val MAX_CACHE_BYTES = 24L * 1024 * 1024
+
+        @Volatile
+        private var instance: CoverArtManager? = null
+
+        /**
+         * Instancia compartida (singleton) del proceso: MainActivity y
+         * ToffPlaybackService usan el mismo [LruCache] y no duplican
+         * Bitmaps en RAM.
+         */
+        fun getInstance(context: Context): CoverArtManager =
+            instance ?: synchronized(CoverArtManager::class.java) {
+                instance ?: CoverArtManager(context.applicationContext)
+                    .also { instance = it }
+            }
+
+        /** ~16 MB objetivo: 1/16 del maxMemory, acotado entre 8 y 24 MB. */
+        private fun computeCacheBytes(): Int {
+            val maxHeap = Runtime.getRuntime().maxMemory()
+            val bytes = if (maxHeap > 0L) maxHeap / 16L else MIN_CACHE_BYTES
+            return bytes.coerceIn(MIN_CACHE_BYTES, MAX_CACHE_BYTES).toInt()
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val executor = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "ToffCovers").apply { isDaemon = true }
     }
-    private val cache = ConcurrentHashMap<String, Bitmap>()
+
+    /**
+     * Caché LRU de Bitmaps medida en bytes reales ([Bitmap.getAllocationByteCount]).
+     * Los Bitmaps expulsados NO se reciclan aquí: una vista (ImageView de la
+     * tarjeta / notificación) puede seguir teniéndolos; al quedar sin
+     * referencias el GC los libera.
+     */
+    private val cache = object : LruCache<String, Bitmap>(computeCacheBytes()) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
+
     private val missing = ConcurrentHashMap.newKeySet<String>()
     private val pending = ConcurrentHashMap<String, CopyOnWriteArrayList<(Track, Bitmap?) -> Unit>>()
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
@@ -64,7 +107,7 @@ class CoverArtManager(private val context: Context) {
         File(context.filesDir, "covers").apply { mkdirs() }
     }
 
-    fun cached(track: Track): Bitmap? = cache[cacheKey(track)]
+    fun cached(track: Track): Bitmap? = cache.get(cacheKey(track))
 
     fun invalidate(track: Track) {
         val key = cacheKey(track)
@@ -72,10 +115,25 @@ class CoverArtManager(private val context: Context) {
         missing.remove(key)
     }
 
+    /**
+     * Libera RAM bajo presión de memoria (conectado a onTrimMemory() de
+     * MainActivity y ToffPlaybackService). En segundo plano se vacía por
+     * completo; en primer plano solo se recorta parcialmente.
+     */
+    fun trimMemory(level: Int) {
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> cache.evictAll()
+            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ->
+                cache.trimToSize(cache.maxSize() / 2)
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ->
+                cache.trimToSize((cache.maxSize() * 3) / 4)
+        }
+    }
+
     fun load(track: Track, force: Boolean = false, callback: (Track, Bitmap?) -> Unit) {
         val key = cacheKey(track)
         if (!force) {
-            cache[key]?.let { bmp ->
+            cache.get(key)?.let { bmp ->
                 mainHandler.post { callback(track, bmp) }
                 return
             }
@@ -98,7 +156,7 @@ class CoverArtManager(private val context: Context) {
         executor.execute {
             val bmp = loadSync(track)
             if (bmp != null) {
-                cache[key] = bmp
+                cache.put(key, bmp)
                 missing.remove(key)
             } else {
                 missing.add(key)
@@ -147,12 +205,19 @@ class CoverArtManager(private val context: Context) {
                         if (bytes != null && bytes.isNotEmpty()) {
                             val key = cacheKey(tr)
                             if (saveCache(key, bytes)) {
-                                val bmp = decodeScaled(bytes, 512)
-                                if (bmp != null) {
-                                    cache[key] = bmp
-                                    missing.remove(key)
-                                    invalidatePending(key, tr, bmp)
-                                    ok++
+                                missing.remove(key)
+                                ok++
+                                // RAM: las carátulas del lote SOLO se guardan
+                                // en disco (filesDir/covers); no se cargan al
+                                // LruCache (evita llenarlo con cientos de
+                                // Bitmaps). Sólo se decodifica y notifica si
+                                // hay un callback pendiente para esta clave.
+                                if (pending.containsKey(key)) {
+                                    val bmp = decodeScaled(bytes, 512)
+                                    if (bmp != null) {
+                                        cache.put(key, bmp)
+                                        invalidatePending(key, tr, bmp)
+                                    }
                                 }
                             }
                         }
@@ -199,7 +264,7 @@ class CoverArtManager(private val context: Context) {
 
     private fun hasLocalCover(track: Track): Boolean {
         val key = cacheKey(track)
-        if (cache.containsKey(key)) return true
+        if (cache.get(key) != null) return true
         if (File(coversDir, "$key.img").isFile) return true
         return embeddedBytes(track) != null || localFolderBytes(track) != null
     }

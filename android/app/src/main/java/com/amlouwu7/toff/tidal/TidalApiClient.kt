@@ -2,7 +2,10 @@ package com.amlouwu7.toff.tidal
 
 import android.util.Log
 import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 
@@ -24,6 +27,9 @@ class TidalApiClient {
         private const val TAG = "TidalApi"
         private const val API_BASE = "https://api.tidal.com/v1"
         private const val USER_AGENT = "Mozilla/5.0"
+
+        /** Máximo de intentos por request (inicial + 2 reintentos). */
+        private const val MAX_HTTP_ATTEMPTS = 3
     }
 
     /** Último error de red/API (para mostrarlo en la UI). */
@@ -32,6 +38,14 @@ class TidalApiClient {
 
     /** Código HTTP del último request (0 = sin request / fallo de red). */
     @Volatile var lastHttpCode: Int = 0
+        private set
+
+    /**
+     * true si el último fallo fue de red/HTTP transitorio (429, 5xx, timeout,
+     * IOException) tras agotar reintentos; false en errores de auth/parseo.
+     * Lo usa [TidalDownloader] para distinguir "omitida" de "error red/HTTP".
+     */
+    @Volatile var lastErrorIsNetwork: Boolean = false
         private set
 
     data class SearchResult(
@@ -307,32 +321,101 @@ class TidalApiClient {
         }
     }
 
+    /**
+     * GET JSON con reintentos y backoff exponencial (máx. [MAX_HTTP_ATTEMPTS]
+     * intentos) para HTTP 429 (respetando Retry-After en segundos), 5xx y
+     * excepciones transitorias de red (SocketTimeoutException, IOException).
+     * [errorStream] siempre se lee y cierra para incluir el motivo real del
+     * servidor en [lastError].
+     */
     private fun getJson(url: String, session: TidalAuthManager.Session): JSONObject? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = openWithRedirects(url, session)
-            val code = conn.responseCode
-            lastHttpCode = code
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-            when {
-                code in 200..299 -> JSONObject(body)
-                code == 401 || code == 403 -> {
-                    lastError = "HTTP $code (token inválido/expirado o calidad no disponible)"
-                    null
+        lastError = null
+        lastErrorIsNetwork = false
+        var attempt = 0
+        while (true) {
+            attempt++
+            var conn: HttpURLConnection? = null
+            try {
+                conn = openWithRedirects(url, session)
+                val code = conn.responseCode
+                lastHttpCode = code
+                if (code in 200..299) {
+                    lastErrorIsNetwork = false
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    return JSONObject(body)
                 }
-                else -> {
-                    lastError = "HTTP $code: ${body.take(200)}"
-                    null
+                // Motivo real del servidor: leer y cerrar siempre errorStream.
+                val errBody = try {
+                    conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val retryAfterSec = conn.getHeaderField("Retry-After")?.trim()
+                    ?.toIntOrNull()?.coerceIn(0, 300)
+                when {
+                    code == 401 || code == 403 -> {
+                        lastError = "HTTP $code (token inválido/expirado o calidad no disponible)"
+                        lastErrorIsNetwork = false
+                        return null
+                    }
+                    isRetryableHttp(code) && attempt < MAX_HTTP_ATTEMPTS -> {
+                        lastErrorIsNetwork = true
+                        val waitMs = retryDelayMs(code, retryAfterSec, attempt)
+                        Log.w(
+                            TAG,
+                            "getJson HTTP $code en $url — reintento $attempt/" +
+                                "${MAX_HTTP_ATTEMPTS - 1} en ${waitMs} ms"
+                        )
+                        if (!sleepQuietly(waitMs)) return null
+                    }
+                    else -> {
+                        lastError = "HTTP $code: ${errBody.take(200)}"
+                        lastErrorIsNetwork = isRetryableHttp(code)
+                        return null
+                    }
+                }
+            } catch (t: Throwable) {
+                val transient = t is SocketTimeoutException || t is IOException ||
+                    t is ConnectException
+                lastErrorIsNetwork = transient
+                lastError = "${t.javaClass.simpleName}: ${t.message}"
+                Log.w(TAG, "getJson falló ($url)", t)
+                if (transient && attempt < MAX_HTTP_ATTEMPTS) {
+                    val waitMs = retryDelayMs(0, null, attempt)
+                    if (!sleepQuietly(waitMs)) return null
+                    continue
+                }
+                return null
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Throwable) {
                 }
             }
-        } catch (t: Throwable) {
-            lastError = "${t.javaClass.simpleName}: ${t.message}"
-            Log.w(TAG, "getJson falló ($url)", t)
-            null
-        } finally {
-            conn?.disconnect()
         }
+    }
+
+    /** 429 (rate limit) y cualquier 5xx son reintentables con backoff. */
+    private fun isRetryableHttp(code: Int): Boolean =
+        code == 429 || code in 500..599
+
+    /**
+     * Backoff exponencial (1 s, 2 s, 4 s…); en 429 se respeeta Retry-After
+     * (segundos) acotado a [1 s, 60 s].
+     */
+    private fun retryDelayMs(code: Int, retryAfterSec: Int?, attempt: Int): Long {
+        if (code == 429 && retryAfterSec != null && retryAfterSec > 0) {
+            return (retryAfterSec * 1000L).coerceIn(1000L, 60_000L)
+        }
+        return (1000L shl (attempt - 1).coerceIn(0, 2)).coerceAtMost(8000L)
+    }
+
+    /** @return true si durmió completo; false si fue interrumpido. */
+    private fun sleepQuietly(ms: Long): Boolean = try {
+        Thread.sleep(ms)
+        true
+    } catch (_: InterruptedException) {
+        false
     }
 
     /** Abre la URL siguiendo redirecciones manuales (http<->https entre hosts). */

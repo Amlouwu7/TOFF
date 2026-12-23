@@ -4,13 +4,17 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.util.LruCache
 import com.amlouwu7.toff.library.Track
 import com.amlouwu7.toff.metadata.FlacTags
 import com.amlouwu7.toff.metadata.MetadataResolver
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -73,14 +77,21 @@ class LyricsManager(private val context: Context) {
     private data class HttpJson(
         val body: Any?,
         val status: Int,
-        val error: String? = null
+        val error: String? = null,
+        /** Cabecera Retry-After (segundos) presente en un 429. */
+        val retryAfterSec: Int? = null,
+        /** Excepción de red transitoria (timeout/IO) → reintento con backoff. */
+        val transientNetwork: Boolean = false
     ) {
         val ok: Boolean get() = status in 200..299 && error == null
     }
 
     companion object {
         private const val TAG = "LyricsManager"
-        private const val USER_AGENT = "TOFF/1.3 (Android)"
+        private const val USER_AGENT = "TOFF/1.3 (https://github.com/Amlouwu7/TOFF)"
+
+        /** Máximo de intentos HTTP por petición (inicial + 2 reintentos). */
+        private const val MAX_HTTP_ATTEMPTS = 3
         private val TS_REGEX = Regex("\\[(\\d{1,3}):(\\d{1,2}(?:\\.\\d{1,3})?)\\]")
         private val META_REGEX = Regex("^\\[[A-Za-z]+:[^\\]]*\\]$")
 
@@ -140,7 +151,10 @@ class LyricsManager(private val context: Context) {
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ToffLyrics").apply { isDaemon = true }
     }
-    private val cache = ConcurrentHashMap<String, Lyrics>()
+
+    /** Caché en RAM acotada a 64 entradas (LRU); el resto vive en disco. */
+    private val cache = object : LruCache<String, Lyrics>(64) {}
+
     private val pending = ConcurrentHashMap<String, CopyOnWriteArrayList<(Track, Lyrics) -> Unit>>()
     private val lock = Any()
 
@@ -152,13 +166,13 @@ class LyricsManager(private val context: Context) {
         File(context.filesDir, "lyrics").apply { mkdirs() }
     }
 
-    fun cached(track: Track): Lyrics? = cache[track.uri.toString()]
-    fun cachedByUri(uri: String): Lyrics? = cache[uri]
+    fun cached(track: Track): Lyrics? = cache.get(track.uri.toString())
+    fun cachedByUri(uri: String): Lyrics? = cache.get(uri)
 
     fun load(track: Track, force: Boolean = false, callback: (Track, Lyrics) -> Unit) {
         val key = track.uri.toString()
         if (!force) {
-            val hit = cache[key]
+            val hit = cache.get(key)
             if (hit != null && hit.status != Status.LOADING) {
                 mainHandler.post { callback(track, hit) }
                 return
@@ -166,20 +180,25 @@ class LyricsManager(private val context: Context) {
         }
         val shouldStart: Boolean
         synchronized(lock) {
-            if (force) cache[key] = Lyrics(Status.LOADING)
             var list = pending[key]
             if (list == null) {
                 list = CopyOnWriteArrayList()
                 pending[key] = list
             }
             list.add(callback)
-            shouldStart = cache.putIfAbsent(key, Lyrics(Status.LOADING)) == null || force
+            val existing = cache.get(key)
+            if (existing == null || force) {
+                cache.put(key, Lyrics(Status.LOADING))
+                shouldStart = true
+            } else {
+                shouldStart = false
+            }
         }
         if (shouldStart) {
             executor.execute {
                 val result = loadSyncDetailed(track, allowRemote = true)
                 val lyrics = result.lyrics
-                cache[key] = lyrics
+                cache.put(key, lyrics)
                 val callbacks = pending.remove(key)
                 callbacks?.forEach { cb ->
                     mainHandler.post { cb(track, lyrics) }
@@ -223,7 +242,7 @@ class LyricsManager(private val context: Context) {
                         val key = tr.uri.toString()
                         val res = loadSyncDetailed(tr, allowRemote = true)
                         if (res.lyrics.status == Status.READY) {
-                            cache[key] = res.lyrics
+                            cache.put(key, res.lyrics)
                             ok++
                         } else {
                             val label = MetadataResolver.cleanTag(tr.title)
@@ -254,8 +273,10 @@ class LyricsManager(private val context: Context) {
                         message = "Descargando letras: $done/${snapshot.size} ($ok ok$errSuffix)"
                     )
                     publishBatch()
+                    // Espaciado mínimo entre pistas: evita 429/5xx de LRCLIB
+                    // en lotes grandes (antes 100 ms).
                     try {
-                        Thread.sleep(100)
+                        Thread.sleep(350)
                     } catch (_: InterruptedException) {
                         break
                     }
@@ -299,7 +320,10 @@ class LyricsManager(private val context: Context) {
     }
 
     private fun loadSyncDetailed(track: Track, allowRemote: Boolean): LoadResult {
-        val key = track.uri.toString()
+        // CLAVE DE DISCO: hash hex de cacheKey(track), la misma que usa
+        // findCacheFile(). Antes se guardaba con track.uri.toString() y los
+        // .lrc nunca se encontraban en filesDir/lyrics/ (fallo de caché).
+        val key = cacheKey(track)
         // (a) archivo local junto a la pista
         findLocalFile(track)?.let { f ->
             try {
@@ -461,7 +485,9 @@ class LyricsManager(private val context: Context) {
                 notes.add(httpNote("get", getRes))
             }
 
-            // 2) /api/search por artista + título
+            // 2) /api/search por artista + título (fallback: pausa breve para
+            // no encadenar peticiones y provocar 429).
+            sleepQuietly(150)
             val q2 = "artist_name=" + encode(artist) + "&track_name=" + encode(title)
             val searchRes = searchLrclib("https://lrclib.net/api/search?$q2", "search")
             if (searchRes.raw.isNotEmpty()) {
@@ -483,9 +509,13 @@ class LyricsManager(private val context: Context) {
         }
 
         val detail = notes.joinToString("; ").take(160).ifEmpty { "sin resultados" }
+        // Una ausencia DEFINITIVA (get=404 o search=0 resultados) es NOT_FOUND
+        // aunque otro endpoint haya tenido un error HTTP transitorio.
+        // HTTP_ERROR sólo cuando no hubo respuesta definitiva y el error de
+        // red/HTTP persistió tras los reintentos.
         val outcome = when {
-            sawHttpError -> RemoteOutcome.HTTP_ERROR
             sawNotFound -> RemoteOutcome.NOT_FOUND
+            sawHttpError -> RemoteOutcome.HTTP_ERROR
             else -> RemoteOutcome.NOT_FOUND
         }
         val label = if (artist.isNotEmpty()) "$artist - $title" else title
@@ -523,7 +553,32 @@ class LyricsManager(private val context: Context) {
         return SearchOutcome(notFound = true, note = "$label=sin letra")
     }
 
+    /**
+     * GET JSON con reintentos y backoff exponencial (máx. [MAX_HTTP_ATTEMPTS]
+     * intentos) para HTTP 429 (respetando Retry-After), 502/503/504 y
+     * timeouts/fallos transitorios de red.
+     */
     private fun httpGetJsonResult(url: String): HttpJson {
+        var attempt = 0
+        while (true) {
+            attempt++
+            val last = httpGetJsonOnce(url)
+            if (last.ok) return last
+            val retryable = last.status == 429 || last.status == 502 ||
+                last.status == 503 || last.status == 504 || last.transientNetwork
+            if (!retryable || attempt >= MAX_HTTP_ATTEMPTS) return last
+            val waitMs = retryDelayMs(last.status, last.retryAfterSec, attempt)
+            Log.i(TAG, "httpGetJson: HTTP ${last.status} — reintento $attempt/$MAX_HTTP_ATTEMPTS en ${waitMs} ms")
+            if (!sleepQuietly(waitMs)) return last
+        }
+    }
+
+    /**
+     * Un único intento. En no-2xx lee y cierra [HttpURLConnection.getErrorStream]
+     * para incluir el motivo REAL del servidor en el diagnóstico, y captura
+     * Retry-After (segundos) para el backoff del 429.
+     */
+    private fun httpGetJsonOnce(url: String): HttpJson {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -535,27 +590,62 @@ class LyricsManager(private val context: Context) {
             }
             val code = conn.responseCode
             if (code !in 200..299) {
-                return HttpJson(null, code, "HTTP $code")
-            }
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val trimmed = body.trim()
-            val parsed: Any? = when {
-                trimmed.startsWith("[") -> try { JSONArray(trimmed) } catch (_: Throwable) { null }
-                trimmed.startsWith("{") -> try { JSONObject(trimmed) } catch (_: Throwable) { null }
-                else -> null
-            }
-            if (parsed == null) {
-                HttpJson(null, code, "respuesta no JSON")
+                val reason = try {
+                    conn.errorStream?.bufferedReader(Charsets.UTF_8)
+                        ?.use { it.readText().trim() }.orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val retryAfter = conn.getHeaderField("Retry-After")?.trim()
+                    ?.toIntOrNull()?.coerceIn(0, 300)
+                val err = if (reason.isNotEmpty()) "HTTP $code: ${reason.take(120)}"
+                else "HTTP $code"
+                HttpJson(null, code, err, retryAfterSec = retryAfter)
             } else {
-                HttpJson(parsed, code, null)
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val trimmed = body.trim()
+                val parsed: Any? = when {
+                    trimmed.startsWith("[") -> try { JSONArray(trimmed) } catch (_: Throwable) { null }
+                    trimmed.startsWith("{") -> try { JSONObject(trimmed) } catch (_: Throwable) { null }
+                    else -> null
+                }
+                if (parsed == null) {
+                    HttpJson(null, code, "respuesta no JSON")
+                } else {
+                    HttpJson(parsed, code, null)
+                }
             }
         } catch (t: Throwable) {
-            HttpJson(null, 0, "${t.javaClass.simpleName}: ${t.message ?: "red"}")
+            val transient = t is SocketTimeoutException || t is IOException ||
+                t is ConnectException
+            HttpJson(
+                null, 0, "${t.javaClass.simpleName}: ${t.message ?: "red"}",
+                transientNetwork = transient
+            )
         } finally {
             try {
                 conn?.disconnect()
             } catch (_: Throwable) {
             }
         }
+    }
+
+    /**
+     * Backoff exponencial (1 s, 2 s, 4 s…); en 429 se respeeta Retry-After
+     * (acotado a 30 s) si viene en segundos.
+     */
+    private fun retryDelayMs(status: Int, retryAfterSec: Int?, attempt: Int): Long {
+        if (status == 429 && retryAfterSec != null && retryAfterSec > 0) {
+            return (retryAfterSec * 1000L).coerceIn(1000L, 30_000L)
+        }
+        return 1000L shl (attempt - 1).coerceIn(0, 3)
+    }
+
+    /** @return true si durmió completo; false si fue interrumpido. */
+    private fun sleepQuietly(ms: Long): Boolean = try {
+        Thread.sleep(ms)
+        true
+    } catch (_: InterruptedException) {
+        false
     }
 }

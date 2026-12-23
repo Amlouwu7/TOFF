@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Descargas TIDAL en segundo plano (TidalDownloadService, tipo dataSync). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <!-- Fase 1 (sin root): biblioteca vía MediaStore/SAF y salida USB de audio. -->
@@ -14,11 +16,13 @@
     <!-- DAC USB (Moondrop FreeDSP y otros UAC); sin privilegios root. -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
+    <!-- Sin largeHeap: el heap grande solo ocultaba el crecimiento innecesario
+         de RAM (caches de Bitmap/letras). Las fugas se corrigen con LruCache
+         acotado + trimMemory(), no con más heap. -->
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_toff_launcher"
         android:label="TOFF"
-        android:largeHeap="true"
         android:theme="@style/Theme.TOFF">
 
         <activity
@@ -41,6 +45,14 @@
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
         </service>
+
+        <!-- Descargas TIDAL (lotes/pistas) fuera de MainActivity: foreground
+             dataSync con WakeLock + WifiLock para que no se corten en
+             segundo plano. -->
+        <service
+            android:name=".TidalDownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <receiver
             android:name="androidx.media.session.MediaButtonReceiver"

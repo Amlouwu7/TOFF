@@ -95,6 +95,13 @@ class TidalDownloader(
         val bytesTotal: Long = 0L
     )
 
+    /**
+     * @param skipped true SOLO cuando la pista se omite de verdad porque ya
+     *   existe en disco o no hay FLAC disponible (tras cascada + alternativas).
+     *   Un fallo de red/HTTP 429/timeout NO es un skip: viene con
+     *   [networkError] = true y mensaje "error red/HTTP: …" para que la UI
+     *   no lo reporte como "omitida".
+     */
     data class Result(
         val success: Boolean,
         val savedUri: Uri?,
@@ -103,7 +110,8 @@ class TidalDownloader(
         val realQuality: String,
         val degraded: Boolean,
         val message: String,
-        val skipped: Boolean = false
+        val skipped: Boolean = false,
+        val networkError: Boolean = false
     )
 
     /** Resultado de producir un FLAC: archivo temporal validado o motivo exacto. */
@@ -121,7 +129,21 @@ class TidalDownloader(
         private const val MAX_FMP4_BYTES = 600L * 1024 * 1024
         private const val MB = 1024L * 1024L
         private const val MAX_ALTERNATIVES = 5
+
+        /**
+         * Patrones de fallo de red/HTTP (429, 5xx, timeouts, IOException)
+         * para clasificar un Result como error de red y no como "omitida".
+         */
+        private val NET_ERROR_REGEX = Regex(
+            "HTTP 429|HTTP 5\\d\\d|SocketTimeout|SocketException|ConnectException|" +
+                "IOException|timeout|timed out|error red",
+            RegexOption.IGNORE_CASE
+        )
     }
+
+    /** ¿El mensaje de diagnóstico describe un fallo de red/HTTP transitorio? */
+    private fun looksLikeNetworkError(msg: String?): Boolean =
+        !msg.isNullOrBlank() && NET_ERROR_REGEX.containsMatchIn(msg)
 
     fun download(
         track: TidalApiClient.SearchResult,
@@ -160,6 +182,9 @@ class TidalDownloader(
             )
             if (orig.success) return orig
             if (orig.skipped) return orig
+            // Fallo de red/HTTP persistente (429/5xx/timeout tras reintentos):
+            // no martillar con las alternativas; la UI debe verlo como error.
+            if (orig.networkError) return orig
 
             // 2) Búsqueda automática de alternativa .flac en máxima calidad.
             val candidates = try {
@@ -190,12 +215,15 @@ class TidalDownloader(
                     )
                 }
                 if (r.skipped) return r
+                if (r.networkError) return r
             }
 
-            // 3) Ninguna alternativa dio .flac → omitir sin escribir nada.
+            // 3) Ninguna alternativa dio .flac → omitir sin escribir nada
+            //    (skip REAL: la pista no tiene FLAC disponible).
             return Result(
                 false, null, null, requestedQuality, "—", false,
-                "omitida (sin .flac tras $tried alts · orig: ${orig.message})"
+                "omitida (sin .flac tras $tried alts · orig: ${orig.message})",
+                skipped = true
             )
         } finally {
             TidalDownloadGuard.release(guardKeys)
@@ -226,6 +254,7 @@ class TidalDownloader(
         val cascade = TidalParsers.flacCascadeFor(requestedQuality)
         val firstQ = cascade.first()
         val diags = ArrayList<String>()
+        var netError = false
         val tags = FlacMuxer.VorbisTags(
             title = title,
             artist = artist,
@@ -236,6 +265,9 @@ class TidalDownloader(
             onProgress(Progress("info", 0))
             val info = api.getPlaybackInfo(session, trackId, q)
             if (info == null) {
+                if (api.lastErrorIsNetwork || looksLikeNetworkError(api.lastError)) {
+                    netError = true
+                }
                 diags.add("$q: playbackinfo HTTP/API ${api.lastError ?: "?"}")
                 continue
             }
@@ -255,10 +287,22 @@ class TidalDownloader(
             }
             diags.add("$q: ${outcome.detail} mime=${info.manifestMimeType}")
         }
-        return Result(
-            false, null, null, requestedQuality, "—", false,
-            diags.joinToString(" | ")
-        )
+        val joined = diags.joinToString(" | ")
+        return if (netError || looksLikeNetworkError(joined)) {
+            // Fallo de red/HTTP (429/5xx/timeout): la pista PUEDE existir en
+            // FLAC; sólo no se pudo contactar. Nunca es un "skip".
+            Result(
+                false, null, null, requestedQuality, "—", false,
+                "error red/HTTP: $joined",
+                skipped = false, networkError = true
+            )
+        } else {
+            Result(
+                false, null, null, requestedQuality, "—", false,
+                joined,
+                skipped = false
+            )
+        }
     }
 
     // --- Producción de FLAC (BTS o DASH), con motivo exacto ---

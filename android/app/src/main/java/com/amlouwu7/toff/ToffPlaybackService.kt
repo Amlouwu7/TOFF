@@ -129,7 +129,9 @@ class ToffPlaybackService : Service() {
         }
 
         repository = LibraryRepository(this)
-        coverManager = CoverArtManager(this)
+        // Singleton compartido con MainActivity: una sola caché LRU de
+        // Bitmaps en RAM (antes cada componente duplicaba los bitmaps).
+        coverManager = CoverArtManager.getInstance(this)
         engine = PlaybackEngine(this)
         engine.addListener(engineListener)
 
@@ -644,6 +646,15 @@ class ToffPlaybackService : Service() {
                 refreshNotification(force = true)
             }
         }
+    }
+
+    /**
+     * Presión de memoria del sistema: libera la caché LRU de carátulas
+     * (compartida con MainActivity) para no crecer sin límite.
+     */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::coverManager.isInitialized) coverManager.trimMemory(level)
     }
 
     override fun onDestroy() {
