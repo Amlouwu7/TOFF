@@ -15,6 +15,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 
 /**
@@ -79,6 +80,13 @@ class TidalDownloader(
     private val auth: TidalAuthManager,
     private val api: TidalApiClient
 ) {
+
+    /**
+     * Secuencia única por archivo temporal. Combinada con [System.nanoTime]
+     * garantiza cero colisiones de nombres (toff_raw_/toff_dl_/toff_dash_)
+     * entre hilos de descarga simultáneos.
+     */
+    private val tempSeq = AtomicLong(0)
 
     data class Progress(
         val phase: String,
@@ -320,8 +328,8 @@ class TidalDownloader(
                     val isFmp4 = headLen >= 8 && looksLikeMp4Box(head, 4)
 
                     if (isFlac) {
-                        val raw = File(context.cacheDir, "toff_raw_${System.nanoTime()}.flac")
-                        val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
+                        val raw = File(context.cacheDir, "toff_raw_${System.nanoTime()}_${tempSeq.incrementAndGet()}.flac")
+                        val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}_${tempSeq.incrementAndGet()}.flac")
                         tempRaw = raw
                         tempFlac = flac
                         raw.outputStream().buffered().use { out ->
@@ -355,7 +363,7 @@ class TidalDownloader(
                     val codecFlacOrEmpty = codec.isNullOrBlank() || TidalParsers.codecsLooksFlac(codec)
                     if (isFmp4 && codecFlacOrEmpty) {
                         // fMP4 con códec flac/vacío → remux a .flac nativo antes de descartar.
-                        val fmp4 = File(context.cacheDir, "toff_dl_${System.nanoTime()}.fmp4")
+                        val fmp4 = File(context.cacheDir, "toff_dl_${System.nanoTime()}_${tempSeq.incrementAndGet()}.fmp4")
                         tempFmp4 = fmp4
                         fmp4.outputStream().buffered().use { out ->
                             out.write(head, 0, headLen)
@@ -366,7 +374,7 @@ class TidalDownloader(
                                 null, "BTS fMP4 demasiado grande (>${MAX_FMP4_BYTES} B)"
                             )
                         }
-                        val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
+                        val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}_${tempSeq.incrementAndGet()}.flac")
                         tempFlac = flac
                         val outcome = FlacMuxer.remuxDetailedToFile(fmp4, flac, tags)
                         fmp4.delete()
@@ -431,12 +439,12 @@ class TidalDownloader(
         if (plan.codecs != null && !TidalParsers.codecsLooksFlac(plan.codecs)) {
             return FlacOutcome(null, "DASH: códec no-FLAC (${plan.codecs})")
         }
-        val fmp4 = File(context.cacheDir, "toff_dash_${System.nanoTime()}.fmp4")
+        val fmp4 = File(context.cacheDir, "toff_dash_${System.nanoTime()}_${tempSeq.incrementAndGet()}.fmp4")
         var tempFlac: File? = null
         try {
             val err = downloadDashToFile(session, plan, fmp4, onProgress)
             if (err != null) return FlacOutcome(null, "DASH: $err")
-            val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}.flac")
+            val flac = File(context.cacheDir, "toff_dl_${System.nanoTime()}_${tempSeq.incrementAndGet()}.flac")
             tempFlac = flac
             val outcome = FlacMuxer.remuxDetailedToFile(fmp4, flac, tags)
             if (!outcome.ok) {

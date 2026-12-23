@@ -4,6 +4,7 @@ import android.Manifest
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
+import android.app.ActivityManager
 import androidx.appcompat.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -38,10 +39,12 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.text.Editable
 import android.text.Spannable
 import android.text.SpannableStringBuilder
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.util.Log
@@ -60,6 +63,7 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
@@ -87,6 +91,11 @@ import com.amlouwu7.toff.tidal.TidalAuthManager
 import com.amlouwu7.toff.tidal.TidalDownloadGuard
 import com.amlouwu7.toff.tidal.TidalDownloader
 import com.amlouwu7.toff.tidal.TidalParsers
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * UI nativa OLED Negro/Rojo fiel a las capturas originales (toff_1..4.png) y a
@@ -203,9 +212,16 @@ class MainActivity : AppCompatActivity() {
 
     // --- TIDAL / preferencias ---
     private val prefs by lazy { getSharedPreferences("toff_prefs", Context.MODE_PRIVATE) }
+
+    @Volatile
     private var tidalAuth: TidalAuthManager? = null
+
+    @Volatile
     private var tidalApi: TidalApiClient? = null
+
+    @Volatile
     private var tidalDownloader: TidalDownloader? = null
+    private val tidalMgrLock = Any()
     private var pendingTidalLogin: TidalAuthManager.PendingLogin? = null
     private val tidalQualityValues = listOf(
         TidalDownloader.Q_HIRESS, TidalDownloader.Q_LOSSLESS, TidalDownloader.Q_LOW
@@ -214,6 +230,28 @@ class MainActivity : AppCompatActivity() {
     private var tvTidalProgress: TextView? = null
     private var llTidalResults: LinearLayout? = null
     private var spTidalQuality: Spinner? = null
+    private var tvTidalBatchSummary: TextView? = null
+    private var pbTidalBatch: ProgressBar? = null
+    private var tvTidalActiveHeader: TextView? = null
+    private var llTidalActive: LinearLayout? = null
+
+    /** Snapshot de una descarga activa en paralelo (barras reales del panel). */
+    private data class ActiveDownload(
+        val title: String,
+        val phase: String,
+        val percent: Int,
+        val bytesDone: Long,
+        val bytesTotal: Long
+    )
+
+    /** Slot de vistas reutilizable por descarga activa simultánea (máx. 4). */
+    private class TidalActiveSlot(
+        val container: LinearLayout,
+        val label: TextView,
+        val bar: ProgressBar
+    )
+
+    private val tidalActiveSlots = ArrayList<TidalActiveSlot>()
 
     private val uiListener = object : PlaybackEngine.Listener {
         override fun onTrackStarted(track: Track, format: PcmFormat?, backend: com.amlouwu7.toff.audio.AudioOutputBackend?) {
@@ -2171,15 +2209,23 @@ class MainActivity : AppCompatActivity() {
 
     // ================= TIDAL (cliente nativo + descargas) =================
 
+    // Lazy thread-safe: los workers del pool concurrente pueden pedir el
+    // downloader a la vez que la UI.
     private fun tidalAuthMgr(): TidalAuthManager =
-        tidalAuth ?: TidalAuthManager(this).also { tidalAuth = it }
+        tidalAuth ?: synchronized(tidalMgrLock) {
+            tidalAuth ?: TidalAuthManager(this).also { tidalAuth = it }
+        }
 
     private fun tidalApiMgr(): TidalApiClient =
-        tidalApi ?: TidalApiClient().also { tidalApi = it }
+        tidalApi ?: synchronized(tidalMgrLock) {
+            tidalApi ?: TidalApiClient().also { tidalApi = it }
+        }
 
     private fun tidalDownloaderMgr(): TidalDownloader =
-        tidalDownloader ?: TidalDownloader(this, tidalAuthMgr(), tidalApiMgr())
-            .also { tidalDownloader = it }
+        tidalDownloader ?: synchronized(tidalMgrLock) {
+            tidalDownloader ?: TidalDownloader(this, tidalAuthMgr(), tidalApiMgr())
+                .also { tidalDownloader = it }
+        }
 
     private fun showTidalDialog() {
         val view = layoutInflater.inflate(R.layout.tidal_panel, null)
@@ -2187,6 +2233,20 @@ class MainActivity : AppCompatActivity() {
         tvTidalProgress = view.findViewById(R.id.tv_tidal_progress)
         llTidalResults = view.findViewById(R.id.ll_tidal_results)
         spTidalQuality = view.findViewById(R.id.sp_tidal_quality)
+        tvTidalBatchSummary = view.findViewById(R.id.tv_tidal_batch_summary)
+        pbTidalBatch = view.findViewById(R.id.pb_tidal_batch)
+        tvTidalActiveHeader = view.findViewById(R.id.tv_tidal_active_header)
+        llTidalActive = view.findViewById(R.id.ll_tidal_active)
+        // El diálogo se re-infla en cada apertura: los slots anteriores apuntan
+        // a vistas huérfanas del diálogo previo.
+        tidalActiveSlots.clear()
+        llTidalActive?.removeAllViews()
+        tvTidalBatchSummary?.visibility = View.GONE
+        pbTidalBatch?.visibility = View.GONE
+        pbTidalBatch?.progress = 0
+        tvTidalActiveHeader?.visibility = View.GONE
+        llTidalActive?.visibility = View.GONE
+        themeTidalProgressBars()
         val etClientId = view.findViewById<EditText>(R.id.et_tidal_client_id)
         val etSearch = view.findViewById<EditText>(R.id.et_tidal_search)
         val btnLogin = view.findViewById<Button>(R.id.btn_tidal_login)
@@ -2378,6 +2438,146 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Concurrencia de descargas TIDAL adaptada al hardware del dispositivo.
+     *
+     * Tope estricto de 1..4 hilos: más satura CPU/I/O, ralentiza el uso
+     * cotidiano y arriesga HTTP 429 (rate limiting) por parte de TIDAL.
+     */
+    private fun computeDownloadConcurrency(): Int {
+        return try {
+            val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val mem = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mem)
+            val isLowRam = am?.isLowRamDevice == true || mem.lowMemory
+            val totalRamGb = mem.totalMem / (1024.0 * 1024.0 * 1024.0)
+            val availRamGb = mem.availMem / (1024.0 * 1024.0 * 1024.0)
+            when {
+                isLowRam || totalRamGb < 3.5 || cores <= 2 -> 1
+                totalRamGb < 6.0 || cores <= 4 || availRamGb < 1.5 -> 2
+                totalRamGb < 10.0 || cores <= 6 -> 3
+                totalRamGb >= 10.0 && cores >= 8 && availRamGb >= 2.0 -> 4
+                else -> 3
+            }
+        } catch (_: Throwable) {
+            2
+        }.coerceIn(1, 4)
+    }
+
+    /** Tamaño legible (B / KB / MB) para los progresos de TIDAL. */
+    private fun fmtBytes(bytes: Long): String = when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format("%.0f KB", bytes / 1024.0)
+        else -> String.format("%.1f MB", bytes / 1048576.0)
+    }
+
+    /**
+     * progressDrawable horizontal con el tema dinámico aplicado: riel neutro,
+     * secondary en [dim] y relleno en [primary] (misma receta que la seekbar
+     * principal, para que las barras del panel TIDAL sigan la paleta actual).
+     */
+    private fun buildTidalProgressDrawable(primary: Int, dim: Int): LayerDrawable {
+        val track = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpPx(1f)
+            setColor(0xFF2A2A2A.toInt())
+        }
+        val secondary = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpPx(1f)
+            setColor(dim)
+        }
+        val progress = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpPx(1f)
+            setColor(primary)
+        }
+        val secondaryClip = ClipDrawable(secondary, Gravity.START, ClipDrawable.HORIZONTAL)
+        val progressClip = ClipDrawable(progress, Gravity.START, ClipDrawable.HORIZONTAL)
+        val layer = LayerDrawable(arrayOf<Drawable>(track, secondaryClip, progressClip))
+        layer.setId(0, android.R.id.background)
+        layer.setId(1, android.R.id.secondaryProgress)
+        layer.setId(2, android.R.id.progress)
+        for (i in 0 until 3) {
+            layer.setLayerHeight(i, dpInt(2f))
+            layer.setLayerGravity(i, Gravity.CENTER_VERTICAL)
+        }
+        return layer
+    }
+
+    /** Aplica currentPalette.primary/dim a pb_tidal_batch y a las barras activas. */
+    private fun themeTidalProgressBars() {
+        val primary = currentPalette.primary
+        val dim = currentPalette.dim
+        pbTidalBatch?.progressDrawable = buildTidalProgressDrawable(primary, dim)
+        for (slot in tidalActiveSlots) {
+            slot.bar.progressDrawable = buildTidalProgressDrawable(primary, dim)
+        }
+    }
+
+    /** Crea (bajo demanda) y devuelve el slot [index] de barra activa. */
+    private fun tidalActiveSlotAt(index: Int): TidalActiveSlot? {
+        val ll = llTidalActive ?: return null
+        while (tidalActiveSlots.size <= index) {
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dpInt(2f), 0, dpInt(2f))
+            }
+            val label = TextView(this).apply {
+                setTextColor(0xFFEEEEEE.toInt())
+                setTextSize(11f)
+                typeface = Typeface.MONOSPACE
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dpInt(6f)
+                ).apply { topMargin = dpInt(2f) }
+                progressDrawable = buildTidalProgressDrawable(
+                    currentPalette.primary, currentPalette.dim
+                )
+            }
+            container.addView(label)
+            container.addView(bar)
+            ll.addView(container)
+            tidalActiveSlots.add(TidalActiveSlot(container, label, bar))
+        }
+        return tidalActiveSlots[index]
+    }
+
+    /**
+     * Pinta una barra horizontal real por cada descarga activa simultánea
+     * (máx. 4 filas compactas, vistas reutilizadas por slot). Debe llamarse
+     * en el hilo de UI.
+     */
+    private fun renderTidalActive(snapshot: Map<Int, ActiveDownload>) {
+        val ll = llTidalActive ?: return
+        val entries = snapshot.entries.sortedBy { it.key }
+        val visible = entries.isNotEmpty()
+        ll.visibility = if (visible) View.VISIBLE else View.GONE
+        tvTidalActiveHeader?.visibility = if (visible) View.VISIBLE else View.GONE
+        for ((slotIdx, entry) in entries.withIndex()) {
+            val slot = tidalActiveSlotAt(slotIdx) ?: continue
+            val a = entry.value
+            val size = when {
+                a.bytesTotal > 0L -> " (${fmtBytes(a.bytesDone)}/${fmtBytes(a.bytesTotal)})"
+                a.bytesDone > 0L -> " (${fmtBytes(a.bytesDone)})"
+                else -> ""
+            }
+            val pct = if (a.percent >= 0) " ${a.percent}%" else ""
+            slot.label.text = "[${entry.key + 1}] ${a.title} • ${a.phase}$pct$size"
+            slot.bar.progress =
+                if (a.percent >= 0) (a.percent * 10).coerceIn(0, 1000) else 0
+            slot.container.visibility = View.VISIBLE
+        }
+        for (i in entries.size until tidalActiveSlots.size) {
+            tidalActiveSlots[i].container.visibility = View.GONE
+        }
+    }
+
     private fun downloadTidalBatch(
         results: List<TidalApiClient.SearchResult>,
         quality: String
@@ -2390,104 +2590,152 @@ class MainActivity : AppCompatActivity() {
             val safTree = prefs.getString("saf_tree_uri", null)?.let { Uri.parse(it) }
             val batch = results.toList()
             val tracksSnapshot = tracks.toList()
+            val concurrency = computeDownloadConcurrency()
+            tvTidalBatchSummary?.visibility = View.VISIBLE
+            pbTidalBatch?.visibility = View.VISIBLE
+            pbTidalBatch?.progress = 0
+            themeTidalProgressBars()
             Thread {
-                var ok = 0
-                var skipped = 0
-                var failed = 0
+                val ok = AtomicInteger(0)
+                val skipped = AtomicInteger(0)
+                val failed = AtomicInteger(0)
+                val completed = AtomicInteger(0)
                 val logLines = ArrayList<String>(MAX_BATCH_LOG_LINES + 1)
+                val logLock = Any()
                 fun addLog(line: String) {
-                    logLines.add(line)
-                    while (logLines.size > MAX_BATCH_LOG_LINES) logLines.removeAt(0)
+                    synchronized(logLock) {
+                        logLines.add(line)
+                        while (logLines.size > MAX_BATCH_LOG_LINES) logLines.removeAt(0)
+                    }
                 }
-                fun renderLog(active: String? = null): String = buildString {
-                    append("Lote ($quality): ${batch.size} pistas\n")
-                    for (line in logLines) append(line).append('\n')
-                    if (!active.isNullOrBlank()) append(active)
+                fun renderLog(): String = synchronized(logLock) {
+                    buildString {
+                        append("Lote ($quality): ${batch.size} pistas\n")
+                        for (line in logLines) append(line).append('\n')
+                    }
                 }
-                var lastProgressKey = ""
-                var lastProgressAt = 0L
-                var lastPostedText = ""
-                fun postProgress(active: String) {
-                    val text = renderLog(active)
-                    if (text == lastPostedText) return
-                    lastPostedText = text
-                    runOnUiThread { tvTidalProgress?.text = text }
+                // Pistas que se están descargando en paralelo en este instante.
+                val active = ConcurrentHashMap<Int, ActiveDownload>()
+                // Throttle de UI por hilo worker (~200 ms) para no ahogar el
+                // hilo principal con las actualizaciones de cada descarga.
+                val lastUiPost = ConcurrentHashMap<String, Long>()
+                fun postUi(force: Boolean) {
+                    val workerKey = Thread.currentThread().name
+                    val now = SystemClock.elapsedRealtime()
+                    val last = lastUiPost[workerKey] ?: 0L
+                    if (!force && now - last < 200L) return
+                    lastUiPost[workerKey] = now
+                    val done = completed.get()
+                    val total = batch.size.coerceAtLeast(1)
+                    val pct = (done * 100) / total
+                    val summary = "Lote: $done/${batch.size} ($pct%) • $concurrency hilos • " +
+                        "ok:${ok.get()} om:${skipped.get()} err:${failed.get()}"
+                    val logText = renderLog()
+                    val activeSnapshot = HashMap<Int, ActiveDownload>(active)
+                    runOnUiThread {
+                        tvTidalBatchSummary?.text = summary
+                        pbTidalBatch?.progress = (done * 1000) / total
+                        tvTidalProgress?.text = logText
+                        renderTidalActive(activeSnapshot)
+                    }
                 }
+                var executor: ExecutorService? = null
                 try {
                     val libraryKeys = tracksSnapshot.mapTo(HashSet()) { t ->
                         MediaStoreAudioWriter.normalizeName(t.title) + "\u0000" +
                             MediaStoreAudioWriter.normalizeName(t.artist)
                     }
-                    val seenIds = HashSet<Long>()
-                    val seenNames = HashSet<String>()
+                    val seenIds = ConcurrentHashMap.newKeySet<Long>()
+                    val seenNames = ConcurrentHashMap.newKeySet<String>()
+                    executor = Executors.newFixedThreadPool(concurrency)
                     for ((idx, r) in batch.withIndex()) {
-                        val tag = "[${idx + 1}/${batch.size}]"
-                        val expectedName = MediaStoreAudioWriter.cleanFileName(
-                            r.artist, r.title, "flac"
-                        )
-                        val dupId = !seenIds.add(r.trackId)
-                        val dupName = !seenNames.add(
-                            MediaStoreAudioWriter.normalizeName(expectedName)
-                        )
-                        val libraryKey =
-                            MediaStoreAudioWriter.normalizeName(r.title) + "\u0000" +
-                                MediaStoreAudioWriter.normalizeName(r.artist)
-                        val exists = libraryKey in libraryKeys ||
-                            dupId || dupName ||
-                            MediaStoreAudioWriter.existsAudio(this, expectedName, safTree)
-                        if (exists) {
-                            skipped++
-                            addLog("$tag ↷ ya existe/duplicada: ${r.title}")
-                            postProgress("")
-                            continue
-                        }
-                        postProgress("$tag ⬇ ${r.title}…")
-                        val res = tidalDownloaderMgr().download(r, quality, safTree) progress@{ p ->
-                            val txt = if (p.percent >= 0) {
-                                "${p.phase} ${p.percent}% (${p.bytesDone / 1048576}/${p.bytesTotal / 1048576} MB)"
-                            } else {
-                                "${p.phase} ${p.bytesDone / 1048576} MB"
+                        executor.execute {
+                            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                            val tag = "[${idx + 1}/${batch.size}]"
+                            try {
+                                val expectedName = MediaStoreAudioWriter.cleanFileName(
+                                    r.artist, r.title, "flac"
+                                )
+                                val dupId = !seenIds.add(r.trackId)
+                                val dupName = !seenNames.add(
+                                    MediaStoreAudioWriter.normalizeName(expectedName)
+                                )
+                                val libraryKey =
+                                    MediaStoreAudioWriter.normalizeName(r.title) + "\u0000" +
+                                        MediaStoreAudioWriter.normalizeName(r.artist)
+                                val exists = libraryKey in libraryKeys ||
+                                    dupId || dupName ||
+                                    MediaStoreAudioWriter.existsAudio(this, expectedName, safTree)
+                                if (exists) {
+                                    skipped.incrementAndGet()
+                                    addLog("$tag ↷ ya existe/duplicada: ${r.title}")
+                                    return@execute
+                                }
+                                active[idx] = ActiveDownload(r.title, "inicio", -1, 0L, 0L)
+                                postUi(force = true)
+                                val res = tidalDownloaderMgr().download(r, quality, safTree) { p ->
+                                    active[idx] = ActiveDownload(
+                                        r.title, p.phase, p.percent, p.bytesDone, p.bytesTotal
+                                    )
+                                    postUi(force = false)
+                                }
+                                if (res.success) {
+                                    ok.incrementAndGet()
+                                    addLog("$tag ✓ ${res.fileName ?: r.title} (${res.realQuality})")
+                                } else if (res.skipped) {
+                                    skipped.incrementAndGet()
+                                    addLog("$tag ↷ ${r.title}: ${res.message}")
+                                } else {
+                                    failed.incrementAndGet()
+                                    addLog("$tag ✗ ${r.title}: ${res.message}")
+                                }
+                            } catch (t: Throwable) {
+                                failed.incrementAndGet()
+                                addLog(
+                                    "$tag ✗ ${r.title}: ${t.javaClass.simpleName}: " +
+                                        "${t.message ?: "sin detalle"}"
+                                )
+                            } finally {
+                                active.remove(idx)
+                                completed.incrementAndGet()
+                                postUi(force = true)
                             }
-                            val key = "${p.phase}|${p.percent}"
-                            val now = SystemClock.elapsedRealtime()
-                            if (key == lastProgressKey && now - lastProgressAt < 400L) {
-                                return@progress
-                            }
-                            if (now - lastProgressAt < 120L && p.percent != 100) {
-                                return@progress
-                            }
-                            lastProgressKey = key
-                            lastProgressAt = now
-                            postProgress("$tag $txt")
                         }
-                        if (res.success) {
-                            ok++
-                            addLog("$tag ✓ ${res.fileName ?: r.title} (${res.realQuality})")
-                        } else if (res.skipped) {
-                            skipped++
-                            addLog("$tag ↷ ${r.title}: ${res.message}")
-                        } else {
-                            failed++
-                            addLog("$tag ✗ ${r.title}: ${res.message}")
-                        }
-                        postProgress("")
                     }
-                    addLog("Fin lote: $ok descargadas · $skipped omitidas (existentes) · $failed fallidas")
+                    executor.shutdown()
+                    if (!executor.awaitTermination(24, TimeUnit.HOURS)) {
+                        executor.shutdownNow()
+                    }
+                    executor = null
+                    addLog(
+                        "Fin lote: ${ok.get()} descargadas · ${skipped.get()} omitidas " +
+                            "(existentes) · ${failed.get()} fallidas"
+                    )
                     val finalText = renderLog()
                     runOnUiThread {
                         tvTidalProgress?.text = finalText
-                        if (ok > 0) {
-                            Toast.makeText(this, "Lote completo: $ok descargadas", Toast.LENGTH_LONG).show()
+                        tvTidalBatchSummary?.text =
+                            "Lote: ${batch.size}/${batch.size} (100%) • $concurrency hilos • " +
+                                "ok:${ok.get()} om:${skipped.get()} err:${failed.get()}"
+                        pbTidalBatch?.progress = 1000
+                        renderTidalActive(emptyMap())
+                        if (ok.get() > 0) {
+                            Toast.makeText(
+                                this, "Lote completo: ${ok.get()} descargadas",
+                                Toast.LENGTH_LONG
+                            ).show()
                             refreshLibraryAfterDownload()
                         }
                     }
                 } catch (t: Throwable) {
                     Log.e(TAG, "downloadTidalBatch falló", t)
+                    executor?.shutdownNow()
                     val msg = "Lote interrumpido: ${t.javaClass.simpleName}: ${t.message ?: "sin detalle"}"
                     addLog(msg)
                     val finalText = renderLog()
                     runOnUiThread {
                         tvTidalProgress?.text = finalText
+                        renderTidalActive(emptyMap())
                         Toast.makeText(this, msg.take(160), Toast.LENGTH_LONG).show()
                     }
                 } finally {
@@ -2538,7 +2786,13 @@ class MainActivity : AppCompatActivity() {
         }
         try {
             tvTidalProgress?.text = "Iniciando descarga ($quality)…"
+            tvTidalBatchSummary?.visibility = View.VISIBLE
+            tvTidalBatchSummary?.text = "Descarga: ${r.title}"
+            pbTidalBatch?.visibility = View.VISIBLE
+            pbTidalBatch?.progress = 0
+            themeTidalProgressBars()
             val safTree = prefs.getString("saf_tree_uri", null)?.let { Uri.parse(it) }
+            var lastPost = 0L
             Thread {
                 try {
                     val expectedName = MediaStoreAudioWriter.cleanFileName(
@@ -2547,6 +2801,7 @@ class MainActivity : AppCompatActivity() {
                     if (MediaStoreAudioWriter.existsAudio(this, expectedName, safTree)) {
                         runOnUiThread {
                             tvTidalProgress?.text = "Omitida: ya existe $expectedName"
+                            pbTidalBatch?.progress = 1000
                             Toast.makeText(
                                 this, "Ya existe: $expectedName", Toast.LENGTH_SHORT
                             ).show()
@@ -2554,15 +2809,28 @@ class MainActivity : AppCompatActivity() {
                         return@Thread
                     }
                     val res = tidalDownloaderMgr().download(r, quality, safTree) { p ->
-                        val txt = if (p.percent >= 0) {
-                            "${p.phase} ${p.percent}% (${p.bytesDone / 1048576} MB / ${p.bytesTotal / 1048576} MB)"
-                        } else {
-                            "${p.phase} ${p.bytesDone / 1048576} MB"
+                        val txt = when {
+                            p.percent >= 0 && p.bytesTotal > 0L ->
+                                "${p.phase} ${p.percent}% " +
+                                    "(${fmtBytes(p.bytesDone)}/${fmtBytes(p.bytesTotal)})"
+                            p.bytesDone > 0L -> "${p.phase} ${fmtBytes(p.bytesDone)}"
+                            else -> p.phase
                         }
-                        runOnUiThread { tvTidalProgress?.text = txt }
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastPost < 200L && p.percent != 100) return@download
+                        lastPost = now
+                        val pct = p.percent
+                        runOnUiThread {
+                            tvTidalProgress?.text = txt
+                            tvTidalBatchSummary?.text =
+                                "Descarga: ${r.title} • ${p.phase}" +
+                                    (if (pct >= 0) " $pct%" else "")
+                            if (pct >= 0) pbTidalBatch?.progress = (pct * 10).coerceIn(0, 1000)
+                        }
                     }
                     runOnUiThread {
                         tvTidalProgress?.text = res.message
+                        pbTidalBatch?.progress = 1000
                         if (res.success) {
                             Toast.makeText(
                                 this, "Descarga completa: ${res.fileName}", Toast.LENGTH_LONG
@@ -2579,6 +2847,7 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         val msg = "Descarga falló: ${t.javaClass.simpleName}: ${t.message ?: "sin detalle"}"
                         tvTidalProgress?.text = msg
+                        pbTidalBatch?.progress = 1000
                         Toast.makeText(this, msg.take(160), Toast.LENGTH_LONG).show()
                     }
                 } finally {

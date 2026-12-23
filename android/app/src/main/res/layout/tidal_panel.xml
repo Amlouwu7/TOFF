@@ -109,6 +109,47 @@
             android:fontFamily="monospace" />
 
         <TextView
+            android:id="@+id/tv_tidal_batch_summary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:fontFamily="monospace"
+            android:text=""
+            android:textColor="#EB2337"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <ProgressBar
+            android:id="@+id/pb_tidal_batch"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="10dp"
+            android:layout_marginTop="6dp"
+            android:max="1000"
+            android:progress="0"
+            android:progressDrawable="@drawable/seekbar_toff"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/tv_tidal_active_header"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:fontFamily="monospace"
+            android:text="Descargas activas"
+            android:textColor="#8C1623"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:id="@+id/ll_tidal_active"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:orientation="vertical"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/tv_tidal_progress"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
