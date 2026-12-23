@@ -456,12 +456,14 @@
                 android:textSize="10sp" />
     </LinearLayout>
 
-    <!-- Descargas en lote visibles sin abrir el menú ≡ -->
+    <!-- Bit-Perfect ([BP]) centrado: alterna USB Direct / Android 14 bit-perfect
+         frente a AudioTrack estándar. Las descargas en lote de letras/carátulas
+         siguen en el menú ≡ de Utilidades. -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="#000000"
-        android:gravity="center_vertical"
+        android:gravity="center"
         android:orientation="horizontal"
         android:paddingStart="8dp"
         android:paddingTop="1dp"
@@ -469,36 +471,21 @@
         android:paddingBottom="1dp">
 
         <TextView
-            android:id="@+id/btn_dl_lyrics"
+            android:id="@+id/btn_bit_perfect"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:background="@drawable/bg_toggle_active"
             android:clickable="true"
             android:focusable="true"
             android:fontFamily="monospace"
-            android:paddingStart="6dp"
-            android:paddingTop="3dp"
-            android:paddingEnd="6dp"
-            android:paddingBottom="3dp"
-            android:text="[DL:Let]"
-            android:textColor="#EB2337"
-            android:textSize="10sp" />
-
-        <TextView
-            android:id="@+id/btn_dl_covers"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/bg_toggle_active"
-            android:clickable="true"
-            android:focusable="true"
-            android:fontFamily="monospace"
-            android:paddingStart="6dp"
-            android:paddingTop="3dp"
-            android:paddingEnd="6dp"
-            android:paddingBottom="3dp"
-            android:text="[DL:Car]"
-            android:textColor="#EB2337"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:singleLine="true"
+            android:text="[BP]"
+            android:textColor="#EEEEEE"
             android:textSize="10sp" />
     </LinearLayout>
 

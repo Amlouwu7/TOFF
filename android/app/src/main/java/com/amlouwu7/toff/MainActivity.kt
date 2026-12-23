@@ -89,15 +89,14 @@ import com.amlouwu7.toff.tidal.TidalDownloader
 import com.amlouwu7.toff.tidal.TidalParsers
 
 /**
- * UI nativa OLED Negro/Rojo fiel a las capturas originales (toff_1..4.png) y a
- * alpine/toff_ui.py, sin root ni Python:
+ * UI nativa OLED Negro/Rojo (sin root, sin Python, 100 % Kotlin):
  *  - Tarjeta Now Playing (carátula real o placeholder terminal, título/artista/
  *    álbum, especificación de audio real y estado de cola).
  *  - Seekbar interactiva, botones terminal con corchetes ([Rnd] [Lop] [Let]
- *    [Sig] [/]), volumen hardware DAC en pasos de 5%.
+ *    [Sig] [/] y [BP] Bit-Perfect centrado), volumen hardware DAC en pasos de 5%.
  *  - Área inferior con Biblioteca / Letras sincronizadas / Siguientes / Filtro.
- *  - Utilidades no-root discretas en menú: USB Direct, Info USB, ↻, 📁, TIDAL,
- *    descarga en lote de letras y carátulas.
+ *  - Utilidades no-root discretas en menú ≡: USB Direct, Info USB, ↻, 📁, TIDAL
+ *    y descarga en lote de letras y carátulas.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -143,8 +142,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnLyrics: TextView
     private lateinit var btnUpcoming: TextView
     private lateinit var btnSearch: TextView
-    private lateinit var btnDlLyrics: TextView
-    private lateinit var btnDlCovers: TextView
+    private lateinit var btnBitPerfect: TextView
     private lateinit var tvBatchLine: TextView
 
     // --- Vistas de contenido ---
@@ -403,8 +401,7 @@ class MainActivity : AppCompatActivity() {
         btnLyrics = findViewById(R.id.btn_lyrics)
         btnUpcoming = findViewById(R.id.btn_upcoming)
         btnSearch = findViewById(R.id.btn_search)
-        btnDlLyrics = findViewById(R.id.btn_dl_lyrics)
-        btnDlCovers = findViewById(R.id.btn_dl_covers)
+        btnBitPerfect = findViewById(R.id.btn_bit_perfect)
         tvBatchLine = findViewById(R.id.tv_batch_line)
 
         libraryView = findViewById(R.id.library_view)
@@ -452,8 +449,18 @@ class MainActivity : AppCompatActivity() {
         btnLyrics.setOnClickListener { toggleContent(ContentMode.LYRICS) }
         btnUpcoming.setOnClickListener { toggleContent(ContentMode.UPCOMING) }
         btnSearch.setOnClickListener { toggleSearch() }
-        btnDlLyrics.setOnClickListener { toggleBatchLyrics() }
-        btnDlCovers.setOnClickListener { toggleBatchCovers() }
+        btnBitPerfect.setOnClickListener {
+            val eng = service?.playbackEngine()
+            if (eng != null) {
+                val enabled = eng.toggleBitPerfect()
+                Toast.makeText(
+                    this,
+                    if (enabled) "Bit-Perfect: ON" else "Bit-Perfect: OFF",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refreshStatus()
+            }
+        }
 
         listTracks.setOnItemClickListener { _, _, position, _ ->
             val tr = filteredTracks.getOrNull(position) ?: return@setOnItemClickListener
@@ -789,6 +796,7 @@ class MainActivity : AppCompatActivity() {
         action(btnLyrics, contentMode == ContentMode.LYRICS)
         action(btnUpcoming, contentMode == ContentMode.UPCOMING)
         action(btnSearch, searchActive || searchQuery.isNotEmpty())
+        action(btnBitPerfect, eng?.bitPerfectEnabled == true)
     }
 
     private fun updateButtonStates() {
@@ -798,14 +806,6 @@ class MainActivity : AppCompatActivity() {
                 accentPrimaryFor(view), accentSelectionFor(view)
             )
         }
-        applyToggleState(
-            btnDlLyrics, true,
-            accentPrimaryFor(btnDlLyrics), accentSelectionFor(btnDlLyrics)
-        )
-        applyToggleState(
-            btnDlCovers, true,
-            accentPrimaryFor(btnDlCovers), accentSelectionFor(btnDlCovers)
-        )
     }
 
     private fun refreshActiveLyricPalette() {

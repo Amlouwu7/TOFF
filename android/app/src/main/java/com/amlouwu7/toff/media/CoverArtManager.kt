@@ -26,8 +26,8 @@ import java.util.concurrent.Executors
  * Carátulas de álbum nativas:
  *  a) incrustada (MediaMetadataRetriever.embeddedPicture / bloque PICTURE FLAC),
  *  b) caché local en filesDir/covers/,
- *  c) descarga en segundo plano con las mismas fuentes que _fetch_cover_bytes()
- *     de alpine/toff_ui.py: Deezer (álbum y canción) + iTunes Search (respaldo).
+ *  c) descarga en segundo plano: Deezer (álbum y canción) + iTunes Search
+ *     (respaldo), con validación de coincidencia artista/álbum/título.
  *
  * Las descargas se aceptan SOLO si un candidato supera la puntuación mínima de
  * coincidencia artista/álbum/título (tras normalizar); si ninguno la supera se

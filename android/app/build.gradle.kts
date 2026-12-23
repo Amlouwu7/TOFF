@@ -14,8 +14,10 @@ android {
         applicationId = "com.amlouwu7.toff"
         minSdk = 26
         targetSdk = 34
-        versionCode = 130
-        versionName = "1.3-apk"
+        // 140 > 130 (versionCode de "1.3-apk") para poder instalar encima sin
+        // INSTALL_FAILED_VERSION_DOWNGRADE.
+        versionCode = 140
+        versionName = "1.0"
         ndk {
             // Solo arm64: el motor usa atomics de 64 bits (atomic_long) que en
             // 32-bit requerirían libatomic; los DAC USB objetivo son arm64.
@@ -56,5 +58,4 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.media:media:1.7.0")
-    implementation("com.github.termux.termux-app:terminal-view:v0.118.0")
 }

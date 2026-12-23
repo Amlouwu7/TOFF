@@ -181,8 +181,19 @@ internal object UsbAudioDevices {
  */
 object AudioBackendSelector {
 
-    fun select(context: Context): AudioOutputBackend {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+    /**
+     * Selecciona el backend "normal" de salida.
+     *
+     * [allowBitPerfect] refleja el interruptor [BP] de la UI: en false se omite
+     * [Android14BitPerfectBackend] (aunque el dispositivo lo soporte) y se
+     * devuelve siempre [AudioTrackBackend]. El modo USB Direct
+     * ([com.amlouwu7.toff.audio.UsbDirectBackend]) se filtra aparte en
+     * [com.amlouwu7.toff.engine.PlaybackEngine].
+     */
+    fun select(context: Context, allowBitPerfect: Boolean = true): AudioOutputBackend {
+        if (allowBitPerfect &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        ) {
             val bitPerfect = Android14BitPerfectBackend(context)
             if (bitPerfect.isAvailable()) return bitPerfect
         }

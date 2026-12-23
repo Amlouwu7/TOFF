@@ -88,6 +88,7 @@ class PlaybackEngine(private val context: Context) {
         private const val KEY_CROSSFADE_ENABLED = "crossfade_enabled"
         private const val KEY_CROSSFADE_DURATION = "crossfade_duration_ms"
         private const val KEY_CROSSFADE_ALLOW_USB = "crossfade_allow_usb"
+        private const val KEY_BIT_PERFECT = "bit_perfect_enabled"
     }
 
     // --- Estado público (lo leen UI/servicio desde su hilo) ---
@@ -128,6 +129,16 @@ class PlaybackEngine(private val context: Context) {
     @Volatile var crossfadeDurationMs: Int = 3000
         private set
     @Volatile var crossfadeAllowOnUsb: Boolean = false
+        private set
+
+    /**
+     * Bit-Perfect activado (botón [BP] de la pantalla principal): true = rutas
+     * bit-perfect (USB Direct UAC1/UAC2 y Android 14 MIXER_BEHAVIOR_BIT_PERFECT)
+     * si el dispositivo lo permite; false = siempre [AudioTrackBackend].
+     * Persistido como "bit_perfect_enabled" en toff_prefs (default true);
+     * [ToffPlaybackService] lo inicializa al crear el motor.
+     */
+    @Volatile var bitPerfectEnabled: Boolean = true
         private set
 
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -286,6 +297,42 @@ class PlaybackEngine(private val context: Context) {
             .putInt(KEY_CROSSFADE_DURATION, safeDuration)
             .putBoolean(KEY_CROSSFADE_ALLOW_USB, allowOnUsb)
             .apply()
+    }
+
+    /**
+     * Activa/desactiva Bit-Perfect (botón [BP]) y persiste
+     * "bit_perfect_enabled" en toff_prefs. Si hay una pista cargada (reproduciendo
+     * o en pausa) fuerza la reapertura limpia de la sesión conservando
+     * [positionMs], de modo que el cambio entre Bit-Perfect (USB Direct /
+     * Android 14) y AudioTrack se aplique de inmediato sin perder la posición.
+     */
+    fun setBitPerfectEnabled(enabled: Boolean) {
+        if (bitPerfectEnabled == enabled) return
+        bitPerfectEnabled = enabled
+        prefs.edit().putBoolean(KEY_BIT_PERFECT, enabled).apply()
+        if (currentTrack != null && state != State.STOPPED) {
+            val keepPos = positionMs
+            // epoch++ invalida la sesión vigente del writer: cierra el backend
+            // anterior y createSession() abre una nueva con el backend que
+            // corresponda al flag. La petición de seek pendiente la consume el
+            // decoder NUEVO (el viejo comprueba epoch antes de
+            // takeSeekRequest), así que la reproducción continúa en keepPos.
+            epoch++
+            synchronized(seekLock) {
+                seekGeneration++
+                seekRequestMs = keepPos
+                positionMs = keepPos
+            }
+            pcmQueue.clear()
+            backendFlushPending = false
+        }
+        notifyStateChanged()
+    }
+
+    /** Alterna Bit-Perfect y devuelve el nuevo estado (para el Toast de UI). */
+    fun toggleBitPerfect(): Boolean {
+        setBitPerfectEnabled(!bitPerfectEnabled)
+        return bitPerfectEnabled
     }
 
     /** Salto directo (toque en biblioteca/cola). Reancla el orden aleatorio si aplica. */
@@ -1115,6 +1162,9 @@ class PlaybackEngine(private val context: Context) {
         track: Track,
         usb: UsbDirectBackend
     ): Session? {
+        // Con [BP] desactivado no se reutiliza nunca el DAC USB: el writer
+        // cierra la sesión anterior y createSession() abre AudioTrack.
+        if (!bitPerfectEnabled) return null
         if (!FlacNativeDecoder.nativeAvailable) return null
         val fn = FlacNativeDecoder()
         var keep = false
@@ -1152,8 +1202,9 @@ class PlaybackEngine(private val context: Context) {
         // dr_flac entrega cada muestra int32 left-aligned (24/32-bit reales, sin
         // truncar) que UsbDirectBackend empaqueta al formato exacto del DAC. Si
         // falta el DAC, el permiso, la librería nativa o la pista no es FLAC, se
-        // cae limpiamente a la ruta MediaCodec de abajo.
-        if (FlacNativeDecoder.nativeAvailable) {
+        // cae limpiamente a la ruta MediaCodec de abajo. Con [BP] desactivado
+        // (bitPerfectEnabled == false) esta ruta se omite por completo.
+        if (bitPerfectEnabled && FlacNativeDecoder.nativeAvailable) {
             val usb = UsbDirectBackend(context)
             if (usb.isAvailable()) {
                 val fn = FlacNativeDecoder()
@@ -1199,8 +1250,9 @@ class PlaybackEngine(private val context: Context) {
             dec.release()
             return null
         }
-        // Selección de backend en tiempo de ejecución, con fallback.
-        var be = AudioBackendSelector.select(context)
+        // Selección de backend en tiempo de ejecución, con fallback. Con [BP]
+        // desactivado el selector omite Android14BitPerfect y usa AudioTrack.
+        var be = AudioBackendSelector.select(context, bitPerfectEnabled)
         if (!be.open(fmt)) {
             be.close()
             val fallback = AudioTrackBackend(context)

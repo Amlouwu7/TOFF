@@ -22,7 +22,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 
 /**
- * Letras sincronizadas nativo (equivalente a alpine/toff_ui.py):
+ * Letras sincronizadas nativo:
  *
  * Orden de búsqueda:
  *  a) archivo .lrc/.txt local junto a la pista (si la ruta es accesible),

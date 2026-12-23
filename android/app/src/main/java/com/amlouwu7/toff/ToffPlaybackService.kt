@@ -133,6 +133,14 @@ class ToffPlaybackService : Service() {
         // Bitmaps en RAM (antes cada componente duplicaba los bitmaps).
         coverManager = CoverArtManager.getInstance(this)
         engine = PlaybackEngine(this)
+        // [BP] Bit-Perfect: lee "bit_perfect_enabled" (default true) de
+        // toff_prefs y lo aplica al motor recién creado. El toggle en runtime
+        // lo hace engine.toggleBitPerfect(), que persiste el valor y reabre la
+        // sesión conservando la posición.
+        engine.setBitPerfectEnabled(
+            getSharedPreferences("toff_prefs", Context.MODE_PRIVATE)
+                .getBoolean("bit_perfect_enabled", true)
+        )
         engine.addListener(engineListener)
 
         mediaSession = MediaSessionCompat(this, "TOFF").apply {
