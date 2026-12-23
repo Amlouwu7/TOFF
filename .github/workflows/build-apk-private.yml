@@ -1,0 +1,68 @@
+name: Build TOFF APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+# contents: write permite crear el GitHub Release cuando el push es un tag v*.
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android SDK Licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Install NDK & CMake (native build)
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          # Idempotente: si ya están instalados, es rápido. Se instala en
+          # $ANDROID_HOME (no en ~/.gradle), por lo que no rompe la caché de Gradle.
+          "$SDKMANAGER" "ndk;26.1.10909125" "cmake;3.22.1" >/dev/null 2>&1 || \
+          "$SDKMANAGER" "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Gradle Wrapper & Build Debug APK
+        working-directory: android
+        run: |
+          gradle wrapper --gradle-version 8.7
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TOFF-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+
+      # Solo en tags v*: renombra el APK y publica el GitHub Release con él.
+      - name: Rename APK for Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk "TOFF-${GITHUB_REF_NAME}.apk"
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: TOFF-${{ github.ref_name }}.apk
+          name: TOFF ${{ github.ref_name }}
+          generate_release_notes: true

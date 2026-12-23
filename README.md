@@ -1,4 +1,4 @@
-# TOFF — Bit-Perfect Offline Music Player for Android
+# TOFF — Bit-Perfect FLAC & TIDAL Player para Android (no-root)
 
 [Español](#español) | [English](#english)
 
@@ -6,76 +6,97 @@
 
 ## Español
 
-### ¿Qué es TOFF y qué problema resuelve?
+### ¿Qué es TOFF?
 
-Por defecto, Android altera y remuestrea todo el audio antes de enviarlo a tus audífonos (`audioserver`), degradando la calidad original de tus archivos musicales incluso si usas un DAC USB externo.
+Por defecto, Android remuestrea y mezcla todo el audio en el `audioserver` antes de
+enviarlo a tus audífonos o DAC, degradando los archivos sin pérdida incluso con un
+DAC USB externo.
 
-**TOFF** es un reproductor de música local en formato **FLAC sin pérdida (Bit-Perfect)** diseñado para teléfonos Android con root y DAC USB. Ejecuta un entorno ligero de Alpine Linux aislado (`chroot`) que toma tus canciones descargadas y envía el flujo de audio intacto directo al chip de tu DAC vía **ALSA**, acompañado de una interfaz de terminal minimalista (OLED Negro/Rojo) y controles desde las notificaciones de Android.
+**TOFF v1.0** es un reproductor de música **100 % nativo y sin root** (Kotlin +
+C++/JNI) para Android con salida **Bit-Perfect real**: decodifica FLAC de forma
+bit-exacta y vuelca el PCM intacto directamente al DAC USB vía **usbdevfs isócrono**
+(UAC1/UAC2), sin chroot, sin Alpine, sin Python, sin Termux y sin privilegios de
+root. Incluye cliente **TIDAL** integrado para descargar tu música en Hi-Res FLAC
+y una interfaz OLED Negro/Rojo estilo terminal con **paleta de acento dinámica**
+extraída de la carátula.
 
-### Características principales
+### Arquitectura
 
-- **Audio Bit-Perfect real:** Reproduce archivos FLAC locales sin remuestreo ni alteración digital, controlando directamente la ganancia por hardware del DAC USB.
-- **Descarga offline integrada (`tidal-dl`):** Permite vincular tu cuenta de TIDAL para descargar canciones, álbumes o playlists completas en máxima calidad **Hi-Res FLAC (24-bit / 96 kHz)** dentro de `/sdcard/Music/Tidal`.
-- **Interfaz TUI OLED (`toff_ui.py`):** Muestra carátulas en la terminal, frecuencia de muestreo y profundidad de bits en tiempo real (`/proc/asound`), búsqueda instantánea (`/`), cola siguiente (`z`), modo aleatorio (`r`) y bucle (`A`).
-- **Letras sincronizadas estilo karaoke (`l`):** Lee archivos `.lrc` locales o letras incrustadas en el FLAC sin internet, y descarga letras automáticamente desde LRCLIB cuando hay conexión.
-- **Controles en notificaciones:** Pausa, cambia de canción o ajusta el volumen físico del DAC desde la barra de notificaciones mediante `Termux:API`.
-
-### Requisitos previos
-
-1. **Teléfono Android con Root** (KernelSU, Magisk o APatch).
-2. **DAC USB externo** conectado al teléfono.
-3. **Termux** (versión de F-Droid o GitHub) y la app **Termux:API** instalada con permisos de almacenamiento y notificaciones activos.
-
-### Proceso de instalación (paso a paso)
-
-1. **Abre Termux, concede acceso al almacenamiento e instala las herramientas base:**
-   ~~~sh
-   termux-setup-storage
-   pkg update -y && pkg install -y git termux-api
-   ~~~
-2. **Clona este repositorio y ejecuta el instalador automático:**
-   ~~~sh
-   git clone https://github.com/Amlouwu7/TOFF.git
-   cd TOFF
-   chmod +x install.sh
-   ./install.sh
-   ~~~
-   > *¿Qué hace `./install.sh`?* Descarga y configura automáticamente el contenedor Alpine Linux en `/data/local/alpine-tidal`, instala el motor de audio (`mpd`), las utilidades ALSA, Python y el descargador `tiddl`, y deja registrados los comandos globales en Termux.
-
-### Proceso de ejecución y uso
-
-1. **Inicia sesión en TIDAL (solo la primera vez):**
-   ~~~sh
-   tidal-dl login
-   ~~~
-   Al ejecutar el comando, se mostrará un enlace de autorización (`https://login.tidal.com/authorize?...`). Para completarlo correctamente:
-   - Copia el enlace y ábrelo en una **pestaña privada** de tu navegador (esto evita que Android abra la app oficial de TIDAL al redirigir).
-   - **Si usas Brave (importante):**
-     1. Antes de abrir el enlace, entra a `tidal.com` en esa pestaña privada, toca el **icono del león (Escudos de Brave)** junto a la barra de direcciones y verifica que los **Escudos estén activados**.
-     2. Abre **Controles avanzados** y activa **Bloquear scripts** (como los escudos son por sitio, `login.tidal.com` seguirá funcionando para iniciar sesión, mientras que `tidal.com` no borrará el parámetro `?code=...` ni consumirá el token al redirigir).
-   - Inicia sesión en TIDAL; cuando el navegador redirija a `https://tidal.com/android/login/auth?code=...`, toca la barra de direcciones y **copia la URL completa**.
-   - Pega esa URL en Termux donde dice `URL con ?code=... :` y presiona **Enter** hasta ver `[OK] Sesion Hi-Res PKCE ... guardada`.
-   - Por último, vuelve a Brave y desactiva **Bloquear scripts** en `tidal.com`.
-2. **Descarga tu música en FLAC a la carpeta local (`/sdcard/Music/Tidal`):**
-   ~~~sh
-   tidal-dl "https://tidal.com/browse/album/..."
-   ~~~
-3. **Conecta tu DAC USB y ejecuta el reproductor:**
-   ~~~sh
-   TOFF
-   ~~~
-   > *¿Qué ocurre al ejecutar `TOFF`?* Pausa brevemente el mezclador de Android para darle acceso exclusivo al DAC USB, levanta el servidor `mpd`, indexa tus canciones y abre la interfaz visual. Al salir con `q`, restaura el audio normal de Android automáticamente.
-
-### Controles dentro del reproductor
-
-| Tecla | Acción |
+| Capa | Implementación |
 | :--- | :--- |
-| `Enter` / `p` | Reproducir canción / Pausar o reanudar |
-| `n` / `b` | Canción siguiente / Canción anterior |
-| `9` / `0` | Bajar / Subir volumen hardware del DAC |
-| `l` / `z` | Ver letras sincronizadas / Ver cola siguiente |
-| `r` / `A` | Activar modo aleatorio / Repetir lista |
-| `/` / `u` / `q` | Buscar canción / Actualizar biblioteca / Salir |
+| UI y servicio | Kotlin (`MainActivity`, `ToffPlaybackService` con MediaSession y notificaciones MediaStyle) |
+| Motor de reproducción | `PlaybackEngine` nativo: decodificación y escritura en hilos separados unidos por una cola PCM acotada (anti-cortes/anti-underrun) |
+| Decodificador FLAC | C++/JNI con **dr_flac** (PCM int32 left-aligned, bit-exacto) + MediaCodec para el resto de formatos |
+| Salida USB bit-perfect | C++/JNI con **usbdevfs isócrono** (UAC1/UAC2), exclusión real del DAC, volumen hardware por pasos del 5 % (100 % = 0 dB) |
+| Salida Android 14+ | `AudioMixerAttributes` + `MIXER_BEHAVIOR_BIT_PERFECT` |
+| Fallback | `AudioTrack` estándar (enrutado al DAC USB si existe) |
+
+Orden de salida en tiempo de ejecución (por pista): **USB Direct** (FLAC + DAC con
+permiso) → **Bit-Perfect Android 14** → **AudioTrack**.
+
+### El botón [BP] (Bit-Perfect)
+
+La pantalla principal incluye un botón centrado **`[BP]`** que activa/desactiva las
+rutas bit-perfect (USB Direct y Android 14):
+
+- **ON (por defecto):** usa USB Direct UAC1/UAC2 o `MIXER_BEHAVIOR_BIT_PERFECT`
+  cuando estén disponibles.
+- **OFF:** reproduce siempre por `AudioTrack` estándar (útil si prefieres mezclar
+  del sistema o depurar).
+- El estado se persiste (`bit_perfect_enabled`) y, si hay una pista en reproducción
+  o pausa, la sesión se **reabre limpiamente conservando la posición** para que el
+  cambio sea inmediato. Un Toast confirma `Bit-Perfect: ON/OFF`.
+
+### Características
+
+- **Audio Bit-Perfect real:** FLAC sin remuestreo ni alteración; la ganancia se
+  controla por hardware en el DAC (notificación secundaria de volumen con Vol −/50 %/Vol +).
+- **Descarga TIDAL integrada (nativa, sin tiddl/Python):** login **PKCE** (pegas la
+  URL con `?code=…`), descarga de pistas/álbumes/playlists en **Hi-Res FLAC**
+  (HI_RES_LOSSLESS) a `Music/Tidal` mediante MediaStore/SAF, con servicio en
+  segundo plano (foreground dataSync) y barra de progreso.
+- **Letras sincronizadas:** `.lrc` local, etiquetas incrustadas en FLAC o descarga
+  automática desde LRCLIB, con caché local.
+- **Carátulas:** incrustadas, o descarga de Deezer/iTunes con validación de
+  coincidencia artista/álbum/título (mejor sin carátula que una equivocada).
+- **UI OLED Negro/Rojo:** botones monoespaciados `[⏮] [⏯] [⏭] [V-] [V+] [Rnd] [Lop]
+  [Let] [Sig] [/]` + `[BP]` centrado, seekbar fina, biblioteca, letras y cola
+  siguiente; **paleta de acento dinámica** derivada de la carátula actual (con
+  animación de barrido opcional) pensada para pantallas OLED.
+- **Menú ≡ de Utilidades:** USB Direct, Info USB, diagnóstico de audio, ↻
+  reescanear biblioteca, carpeta SAF, TIDAL, **↓ Letras (lote)**, **↓ Carátulas
+  (lote)**, animación de color y crossfade.
+- **Controles del sistema:** MediaSession, teclas multimedia y notificación con
+  play/pausa, anterior/siguiente, aleatorio y cierre.
+
+### Requisitos
+
+- Android 8.0+ (minSdk 26), arquitectura **arm64-v8a**.
+- DAC USB externo (opcional): sin DAC, TOFF reproduce por la salida del sistema.
+- Permiso USB del sistema para el DAC (diálogo estándar de Android) y permisos de
+  audio/notificaciones según la versión.
+
+### Instalación del APK
+
+1. Descarga el APK de la última versión desde
+   [Releases](https://github.com/Amlouwu7/TOFF/releases) (p. ej. `TOFF-v1.0.apk`).
+2. Transfiérelo al teléfono y ábrelo (habilita «Instalar apps desconocidas» si se
+   te pide).
+3. Conecta el DAC USB, concede el permiso de audio y escanea tu biblioteca desde
+   el menú ≡ (📁 Carpeta SAF o ↻ reescanear).
+
+### Compilación (GitHub Actions)
+
+El repositorio **no** necesita Android Studio ni NDK local: el workflow
+`.github/workflows/build-apk-private.yml` compila el APK en cada push a `main`
+(y en tags `v*`, donde además publica un GitHub Release con el APK).
+
+- JDK 17 (Temurin), Gradle 8.7, NDK 26.1.10909125, CMake 3.22.1.
+- Artefacto `TOFF-apk` disponible 14 días en cada ejecución del workflow.
+- Tag `v*` → Release `TOFF <tag>` con `TOFF-<tag>.apk` adjunto.
+
+Para compilar manualmente: `cd android && gradle wrapper --gradle-version 8.7 &&
+./gradlew assembleDebug`.
 
 ---
 
@@ -83,70 +104,84 @@ Por defecto, Android altera y remuestrea todo el audio antes de enviarlo a tus a
 
 ### What is TOFF?
 
-By default, Android resamples and mixes all audio through `audioserver` before reaching your headphones, degrading lossless files even when using an external USB DAC.
+By default Android resamples and mixes all audio through `audioserver`, degrading
+lossless files even with an external USB DAC.
 
-**TOFF** is a **Bit-Perfect offline FLAC music player** for rooted Android devices with an external USB DAC. It runs a lightweight Alpine Linux chroot that routes untouched FLAC audio streams straight to your DAC hardware via **ALSA**, paired with an OLED Black/Red terminal UI and interactive Android notifications.
+**TOFF v1.0** is a **fully native, root-free** music player (Kotlin + C++/JNI) for
+Android with **true Bit-Perfect output**: it decodes FLAC bit-exactly and streams
+untouched PCM straight to your USB DAC over **isochronous usbdevfs** (UAC1/UAC2) —
+no chroot, no Alpine, no Python, no Termux, no root. It ships a built-in **TIDAL
+client** to download your library as Hi-Res FLAC and an OLED black/red terminal-style
+UI with a **dynamic accent palette** extracted from the current cover art.
 
-### Key Features
+### Architecture
 
-- **True Bit-Perfect Output:** Plays local FLAC files via `mpd` + direct ALSA (`auto_resample "no"`, `auto_format "no"`) with hardware DAC gain control.
-- **Built-in Offline Downloader (`tidal-dl`):** Link your TIDAL account to download tracks, albums, or playlists in max **Hi-Res FLAC (24-bit / 96 kHz)** quality to `/sdcard/Music/Tidal`.
-- **OLED Black/Red TUI (`toff_ui.py`):** Halfblock cover art, live `/proc/asound` sample-rate/bit-depth telemetry, instant search (`/`), queue view (`z`), shuffle (`r`), and loop (`A`).
-- **Karaoke Synced Lyrics (`l`):** Reads local `.lrc` or embedded FLAC lyrics offline, and auto-fetches/caches `.lrc` from LRCLIB when online.
-- **Android Notification Controls:** Playback buttons and hardware DAC volume steps via `Termux:API`.
+| Layer | Implementation |
+| :--- | :--- |
+| UI & service | Kotlin (`MainActivity`, `ToffPlaybackService` with MediaSession and MediaStyle notification) |
+| Playback engine | Native `PlaybackEngine`: decoding and hardware writes on separate threads joined by a bounded PCM queue (anti-underrun) |
+| FLAC decoder | C++/JNI with **dr_flac** (left-aligned int32 PCM, bit-exact) + MediaCodec for other formats |
+| USB bit-perfect output | C++/JNI **isochronous usbdevfs** engine (UAC1/UAC2), real DAC exclusion, hardware volume in 5 % steps (100 % = 0 dB) |
+| Android 14+ output | `AudioMixerAttributes` + `MIXER_BEHAVIOR_BIT_PERFECT` |
+| Fallback | Standard `AudioTrack` (routed to the USB DAC when present) |
 
-### Prerequisites
+Runtime output order (per track): **USB Direct** (FLAC + permitted DAC) →
+**Android 14 Bit-Perfect** → **AudioTrack**.
 
-1. **Rooted Android device** (KernelSU, Magisk, or APatch).
-2. **External USB DAC** connected via USB-C/OTG.
-3. **Termux** (F-Droid / GitHub build) + **Termux:API** app with storage and notification permissions enabled.
+### The [BP] button
 
-### Installation
+The main screen has a centered **`[BP]`** button that toggles the bit-perfect paths
+(USB Direct and Android 14):
 
-1. **Grant storage access and install base packages in Termux:**
-   ~~~sh
-   termux-setup-storage
-   pkg update -y && pkg install -y git termux-api
-   ~~~
-2. **Clone the repository and run the automated installer:**
-   ~~~sh
-   git clone https://github.com/Amlouwu7/TOFF.git
-   cd TOFF
-   chmod +x install.sh
-   ./install.sh
-   ~~~
-   > `./install.sh` automatically builds the `/data/local/alpine-tidal` chroot container, installs `mpd`, `ncmpcpp`, ALSA utilities, Python dependencies, and `tiddl`, and sets up the global `TOFF` and `tidal-dl` commands.
+- **ON (default):** uses USB Direct UAC1/UAC2 or `MIXER_BEHAVIOR_BIT_PERFECT` when available.
+- **OFF:** always plays through standard `AudioTrack`.
+- The state is persisted (`bit_perfect_enabled`) and, if a track is playing or
+  paused, the session is **reopened cleanly preserving the position** so the change
+  applies immediately. A Toast confirms `Bit-Perfect: ON/OFF`.
 
-### Execution & Usage
+### Features
 
-1. **Link your TIDAL account (first time only):**
-   ~~~sh
-   tidal-dl login
-   ~~~
-   Running this command generates an authorization URL (`https://login.tidal.com/authorize?...`). To complete the login:
-   - Copy the link and open it in a **Private Tab** in your browser (this prevents Android from intercepting the redirect with the official TIDAL app).
-   - **If using Brave (important):**
-     1. Before opening the auth link, visit `tidal.com` in that Private Tab, tap the **Brave Shields icon (lion)** next to the address bar, and make sure **Shields are ON**.
-     2. Open **Advanced controls** and enable **Block scripts** (Shields apply per site, so `login.tidal.com` will still let you sign in while `tidal.com` is prevented from stripping `?code=...` or consuming the code on redirect).
-   - Sign in to TIDAL; once redirected to `https://tidal.com/android/login/auth?code=...`, tap the address bar and **copy the full URL**.
-   - Paste that URL into Termux at the `URL con ?code=... :` prompt and press **Enter** until `[OK] Sesion Hi-Res PKCE ... guardada` is shown.
-   - Finally, switch back to Brave and turn off **Block scripts** on `tidal.com`.
-2. **Download FLAC music to `/sdcard/Music/Tidal`:**
-   ~~~sh
-   tidal-dl "https://tidal.com/browse/album/..."
-   ~~~
-3. **Plug in your USB DAC and launch TOFF:**
-   ~~~sh
-   TOFF
-   ~~~
-   > Launching `TOFF` hands exclusive USB DAC control to ALSA, indexes your FLAC library, and opens the TUI. Pressing `q` cleanly stops the daemon and restores normal Android audio.
+- **True bit-perfect audio:** FLAC without resampling or alteration; gain is handled
+  by the DAC hardware (secondary volume notification with Vol −/50 %/Vol +).
+- **Built-in TIDAL downloads (native, no tiddl/Python):** **PKCE** login (paste the
+  `?code=…` URL), track/album/playlist downloads in **Hi-Res FLAC**
+  (HI_RES_LOSSLESS) to `Music/Tidal` via MediaStore/SAF, background foreground
+  service with progress bar.
+- **Synced lyrics:** local `.lrc`, FLAC embedded tags or automatic LRCLIB fetch, with local cache.
+- **Cover art:** embedded, or Deezer/iTunes download with artist/album/title match
+  validation (no cover beats a wrong one).
+- **OLED black/red UI:** monospace bracket buttons `[⏮] [⏯] [⏭] [V-] [V+] [Rnd] [Lop]
+  [Let] [Sig] [/]` + centered `[BP]`, thin seekbar, library, lyrics and upcoming
+  queue; **dynamic accent palette** derived from the current cover (optional sweep
+  animation), designed for OLED screens.
+- **≡ Utilities menu:** USB Direct, USB info, audio diagnostics, ↻ rescan library,
+  SAF folder, TIDAL, **↓ batch lyrics**, **↓ batch covers**, color animation and crossfade.
+- **System controls:** MediaSession, hardware media keys and a notification with
+  play/pause, previous/next, shuffle and close.
 
-## Screenshots / Capturas
+### Requirements
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/Amlouwu7/TOFF/main/assets/toff_1.png" width="31%" alt="toff_1.png" /> <img src="https://raw.githubusercontent.com/Amlouwu7/TOFF/main/assets/toff_2.png" width="31%" alt="toff_2.png" /> <img src="https://raw.githubusercontent.com/Amlouwu7/TOFF/main/assets/toff_3.png" width="31%" alt="toff_3.png" />
-</p>
+- Android 8.0+ (minSdk 26), **arm64-v8a**.
+- External USB DAC (optional): without one, TOFF plays through the system output.
+- Android USB permission dialog for the DAC, plus audio/notification permissions per version.
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/Amlouwu7/TOFF/main/assets/toff_4.png" width="31%" alt="toff_4.png" />
-</p>
+### Installing the APK
+
+1. Download the APK from [Releases](https://github.com/Amlouwu7/TOFF/releases)
+   (e.g. `TOFF-v1.0.apk`).
+2. Transfer it to your phone and open it (allow «Install unknown apps» if prompted).
+3. Plug in the DAC, grant the audio permission and scan your library from the ≡
+   menu (📁 SAF folder or ↻ rescan).
+
+### Building (GitHub Actions)
+
+No local Android Studio/NDK needed: `.github/workflows/build-apk-private.yml`
+builds the APK on every push to `main` (and on `v*` tags, where it also publishes a
+GitHub Release with the APK).
+
+- JDK 17 (Temurin), Gradle 8.7, NDK 26.1.10909125, CMake 3.22.1.
+- `TOFF-apk` artifact kept for 14 days per workflow run.
+- `v*` tag → `TOFF <tag>` release with `TOFF-<tag>.apk` attached.
+
+Manual build: `cd android && gradle wrapper --gradle-version 8.7 &&
+./gradlew assembleDebug`.

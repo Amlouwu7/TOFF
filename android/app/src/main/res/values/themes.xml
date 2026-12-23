@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.TOFF" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/toff_bg</item>
+        <item name="android:statusBarColor">@color/toff_bg</item>
+        <item name="android:navigationBarColor">@color/toff_bg</item>
+        <item name="android:colorBackground">@color/toff_bg</item>
+        <item name="android:textColorPrimary">@color/toff_text</item>
+        <item name="android:textColorSecondary">@color/toff_gray</item>
+        <item name="colorPrimary">@color/toff_red</item>
+        <item name="colorAccent">@color/toff_red</item>
+        <item name="android:fontFamily">monospace</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/Theme.TOFF.Dialog</item>
+        <item name="alertDialogTheme">@style/Theme.TOFF.Dialog</item>
+    </style>
+
+    <style name="Theme.TOFF.Dialog" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/bg_dialog_oled</item>
+        <item name="android:background">@color/toff_bg</item>
+        <item name="android:colorBackground">@color/toff_bg</item>
+        <item name="android:textColorPrimary">@color/toff_text</item>
+        <item name="android:textColorSecondary">@color/toff_gray</item>
+        <item name="colorAccent">@color/toff_red</item>
+        <item name="android:fontFamily">monospace</item>
+    </style>
+</resources>

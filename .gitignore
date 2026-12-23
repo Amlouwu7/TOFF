@@ -1,0 +1,15 @@
+# Gradle / Android (generado localmente; CI los regenera)
+android/.gradle/
+android/app/.cxx/
+android/app/build/
+.kotlin/
+
+# Python (legado de scripts heredados)
+__pycache__/
+*.pyc
+
+# IDE / local
+local.properties
+.idea/
+*.iml
+.DS_Store
