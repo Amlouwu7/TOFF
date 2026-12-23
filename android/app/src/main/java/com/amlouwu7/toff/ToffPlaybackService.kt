@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -24,6 +25,7 @@ import android.util.Log
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.media.session.MediaButtonReceiver
 import com.amlouwu7.toff.audio.AudioOutputBackend
 import com.amlouwu7.toff.audio.OutputMode
@@ -77,6 +79,13 @@ class ToffPlaybackService : Service() {
     private lateinit var mediaSession: MediaSessionCompat
 
     private var cachedArt: Bitmap? = null
+
+    /**
+     * Icono grande de respaldo de la notificación multimedia: emblema blanco
+     * sobre fondo negro ([R.drawable.ic_toff_launcher]). Se genera una sola
+     * vez y se cachea para no rasterizar el vector en cada refresco.
+     */
+    private var fallbackLargeIcon: Bitmap? = null
     private var durationOverrideMs = 0L
     private var lastKey = ""
     private var lastMetaTrack: Track? = null
@@ -600,8 +609,29 @@ class ToffPlaybackService : Service() {
         if (art != null) {
             builder.setLargeIcon(art)
             builder.setColor(AccentPalette.fromBitmap(art).primary)
+        } else {
+            // Sin carátula: emblema TOFF (blanco sobre negro) como icono grande.
+            fallbackLargeIconBitmap()?.let { builder.setLargeIcon(it) }
         }
         return builder.build()
+    }
+
+    /** Bitmap cacheado del drawable [R.drawable.ic_toff_launcher] (emblema blanco sobre fondo negro). */
+    private fun fallbackLargeIconBitmap(): Bitmap? {
+        fallbackLargeIcon?.let { return it }
+        return try {
+            val d = ContextCompat.getDrawable(this, R.drawable.ic_toff_launcher) ?: return null
+            val size = (64 * resources.displayMetrics.density)
+                .toInt().coerceIn(1, 512)
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            d.setBounds(0, 0, size, size)
+            d.draw(canvas)
+            fallbackLargeIcon = bmp
+            bmp
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /** Acción de volumen vía ToffActionReceiver (broadcast), como pide no-root. */

@@ -310,23 +310,31 @@ class PlaybackEngine(private val context: Context) {
         if (bitPerfectEnabled == enabled) return
         bitPerfectEnabled = enabled
         prefs.edit().putBoolean(KEY_BIT_PERFECT, enabled).apply()
-        if (currentTrack != null && state != State.STOPPED) {
-            val keepPos = positionMs
-            // epoch++ invalida la sesión vigente del writer: cierra el backend
-            // anterior y createSession() abre una nueva con el backend que
-            // corresponda al flag. La petición de seek pendiente la consume el
-            // decoder NUEVO (el viejo comprueba epoch antes de
-            // takeSeekRequest), así que la reproducción continúa en keepPos.
-            epoch++
-            synchronized(seekLock) {
-                seekGeneration++
-                seekRequestMs = keepPos
-                positionMs = keepPos
-            }
-            pcmQueue.clear()
-            backendFlushPending = false
-        }
+        reopenCurrentSession()
         notifyStateChanged()
+    }
+
+    /**
+     * Fuerza la reapertura limpia de la sesión actual conservando [positionMs]
+     * (no-op si no hay pista cargada o la cola terminó). epoch++ invalida la
+     * sesión vigente del writer: cierra el backend anterior y createSession()
+     * abre una nueva con el backend que corresponda al flag Bit-Perfect vigente
+     * (p. ej. pasar de AudioTrack a UsbDirectBackend en cuanto se concede el
+     * permiso USB). La petición de seek pendiente la consume el decoder NUEVO
+     * (el viejo comprueba epoch antes de takeSeekRequest), así que la
+     * reproducción continúa en keepPos sin perder la posición.
+     */
+    fun reopenCurrentSession() {
+        if (currentTrack == null || state == State.STOPPED) return
+        val keepPos = positionMs
+        epoch++
+        synchronized(seekLock) {
+            seekGeneration++
+            seekRequestMs = keepPos
+            positionMs = keepPos
+        }
+        pcmQueue.clear()
+        backendFlushPending = false
     }
 
     /** Alterna Bit-Perfect y devuelve el nuevo estado (para el Toast de UI). */

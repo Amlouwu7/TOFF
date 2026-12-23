@@ -21,7 +21,8 @@
          acotado + trimMemory(), no con más heap. -->
     <application
         android:allowBackup="false"
-        android:icon="@drawable/ic_toff_launcher"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="TOFF"
         android:theme="@style/Theme.TOFF">
 

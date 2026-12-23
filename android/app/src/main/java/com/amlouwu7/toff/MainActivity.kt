@@ -125,6 +125,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvAudioSpec: TextView
     private lateinit var tvCounts: TextView
     private lateinit var tvBrand: TextView
+    private lateinit var ivBrandLogo: ImageView
+    private lateinit var ivPlaceholderLogo: ImageView
     private lateinit var nowPlayingCard: View
     private lateinit var coverFrame: View
     private lateinit var tvPlaceholderOffline: TextView
@@ -384,6 +386,8 @@ class MainActivity : AppCompatActivity() {
         tvAudioSpec = findViewById(R.id.tv_audio_spec)
         tvCounts = findViewById(R.id.tv_counts)
         tvBrand = findViewById(R.id.tv_brand)
+        ivBrandLogo = findViewById(R.id.iv_brand_logo)
+        ivPlaceholderLogo = findViewById(R.id.iv_placeholder_logo)
         nowPlayingCard = findViewById(R.id.now_playing_card)
         coverFrame = findViewById(R.id.cover_frame)
         tvPlaceholderOffline = findViewById(R.id.tv_placeholder_offline)
@@ -452,13 +456,44 @@ class MainActivity : AppCompatActivity() {
         btnBitPerfect.setOnClickListener {
             val eng = service?.playbackEngine()
             if (eng != null) {
-                val enabled = eng.toggleBitPerfect()
-                Toast.makeText(
-                    this,
-                    if (enabled) "Bit-Perfect: ON" else "Bit-Perfect: OFF",
-                    Toast.LENGTH_SHORT
-                ).show()
-                refreshStatus()
+                val mgr = getSystemService(Context.USB_SERVICE) as? UsbManager
+                val dev = UsbDirectBackend.findAudioDevice(mgr)
+                if (dev != null && UsbDirectBackend.nativeAvailable &&
+                    !UsbDirectBackend.hasPermission(mgr, dev)
+                ) {
+                    // DAC conectado SIN permiso: NO se hace toggle a OFF; se pide
+                    // el permiso USB y, al concederse, Bit-Perfect se activa (o se
+                    // reabre la sesión en limpio) para pasar a UsbDirectBackend al
+                    // instante conservando la posición.
+                    UsbDirectBackend.requestPermission(this, dev) { granted ->
+                        runOnUiThread {
+                            if (granted) {
+                                if (!eng.bitPerfectEnabled) {
+                                    eng.setBitPerfectEnabled(true)
+                                } else {
+                                    eng.reopenCurrentSession()
+                                }
+                                Toast.makeText(
+                                    this,
+                                    "Permiso USB concedido — Bit-Perfect activo",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                Toast.makeText(this, "Permiso USB denegado", Toast.LENGTH_SHORT).show()
+                            }
+                            refreshStatus()
+                        }
+                    }
+                } else {
+                    // Sin DAC, ya con permiso o sin librería nativa: toggle normal.
+                    val enabled = eng.toggleBitPerfect()
+                    Toast.makeText(
+                        this,
+                        if (enabled) "Bit-Perfect: ON" else "Bit-Perfect: OFF",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    refreshStatus()
+                }
             }
         }
 
@@ -838,6 +873,7 @@ class MainActivity : AppCompatActivity() {
         upcomingHeaderBgDrawable = null
 
         tvBrand.setTextColor(palette.primary)
+        ivBrandLogo.imageTintList = ColorStateList.valueOf(palette.primary)
         val cardBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             setColor(Color.BLACK)
@@ -849,6 +885,7 @@ class MainActivity : AppCompatActivity() {
         setRoundedStrokeBackground(searchRow, Color.BLACK, palette.dim, 4f, 1f)
         tvPlaceholderOffline.setTextColor(palette.primary)
         tvPlaceholderDots.setTextColor(palette.primary)
+        ivPlaceholderLogo.imageTintList = ColorStateList.valueOf(palette.primary)
         tvPlayState.setTextColor(if (lastPlaying) palette.primary else 0xFF888888.toInt())
         tvArtist.setTextColor(palette.primary)
         seekProgressFill?.setFillColor(palette.primary)
@@ -951,8 +988,10 @@ class MainActivity : AppCompatActivity() {
         val soft = animSoftness
 
         tvBrand.setTextColor(accentPrimaryFor(tvBrand))
+        ivBrandLogo.imageTintList = ColorStateList.valueOf(accentPrimaryFor(ivBrandLogo))
         tvPlaceholderOffline.setTextColor(accentPrimaryFor(tvPlaceholderOffline))
         tvPlaceholderDots.setTextColor(accentPrimaryFor(tvPlaceholderDots))
+        ivPlaceholderLogo.imageTintList = ColorStateList.valueOf(accentPrimaryFor(ivPlaceholderLogo))
         tvPlayState.setTextColor(
             if (lastPlaying) accentPrimaryFor(tvPlayState) else 0xFF888888.toInt()
         )
