@@ -113,6 +113,9 @@ struct Engine {
     atomic_int stopRequested;
     atomic_int initDone;    /* 1 al terminar el submit inicial de URBs */
     atomic_int urbActive;   /* URBs submitidos y en vuelo ahora mismo */
+    int discardedAtExit;    /* DISCARDURB emitidos por iso_thread al salir
+                             * (lo lee nativeStop tras el join para calcular
+                             * cuántos URB quedaron PENDIENTES de reapear) */
 
     atomic_long underruns;
     atomic_long framesSent; /* siempre en FRAMES (= samples / channels) */
@@ -335,20 +338,29 @@ static int set_sample_rate(Engine *e, int rate) {
     return 0;
 }
 
-/* Control de un Feature Unit (UAC2): wValue = (ControlSelector << 8) |
- * ChannelNumber, wIndex = (EntityID << 8) | 0. Selectores: Mute=0x01,
- * Volume=0x02. Valor de volumen en 1/256 dB (signed LE). Best-effort: el
- * FreeDSP FU2 declara bmaControls(0)=0x03 (Mute+Volume Master) y Volume en
- * Ch1/Ch2; se prueban Master y canales 1/2 ignorando los que el FU no tenga. */
+/* Control de un Feature Unit (UAC1/UAC2): wValue = (ControlSelector << 8) |
+ * ChannelNumber, wIndex = (EntityID << 8) | interfaz AudioControl. Selectores:
+ * Mute=0x01, Volume=0x02. Valor de volumen en 1/256 dB (signed LE).
+ * Best-effort: el FreeDSP FU2 declara bmaControls(0)=0x03 (Mute+Volume Master)
+ * y Volume en Ch1/Ch2; se prueban Master y canales 1/2 ignorando los que el FU
+ * no tenga.
+ *
+ * CLAVE: el byte bajo de wIndex es el Nº DE INTERFAZ de la AudioControl, NO un
+ * 0 hardcodeado. En DACs con la AC en otra interfaz (p.ej. FIIO QX13 o
+ * compuestos donde AS-OUT ocupa la 0) el SET_CUR de Mute/Volume iba a la
+ * interfaz equivocada: el FU nunca se unmuteaba y, al devolver el DAC a
+ * snd-usb-audio, el hardware quedaba EN MUDO (silencio en el 2o ciclo
+ * [BP] ON->OFF). Fallback a 0 solo si el parser no encontró AC. */
 static int fu_set_ctrl(Engine *e, int selector, int channel, const uint8_t *val, int len) {
     if (e->featureUnitId <= 0) return -1;
+    int acIface = e->audioControlIface >= 0 ? e->audioControlIface : 0;
     int wValue = (selector << 8) | (channel & 0xFF);
-    int wIndex = ((e->featureUnitId & 0xFF) << 8) | 0;
+    int wIndex = ((e->featureUnitId & 0xFF) << 8) | (acIface & 0xFF);
     int r = ctrl_transfer(e, RT_CLASS_IFACE_OUT, REQ_SET_CUR, wValue, wIndex,
                           (uint8_t *)val, len);
     if (r < 0) {
-        LOGW("FU(0x%02x) sel=0x%02x ch=%d falló r=%d errno=%d (%s)",
-             e->featureUnitId, selector, channel, r, errno, strerror(errno));
+        LOGW("FU(0x%02x) sel=0x%02x ch=%d iface=%d falló r=%d errno=%d (%s)",
+             e->featureUnitId, selector, channel, acIface, r, errno, strerror(errno));
     }
     return r;
 }
@@ -370,16 +382,49 @@ static int fu_set_mute(Engine *e, bool mute) {
 }
 
 /* Deja la interfaz AudioStreaming en alternate setting 0 (idle, sin EP iso
- * activo). Best-effort: algunos DAC no implementan alt 0 o ya están en idle. */
-static void set_alt_idle(Engine *e) {
-    if (!e || e->fd < 0 || e->ifaceNumber < 0) return;
+ * activo). Best-effort: algunos DAC no implementan alt 0 o ya están en idle.
+ * Devuelve 0 si el SETINTERFACE se aceptó, -1 si falló (el resultado se
+ * registra en nativeStop para depurar el re-acople a snd-usb-audio). */
+static int set_alt_idle(Engine *e) {
+    if (!e || e->fd < 0 || e->ifaceNumber < 0) return -1;
     struct usbdevfs_setinterface si;
     si.interface = (unsigned int)e->ifaceNumber;
     si.altsetting = 0;
     if (ioctl(e->fd, USBDEVFS_SETINTERFACE, &si) != 0) {
         LOGW("SETINTERFACE(iface=%d,alt=0 idle) falló errno=%d (%s)",
              e->ifaceNumber, errno, strerror(errno));
+        return -1;
     }
+    return 0;
+}
+
+/* Reapea (con tope de tiempo) los URBs que el kernel quedó completando tras
+ * los DISCARDURB de iso_thread. Salir con URBs pendientes en cierres
+ * repetidos deja el endpoint isócrono "sucio" y snd-usb-audio puede no
+ * re-acoplarse (silencio al repetir el ciclo [BP] ON->OFF).
+ * Devuelve cuántos URBs se reapearon; *pendingOut recibe cuántos quedaron
+ * aún en vuelo (discardedAtExit - reaped, acotado a >= 0). */
+static int drain_discarded_urbs(Engine *e, int timeoutMs, int *pendingOut) {
+    if (pendingOut) *pendingOut = 0;
+    if (!e || e->fd < 0) return 0;
+    int reaped = 0;
+    int idleMs = 0;  /* sale antes si la cola lleva >= 30 ms vacia */
+    int waitedMs = 0;
+    while (waitedMs < timeoutMs && idleMs < 30) {
+        struct usbdevfs_urb *done = nullptr;
+        if (ioctl(e->fd, USBDEVFS_REAPURBNDELAY, &done) == 0 && done) {
+            reaped++;
+            idleMs = 0;
+        } else {
+            idleMs += 5;
+            usleep(5000);
+        }
+        waitedMs += 5;
+    }
+    int pending = e->discardedAtExit - reaped;
+    if (pending < 0) pending = 0;
+    if (pendingOut) *pendingOut = pending;
+    return reaped;
 }
 
 static int fu_set_volume(Engine *e, int percent) {
@@ -751,12 +796,15 @@ static void *iso_thread(void *arg) {
 
     /* Stop/error: discard de URBs pendientes (nunca bloquear indefinidamente).
      * La memoria de los URBs la libera nativeStop/nativeStart DESPUÉS de
-     * close(fd) (free_urbs): el kernel ya no puede tocar buffers liberados. */
+     * close(fd) (free_urbs): el kernel ya no puede tocar buffers liberados.
+     * discardedAtExit lo lee nativeStop (tras el join) para calcular los URBs
+     * que quedaron PENDIENTES de reapear antes de devolver el DAC. */
     for (int i = 0; i < e->numUrbs; i++) {
         Urb &u = e->urbs[i];
         if (u.active && u.urb) {
             ioctl(e->fd, USBDEVFS_DISCARDURB, u.urb);
             u.active = 0;
+            e->discardedAtExit++;
         }
     }
     atomic_store(&e->urbActive, 0);
@@ -1157,24 +1205,94 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStop(JNIEnv *env, jobject, j
     (void)env;
     Engine *e = (Engine *)(intptr_t)handle;
     if (!e) return;
-    /* Fade-out de software (~8 ms) antes de mutear/cortar en seco: evita el
-     * click al cerrar o cambiar de formato. Luego mute FU + alt 0 idle. */
+    /* 1) Fade-out de software (~8 ms) antes de mutear/cortar en seco: evita el
+     * click al cerrar o cambiar de formato. */
     atomic_store(&e->gainTargetQ16, 0);
     for (int i = 0; i < 16 && atomic_load(&e->gainCurQ16) > 0; i++) {
         usleep(1000);
     }
+    /* 2) Mute del FU para el corte en seco (evita click al apagar el EP). */
     fu_set_mute(e, true);
-    set_alt_idle(e);
-    usleep(3000);
+    /* 3) Parada total del hilo iso (discard de URBs + join) ANTES de tocar el
+     * alternate setting: así el alt 0 se aplica sin URBs en vuelo. */
     atomic_store(&e->stopRequested, 1);
     atomic_store(&e->running, 0);
     pthread_join(e->isoThread, NULL); /* join total antes de cerrar el fd */
+    /* 4) Drenar los URBs que el kernel siga completando (margen 250 ms; sale
+     * antes si la cola lleva 30 ms vacía). Salir con URBs pendientes en
+     * cierres repetidos deja el endpoint iso "sucio" y snd-usb-audio puede no
+     * re-acoplarse: pending>0 se registra como sospechoso del bug. */
+    int urbsPending = 0;
+    const int reaped = drain_discarded_urbs(e, 250, &urbsPending);
+    /* 5) Interfaz AudioStreaming a alt 0 (idle), registrando el resultado. */
+    const int altIdle = set_alt_idle(e);
+    /* 6) ANTES de devolver el DAC a snd-usb-audio, dejar el Feature Unit SIN
+     * MUTE: el mute del paso 2 es hardware y persiste tras el re-bind, así que
+     * si nada lo revierte AudioTrack suena a un DAC mudo (síntoma del 2o ciclo
+     * [BP] ON->OFF). Se espera ~20 ms a que el DAC asiente tras alt 0 y se
+     * reintenta el unmute hasta 3 veces (backoff 15 ms). DACs sin FU: sin
+     * reintentos (benigno). */
+    int unmuteOk = -1;
+    if (e->featureUnitId > 0) {
+        usleep(20000);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            unmuteOk = fu_set_mute(e, false);
+            if (unmuteOk == 0) break;
+            if (attempt < 2) usleep(15000);
+        }
+        if (unmuteOk != 0) {
+            LOGE("nativeStop: UNMUTE del FU(0x%02x) falló tras 3 intentos — "
+                 "el DAC puede quedar EN MUDO al re-acoplar snd-usb-audio",
+                 e->featureUnitId);
+        }
+    }
+    LOGI("nativeStop: isoDiscards=%d reaped=%d URBsPendientes=%d altIdle=%d "
+         "fpu=0x%02x unmute=%d%s",
+         e->discardedAtExit, reaped, urbsPending, altIdle, e->featureUnitId,
+         unmuteOk,
+         e->featureUnitId <= 0 ? " (sin FU: benigno)"
+         : (unmuteOk == 0 ? " (FU unmuteado para snd-usb-audio)" : ""));
     if (e->fd >= 0) { close(e->fd); e->fd = -1; }
     /* Cerrar el fd antes de liberar URBs: usbfs mata/reapea los URBs en vuelo
      * de forma síncrona; liberar antes era un use-after-free potencial. */
     free_urbs(e);
     free(e->ringBuf);
     free(e);
+}
+
+/*
+ * Re-acopla el driver del kernel (snd-usb-audio) a una interfaz ya liberada
+ * con UsbDeviceConnection.releaseInterface(): sub-comando USBDEVFS_CONNECT a
+ * través de USBDEVFS_IOCTL (proc_ioctl en drivers/usb/core/devio.c ->
+ * device_attach(&intf->dev)). Sin esto, tras claimInterface(force=true) +
+ * releaseInterface la interfaz queda SIN driver y AudioFlinger/AudioTrack no
+ * vuelve a ver el DAC (silencio al desactivar [BP]).
+ *
+ * Devuelve:  1 = driver acoplado; 0 = sin driver coincidente; <0 = -errno
+ * (p.ej. -EBUSY si la interfaz ya tenía driver, -ENODEV si se desconectó).
+ */
+JNIEXPORT jint JNICALL
+Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeAttachKernelDriver(
+    JNIEnv *env, jobject thiz, jint fd, jint intfId) {
+    (void)thiz; (void)env;
+    if (fd < 0 || intfId < 0) return -1;
+    struct usbdevfs_ioctl ctl;
+    memset(&ctl, 0, sizeof(ctl));
+    ctl.ifno = (unsigned int)intfId;
+    ctl.ioctl_code = USBDEVFS_CONNECT; /* _IO('U', 23): device_attach() */
+    ctl.data = nullptr;                /* _IOC_SIZE=0: el kernel no lo toca */
+    int r = ioctl(fd, USBDEVFS_IOCTL, &ctl);
+    if (r < 0) {
+        int err = errno;
+        LOGW("nativeAttachKernelDriver(iface=%d) falló errno=%d (%s)%s",
+             intfId, err, strerror(err),
+             err == EBUSY ? " — la interfaz ya tiene driver acoplado" : "");
+        return -err;
+    }
+    LOGI("nativeAttachKernelDriver(iface=%d) r=%d (%s)", intfId, r,
+         r > 0 ? "driver del kernel acoplado (snd-usb-audio)"
+               : "sin driver coincidente");
+    return r;
 }
 
 } /* extern "C" */

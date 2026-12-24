@@ -11,6 +11,7 @@ import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 
 /**
@@ -97,6 +98,13 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     private external fun nativeStop(handle: Long)
     private external fun nativeFlush(handle: Long, seekGen: Long)
     private external fun nativeGetAltSetting(handle: Long): Int
+
+    /**
+     * Re-acopla el driver del kernel (snd-usb-audio) a una interfaz ya liberada
+     * (sub-comando USBDEVFS_CONNECT vía USBDEVFS_IOCTL -> device_attach()).
+     * Devuelve 1 = driver acoplado, 0 = sin driver coincidente, <0 = -errno.
+     */
+    private external fun nativeAttachKernelDriver(fd: Int, intfId: Int): Int
     private external fun nativePickAlt(
         descBlob: ByteArray, sampleRate: Int, channels: Int, bitDepthSrc: Int
     ): Int
@@ -134,6 +142,39 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
          *  compartido, pero «Info USB» conserva el estado real del USB. */
         @Volatile
         var lastDiagnostics: String = "—"
+
+        /**
+         * Lock GLOBAL que serializa las transiciones USB (open/close/re-acople
+         * snd-usb-audio) entre instancias e hilos: el motor recrea
+         * [UsbDirectBackend] por pista y el servicio puede reiniciarse mientras
+         * el writer anterior aún está cerrando. Evita dos cierres/aperturas
+         * solapados sobre el mismo DAC USB (causa de re-acoples fallidos y
+         * silencio al repetir el ciclo [BP] ON->OFF).
+         */
+        private val usbTransitionLock = Any()
+
+        /** true mientras hay una transición USB (open/close/re-acople) en curso. */
+        @Volatile
+        var usbTransitionActive: Boolean = false
+            private set
+
+        /**
+         * Timestamp [SystemClock.elapsedRealtime] del último release de
+         * interfaces + re-acople de snd-usb-audio (USBDEVFS_CONNECT).
+         * [com.amlouwu7.toff.engine.PlaybackEngine] lo usa para esperar a que
+         * AudioService re-enumeré el DAC y no abrir AudioTrack con un
+         * AudioDeviceInfo obsoleto/ausente (silencio tras [BP] OFF).
+         */
+        @Volatile
+        var lastUsbReattachMs: Long = 0L
+            private set
+
+        /** Informe del último cierre USB: resultado por interfaz de
+         *  releaseInterface()/nativeAttachKernelDriver() y URBs en vuelo.
+         *  Visible en «Info USB» (telemetría global). */
+        @Volatile
+        var lastUsbCloseReport: String = "—"
+            private set
 
         /**
          * Registra un fallo ocurrido FUERA de [open] (p. ej. FlacNativeDecoder
@@ -181,6 +222,18 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
             } catch (_: Throwable) {
                 false
             }
+        }
+
+        /**
+         * ¿Hay algún DAC USB de audio PRESENTE (con o sin permiso)? Lo usa
+         * PlaybackEngine para decidir si merece la pena esperar a que
+         * AudioService re-enumeré el DAC tras un re-acople: si el usuario lo
+         * desconectó, no se debe bloquear esperando.
+         */
+        fun hasAudioDevice(context: Context): Boolean {
+            val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+                ?: return false
+            return findAudioDevice(mgr) != null
         }
 
         /**
@@ -283,6 +336,21 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
      * Libera handle nativo, claims y conexión USB sin tocar la telemetría
      * (para limpiar fallos dentro de open() sin pisar lastOpenEvent). Con
      * [captureDetail]/[markClosed] replica la telemetría de [close].
+     *
+     * Secuencia de devolución del DAC a snd-usb-audio (bug del 2o ciclo
+     * [BP] ON->OFF en LUXOR):
+     *  1. nativeStop(): fade + mute FU + stop/drain de URBs + alt 0 + UNMUTE
+     *     del FU con reintentos (logcat "UsbAudioEngine: nativeStop: …").
+     *  2. releaseInterface() de AudioStreaming OUT primero y AudioControl
+     *     después (cortar el flujo antes de soltar los controles).
+     *  3. Pausa corta (~40 ms) para que el DAC asiente tras alt 0/unmute.
+     *  4. Re-acople con USBDEVFS_CONNECT (nativeAttachKernelDriver) AudioControl
+     *     primero: snd-usb-audio crea la tarjeta desde la AC y ata las AS él
+     *     mismo; después el resto de interfaces.
+     *  5. conn.close() y marca lastUsbReattachMs para que PlaybackEngine espere
+     *     la re-enumeración de AudioService antes de abrir AudioTrack.
+     * Todo dentro de [usbTransitionLock]: nunca dos cierres/aperturas solapados
+     * sobre el mismo DAC.
      */
     private fun releaseConnectionResources(
         captureDetail: Boolean = false,
@@ -301,24 +369,105 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         }
         if (h != 0L) {
             try {
-                nativeStop(h) // join hilo iso + mute/alt0 + close fd dup
+                nativeStop(h) // join hilo iso + mute/alt0/unmute + close fd dup
             } catch (_: Throwable) {
             }
             if (markClosed) lastOpenEvent = "close(): sesión USB activa cerrada"
         }
+        // URBs en vuelo al parar (del detalle FINAL capturado EN ESTA llamada
+        // antes de nativeStop: campo "urbSubmitted=<urbActive>/<total>"). >0 en
+        // cierres repetidos = el motor salió sin drenar (sospechoso del bug;
+        // nativeStop lo precisa en logcat). Si no hubo handle ni captura, "?".
+        val urbsInFlight = if (h != 0L && captureDetail) {
+            Regex("urbSubmitted=(\\d+)/")
+                .find(lastNativeDetail)?.groupValues?.getOrNull(1) ?: "?"
+        } else {
+            "?"
+        }
         val conn = connection
         connection = null
         if (conn != null) {
-            for (intf in claimedIfaces) {
+            val report = StringBuilder()
+            synchronized(usbTransitionLock) {
+                usbTransitionActive = true
                 try {
-                    conn.releaseInterface(intf)
+                    // 2) Release: AS OUT (subclass 0x02) primero, AC (0x01) después.
+                    val releaseOrder = claimedIfaces.sortedWith(
+                        compareBy({ if (it.interfaceSubclass == 0x02) 0 else 1 }, { it.id })
+                    )
+                    for (intf in releaseOrder) {
+                        val ok = try {
+                            conn.releaseInterface(intf)
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "releaseInterface(id=${intf.id})", t)
+                            false
+                        }
+                        report.append(if (ok) "R${intf.id}:ok " else "R${intf.id}:FAIL ")
+                        Log.i(
+                            TAG,
+                            "USB close: releaseInterface(id=${intf.id} " +
+                                "sub=${intf.interfaceSubclass} alt=${intf.alternateSetting}) -> $ok"
+                        )
+                    }
+                    claimedIfaces.clear()
+                    if (releaseOrder.isNotEmpty()) {
+                        // 3) Resguardo: el DAC acaba de pasar por set_alt_idle +
+                        // unmute del FU (nativeStop); darle tiempo a asentar antes
+                        // de re-acoplar snd-usb-audio.
+                        try {
+                            Thread.sleep(40)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                        }
+                        // 4) Re-acople: AC (0x01) primero, luego el resto.
+                        val connectOrder = releaseOrder.sortedBy {
+                            if (it.interfaceSubclass == 0x01) 0 else 1
+                        }
+                        val fd = try {
+                            conn.fileDescriptor
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "fileDescriptor para re-acople", t)
+                            -1
+                        }
+                        for (intf in connectOrder) {
+                            val r = if (fd >= 0) {
+                                try {
+                                    nativeAttachKernelDriver(fd, intf.id)
+                                } catch (t: Throwable) {
+                                    Log.w(TAG, "nativeAttachKernelDriver(id=${intf.id})", t)
+                                    -1
+                                }
+                            } else {
+                                -2 // sin fd: no se pudo pedir el re-acople
+                            }
+                            report.append(
+                                when {
+                                    r > 0 -> "C${intf.id}:bound "
+                                    r == 0 -> "C${intf.id}:nodrv "
+                                    else -> "C${intf.id}:err$r "
+                                }
+                            )
+                            Log.i(
+                                TAG,
+                                "USB close: nativeAttachKernelDriver(iface=${intf.id}) -> $r " +
+                                    "(1=acoplado 0=sin driver <0=-errno)"
+                            )
+                        }
+                        lastUsbReattachMs = SystemClock.elapsedRealtime()
+                    }
+                    lastUsbCloseReport =
+                        "urbsEnVuelo=$urbsInFlight ${report.toString().trim()}".trim()
+                    Log.i(TAG, "USB close: $lastUsbCloseReport")
+                } finally {
+                    usbTransitionActive = false
+                }
+                try {
+                    conn.close()
                 } catch (_: Throwable) {
                 }
             }
-            claimedIfaces.clear()
-            try {
-                conn.close()
-            } catch (_: Throwable) {
+            if (markClosed) {
+                lastOpenEvent = "close(): sesión USB cerrada | $lastUsbCloseReport"
             }
         }
         device = null
@@ -330,6 +479,22 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
 
     override fun open(format: PcmFormat): Boolean {
         close() // limpia estado previo (handle/conexión)
+        // Serialización GLOBAL de la transición USB: claim/nativeStart de esta
+        // apertura nunca se solapan con el close/re-acople de otra instancia
+        // (motor por pista, servicio reiniciado, [BP] alternado dos veces).
+        var result = false
+        synchronized(usbTransitionLock) {
+            usbTransitionActive = true
+            try {
+                result = openLocked(format)
+            } finally {
+                usbTransitionActive = false
+            }
+        }
+        return result
+    }
+
+    private fun openLocked(format: PcmFormat): Boolean {
         lastError = null
         if (!nativeAvailable) return failOpen("librería nativa toff_usb_audio no disponible")
         val mgr = usbManager ?: return failOpen("UsbManager no disponible")
@@ -629,6 +794,8 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         sb.append("lastOpen/close: ").append(lastOpenEvent).append('\n')
         sb.append("lastNativeDetail: ").append(lastNativeDetail).append('\n')
         sb.append("lastDiagnostics: ").append(lastDiagnostics).append('\n')
+        sb.append("lastUsbClose: ").append(lastUsbCloseReport).append('\n')
+        sb.append("usbTransitionActive: ").append(usbTransitionActive).append('\n')
         sb.append("diagnostics: ").append(AudioOutputDiagnostics.summary()).append('\n')
     }
 

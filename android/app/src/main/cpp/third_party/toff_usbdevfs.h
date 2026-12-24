@@ -62,6 +62,14 @@ struct usbdevfs_setinterface {
     unsigned int altsetting;
 };
 
+/* Sub-comando de USBDEVFS_IOCTL para acoplar/desacoplar el driver del kernel
+ * de una interfaz (proc_ioctl en drivers/usb/core/devio.c). */
+struct usbdevfs_ioctl {
+    unsigned int ifno;       /* número de interfaz (bInterfaceNumber) */
+    unsigned int ioctl_code; /* USBDEVFS_DISCONNECT / USBDEVFS_CONNECT */
+    void *data;              /* solo se usa si _IOC_SIZE(ioctl_code) > 0 */
+};
+
 #define USBDEVFS_CONTROL _IOWR('U', 0, struct usbdevfs_ctrltransfer)
 #define USBDEVFS_SETINTERFACE _IOR('U', 4, struct usbdevfs_setinterface)
 #define USBDEVFS_SUBMITURB _IOR('U', 10, struct usbdevfs_urb)
@@ -69,12 +77,28 @@ struct usbdevfs_setinterface {
 #define USBDEVFS_REAPURBNDELAY _IOW('U', 13, void *)
 #define USBDEVFS_CLAIMINTERFACE _IOR('U', 15, unsigned int)
 #define USBDEVFS_RELEASEINTERFACE _IOR('U', 16, unsigned int)
+#define USBDEVFS_IOCTL _IOWR('U', 18, struct usbdevfs_ioctl)
 
 #define USBDEVFS_URB_TYPE_ISO 0
 #define USBDEVFS_URB_ISO_ASAP 0x02
 #define USBDEVFS_URB_SHORT_NOT_OK 0x01
 
 #endif /* !TOFF_USBDEVFS_BUNDLED */
+
+/*
+ * Red de seguridad: los sub-comandos de USBDEVFS_IOCTL para el driver del
+ * kernel. El <linux/usbdevice_fs.h> del sistema ya los trae (mismos números
+ * _IO del UAPI); si no, se definen aquí para que nativeAttachKernelDriver
+ * pueda re-acoplar snd-usb-audio tras releaseInterface().
+ *   USBDEVFS_DISCONNECT _IO('U', 22): usb_driver_release_interface()
+ *   USBDEVFS_CONNECT    _IO('U', 23): device_attach() (re-bind del driver)
+ */
+#ifndef USBDEVFS_DISCONNECT
+#define USBDEVFS_DISCONNECT _IO('U', 22)
+#endif
+#ifndef USBDEVFS_CONNECT
+#define USBDEVFS_CONNECT _IO('U', 23)
+#endif
 
 /*
  * Red de seguridad: el número de ioctl USBDEVFS_SUBMITURB codifica

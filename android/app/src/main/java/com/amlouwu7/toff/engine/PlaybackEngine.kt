@@ -16,6 +16,7 @@ import com.amlouwu7.toff.audio.AudioOutputBackend
 import com.amlouwu7.toff.audio.AudioTrackBackend
 import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.audio.PcmFormat
+import com.amlouwu7.toff.audio.UsbAudioDevices
 import com.amlouwu7.toff.audio.UsbDirectBackend
 import com.amlouwu7.toff.library.Track
 import java.nio.ByteBuffer
@@ -168,6 +169,15 @@ class PlaybackEngine(private val context: Context) {
     @Volatile private var positionOverrideMs: Long = -1L
     @Volatile private var positionOverrideGen: Long = -1L
     @Volatile private var autoFadeInArmed: Boolean = false
+
+    /** true mientras writerLoop cierra el backend de la sesión anterior
+     *  (closeBackendQuietly; en USB puede tardar ~0.5-1 s: drain de URBs,
+     *  unmute del FU, release y re-acople snd-usb-audio). Alternar [BP] o
+     *  pulsar Play en esta ventana NO fuerza reaperturas paralelas: el writer
+     *  converge al estado nuevo en su siguiente ciclo y la transición USB en
+     *  sí queda serializada por UsbDirectBackend.usbTransitionLock. */
+    @Volatile private var usbSessionClosing: Boolean = false
+
     private val seekLock = Any()
 
     // --- Cola PCM acotada (productor=decoder → consumidor=writer) ---
@@ -308,6 +318,14 @@ class PlaybackEngine(private val context: Context) {
      */
     fun setBitPerfectEnabled(enabled: Boolean) {
         if (bitPerfectEnabled == enabled) return
+        if (usbSessionClosing) {
+            // El writer sigue cerrando el backend anterior: no se fuerza una
+            // reapertura paralela. El flag queda publicado y el writer
+            // convergerá al nuevo estado en su siguiente ciclo (el epoch++ de
+            // reopenCurrentSession lo garantiza); las operaciones USB reales
+            // las serializa UsbDirectBackend.usbTransitionLock.
+            Log.i(TAG, "[BP]->$enabled durante cierre de sesión USB; el writer convergerá")
+        }
         bitPerfectEnabled = enabled
         prefs.edit().putBoolean(KEY_BIT_PERFECT, enabled).apply()
         reopenCurrentSession()
@@ -326,6 +344,12 @@ class PlaybackEngine(private val context: Context) {
      */
     fun reopenCurrentSession() {
         if (currentTrack == null || state == State.STOPPED) return
+        if (usbSessionClosing) {
+            // epoch++ es seguro durante el cierre: el writer aún no publicó la
+            // siguiente sesión, así que convergerá a este epoch con el flag
+            // [BP] vigente (sin solapar open/close sobre el mismo DAC).
+            Log.i(TAG, "reopenCurrentSession durante cierre USB (epoch++ seguro; writer convergerá)")
+        }
         val keepPos = positionMs
         epoch++
         synchronized(seekLock) {
@@ -393,6 +417,12 @@ class PlaybackEngine(private val context: Context) {
     }
 
     fun playPause() {
+        if (usbSessionClosing) {
+            // Pulsa Play/Pause mientras el writer cierra el backend USB: sólo
+            // se cambia el estado; al terminar el cierre el writer crea la
+            // sesión nueva y la aplica (pause/play) en su siguiente ciclo.
+            Log.i(TAG, "playPause durante cierre de sesión USB (state=$state); writer convergerá")
+        }
         when (state) {
             State.PLAYING -> state = State.PAUSED
             State.IDLE -> {
@@ -654,10 +684,25 @@ class PlaybackEngine(private val context: Context) {
                         // Cierra la sesión anterior (backend es de este hilo; el
                         // decoder lo libera ToffDecoder al ver el cambio de sesión).
                         if (old != null) {
-                            closeBackendQuietly(old.backend)
+                            val wasUsb = old.backend is UsbDirectBackend
+                            usbSessionClosing = true
+                            try {
+                                closeBackendQuietly(old.backend)
+                            } finally {
+                                usbSessionClosing = false
+                            }
                             current = null
                             session = null
                             pcmQueue.clear()
+                            if (wasUsb) {
+                                // USB cerrado: interfaces liberadas y
+                                // snd-usb-audio re-acoplado (USBDEVFS_CONNECT).
+                                // Dar tiempo a AudioService a re-enumerar el DAC
+                                // para que el próximo backend (AudioTrack) no
+                                // abra con un dispositivo obsoleto/ausente —
+                                // causa del silencio al repetir [BP] ON->OFF.
+                                waitBrieflyForReattachedUsbAudio()
+                            }
                         }
                         backendFlushPending = false
                         if (state == State.STOPPED || state == State.IDLE || desired < 0) {
@@ -1245,6 +1290,11 @@ class PlaybackEngine(private val context: Context) {
         }
 
         // --- Ruta normal: MediaCodec + Android14BitPerfect / AudioTrack ---
+        // Si la ruta USB Direct acaba de fallar/cerrar (release + re-acople
+        // snd-usb-audio), esperar la re-enumeración del DAC para que
+        // AudioTrackBackend no abra con un dispositivo obsoleto. No-op si no
+        // hubo re-acople reciente (la función se autogobierna).
+        waitBrieflyForReattachedUsbAudio()
         val dec = DecoderFactory.createFor(context, track.uri) ?: return null
         if (!dec.prepare(context, track.uri)) {
             dec.release()
@@ -1324,6 +1374,58 @@ class PlaybackEngine(private val context: Context) {
         } catch (_: Throwable) {
         }
         if (activeBackend === be) activeBackend = null
+    }
+
+    /**
+     * Espera a que AudioService re-enumeré el DAC USB después de cerrar
+     * [UsbDirectBackend] (interfaces liberadas + snd-usb-audio re-acoplado vía
+     * USBDEVFS_CONNECT). Esa re-enumeración es asíncrona (cientos de ms, a
+     * veces >1 s): si [AudioTrackBackend] abre antes, no encuentra el DAC (o
+     * encuentra uno obsoleto) y "reproduce" en el silencio — el bug del 2o
+     * ciclo [BP] ON->OFF en LUXOR.
+     *
+     * Sólo espera si: (a) hubo un re-acople reciente (lastUsbReattachMs dentro
+     * de los últimos 5 s), (b) el DAC sigue presente en UsbManager (si el
+     * usuario lo desconectó, no se bloquea) y (c) la plataforma expone
+     * salidas USB (API 28+). Mientras [UsbDirectBackend] era dueño del DAC,
+     * snd-usb-audio estaba desacoplado y el DAC NO figuraba en
+     * AudioManager.getDevices: cualquier salida USB que aparezca ahora es
+     * exactamente una enumeración nueva, no un dispositivo obsoleto. Ventana
+     * máxima ampliada a 1800 ms (el bug aparecía al cabo de ~1 s con el DAC
+     * ya re-acoplado pero aún no enumerado). Devuelve true si se confirmó la
+     * salida USB.
+     */
+    private fun waitBrieflyForReattachedUsbAudio(maxMs: Long = 1800L): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return true
+        val reattachTs = UsbDirectBackend.lastUsbReattachMs
+        val now = SystemClock.elapsedRealtime()
+        if (reattachTs <= 0L || now - reattachTs > 5000L) return true // sin re-acople reciente
+        if (!UsbDirectBackend.hasAudioDevice(context)) {
+            Log.i(TAG, "USB: re-acople reciente pero DAC ausente en UsbManager (¿desconectado?) — sin espera")
+            return true
+        }
+        val deadline = SystemClock.elapsedRealtime() + maxMs
+        var waitedMs = 0L
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (stopRequested || state == State.STOPPED) return true // el usuario paró
+            val dev = UsbAudioDevices.findUsbOutput(context)
+            if (dev != null) {
+                Log.i(
+                    TAG,
+                    "USB: DAC re-enumerado por AudioService tras ${waitedMs}ms " +
+                        "(id=${dev.id} type=${dev.type} product=${dev.productName})"
+                )
+                return true
+            }
+            sleepQuiet(100)
+            waitedMs += 100
+        }
+        Log.w(
+            TAG,
+            "USB: timeout ${maxMs}ms esperando re-enumeración del DAC; AudioTrack " +
+                "podría abrir sin dispositivo USB (salida del sistema / silencio en el DAC)"
+        )
+        return false
     }
 
     private fun releaseDecoderQuietly(dec: AudioDecoder?) {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.util.Log
 
 /**
  * Fallback funcional siempre disponible: AudioTrack estándar.
@@ -25,10 +26,21 @@ import android.media.AudioTrack
  */
 class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
 
+    companion object {
+        private const val TAG = "AudioTrackBackend"
+    }
+
     override val mode: OutputMode = OutputMode.STANDARD
 
     override var detail: String = "AudioTrack → salida del sistema"
         private set
+
+    /** Diagnóstico del ruteo USB en el último open() (visible en diagnostics()
+     *  y en logcat): dispositivo elegido y si setPreferredDevice lo aceptó.
+     *  Tras un re-acople de snd-usb-audio, un AudioDeviceInfo obsoleto hace
+     *  que setPreferredDevice falle o que el track suene en el sitio equivocado. */
+    private var usbDeviceNote: String = "sin abrir"
+    private var preferredDeviceApplied: Boolean? = null
 
     private var track: AudioTrack? = null
     private var sourceEncoding: Int = AudioFormat.ENCODING_PCM_16BIT
@@ -95,9 +107,40 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
 
             val usb = UsbAudioDevices.findUsbOutput(context)
             if (usb != null) {
-                built.setPreferredDevice(usb)
-                detail = "AudioTrack → USB (${UsbAudioDevices.describeDevice(usb)})"
+                // setPreferredDevice devuelve false si el dispositivo no es
+                // compatible/ya no existe (p.ej. AudioDeviceInfo obsoleto tras
+                // un re-acople de snd-usb-audio): dejar traza clara, porque el
+                // track se abrirá pero NO quedará roteado al DAC (silencio
+                // aparente).
+                val prefOk = try {
+                    built.setPreferredDevice(usb)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "setPreferredDevice(id=${usb.id}) excepción", t)
+                    false
+                }
+                preferredDeviceApplied = prefOk
+                usbDeviceNote = "id=${usb.id} type=${usb.type} " +
+                    "product=${usb.productName} pref=$prefOk"
+                Log.i(TAG, "AudioTrack open: USB elegida -> $usbDeviceNote")
+                if (!prefOk) {
+                    Log.w(
+                        TAG,
+                        "setPreferredDevice devolvió false para " +
+                            UsbAudioDevices.describeDevice(usb) +
+                            " — AudioTrack NO garantizará ruteo al DAC " +
+                            "(¿re-acople reciente / dispositivo obsoleto?)"
+                    )
+                }
+                detail = "AudioTrack → USB (${UsbAudioDevices.describeDevice(usb)})" +
+                    (if (prefOk) "" else " (preferred device NO aplicado)")
             } else {
+                preferredDeviceApplied = null
+                usbDeviceNote = "sin salida USB en AudioManager"
+                Log.w(
+                    TAG,
+                    "AudioTrack open: no hay salida USB en AudioManager " +
+                        "(¿DAC re-acoplado aún no re-enumerado?) -> salida del sistema"
+                )
                 detail = "AudioTrack → salida del sistema"
             }
 
@@ -132,7 +175,17 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
             var off = 0
             while (off < len) {
                 val w = t.write(data, off, len - off) // WRITE_BLOCKING
-                if (w <= 0) return false // ERROR_DEAD_OBJECT / invalid op
+                if (w <= 0) {
+                    // ERROR_DEAD_OBJECT / invalid op / dispositivo muerto tras
+                    // re-acople: traza con el estado real del track y el ruteo.
+                    val st = try {
+                        t.state
+                    } catch (_: Throwable) {
+                        -1
+                    }
+                    Log.w(TAG, "AudioTrack.write -> $w (state=$st) usb=$usbDeviceNote")
+                    return false
+                }
                 off += w
             }
             true
@@ -161,16 +214,27 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
     }
 
     override fun diagnostics(): String {
-        val t = track ?: return "sin abrir"
+        val t = track
         val bufMs = if (bytesPerSecond > 0) bufferBytes * 1000L / bytesPerSecond else 0L
         val underruns = try {
-            t.underrunCount
+            t?.underrunCount
         } catch (_: Throwable) {
             -1
         }
         val playedName = encodingName(playedEncoding)
         val convNote = if (targetEncoding != null) " conv<-${encodingName(sourceEncoding)}" else ""
-        return "ch=$diagChannels ${diagSampleRate}Hz $playedName$convNote buf=${bufMs}ms underruns=$underruns"
+        val stateNote = try {
+            t?.let { " state=${it.state}" } ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+        val prefNote = when (preferredDeviceApplied) {
+            true -> ""
+            false -> " | setPreferredDevice FALSE (¿DAC obsoleto tras re-acople?)"
+            null -> ""
+        }
+        return "ch=$diagChannels ${diagSampleRate}Hz $playedName$convNote " +
+            "buf=${bufMs}ms underruns=$underruns$stateNote | usb=$usbDeviceNote$prefNote"
     }
 
     private fun encodingName(enc: Int): String = when (enc) {
