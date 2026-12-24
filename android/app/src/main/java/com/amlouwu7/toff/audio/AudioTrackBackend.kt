@@ -105,7 +105,26 @@ class AudioTrackBackend(private val context: Context) : AudioOutputBackend {
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
                 .build()
 
-            val usb = UsbAudioDevices.findUsbOutput(context)
+            // Tras un re-acople de snd-usb-audio, AudioManager puede tardar
+            // cientos de ms en volver a listar la salida USB ("listAudioPorts
+            // failed"): reintentar hasta 3 veces (150 ms cada uno) antes de
+            // caer a la salida del sistema, donde el DAC quedaría en silencio
+            // aparente. Los reintentos NO reconstruyen el AudioTrack (el
+            // dispositivo preferente se fija tras construirlo, vía
+            // setPreferredDevice).
+            var usb = UsbAudioDevices.findUsbOutput(context)
+            var usbRetry = 0
+            while (usb == null && usbRetry < 3) {
+                usbRetry++
+                Log.i(TAG, "AudioTrack open: sin salida USB en AudioManager; reintento $usbRetry/3 en 150 ms")
+                try {
+                    Thread.sleep(150)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+                usb = UsbAudioDevices.findUsbOutput(context)
+            }
             if (usb != null) {
                 // setPreferredDevice devuelve false si el dispositivo no es
                 // compatible/ya no existe (p.ej. AudioDeviceInfo obsoleto tras

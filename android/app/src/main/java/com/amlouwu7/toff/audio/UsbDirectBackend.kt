@@ -112,9 +112,13 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         var nativeAvailable: Boolean = false
             private set
 
-        /** Instante (SystemClock.elapsedRealtime) de la última liberación/re-acople
-         *  del DAC USB; permite a PlaybackEngine esperar brevemente si AudioFlinger
-         *  aún está re-enumerando el dispositivo al pasar a AudioTrack. */
+        /** Instante EXACTO (SystemClock.elapsedRealtime) en que terminaron el
+         *  último releaseInterface + attachKernelDriver del DAC USB (marcado
+         *  justo al concluir el re-acople, dentro de usbTransitionLock). Permite
+         *  a PlaybackEngine esperar la re-enumeración por AudioFlinger y el
+         *  enfriamiento del HAL MediaTek (~2.1 s de standby que destruye un
+         *  AudioALSAPlaybackHandlerUsb zombi con mPcm == NULL) antes de abrir
+         *  AudioTrack al pasar a AudioTrack. */
         @Volatile
         var lastReleaseElapsedMs: Long = 0L
             private set
@@ -382,14 +386,13 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                         )
                     }
                     if (releaseOrder.isNotEmpty()) {
-                        // Resguardo: el DAC acaba de pasar por set_alt_idle +
-                        // unmute del FU (nativeStop); darle tiempo a asentar
-                        // antes de re-acoplar snd-usb-audio.
-                        try {
-                            Thread.sleep(40)
-                        } catch (_: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                        }
+                        // SIN pausa entre releaseInterface y el re-acople: el HAL
+                        // MediaTek (FIIO QX13) dispara createOrUpdatePatch/flag 4
+                        // ~22-26 ms antes de que termine releaseInterface(iface=1);
+                        // cualquier pausa alarga la ventana en que la interfaz
+                        // sigue reclamada y provoca "proxy_prepare fail, ret -22"
+                        // con mPcm == NULL (AudioALSAPlaybackHandlerUsb zombi
+                        // hasta el standby ~2.1 s). Se encadena lo más rápido posible.
                         // 2) Re-acoplar el driver del kernel (snd-usb-audio)
                         //    antes de cerrar conn.fileDescriptor para que
                         //    Android/AudioFlinger recupere el DAC sin
@@ -431,6 +434,15 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                             Log.w(TAG, "USB: re-acople omitido (nativeAvailable=$nativeAvailable fd=$fd)")
                         }
                     }
+                    // Timestamp EXACTO de fin de releaseInterface +
+                    // attachKernelDriver: se marca JUSTO al terminar el
+                    // re-acople (dentro del usbTransitionLock, no antes ni
+                    // después de conn.close()). PlaybackEngine lo usa para el
+                    // enfriamiento del HAL MediaTek (~2.1 s de standby que
+                    // destruye el handler USB zombi) antes de abrir AudioTrack.
+                    if (ifaces.isNotEmpty()) {
+                        lastReleaseElapsedMs = SystemClock.elapsedRealtime()
+                    }
                     lastUsbCloseReport =
                         "urbsEnVuelo=$urbsInFlight ${report.toString().trim()}".trim()
                     Log.i(TAG, "USB close: $lastUsbCloseReport")
@@ -443,7 +455,6 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                 }
             }
             if (ifaces.isNotEmpty()) {
-                lastReleaseElapsedMs = SystemClock.elapsedRealtime()
                 if (markClosed && h != 0L) {
                     lastOpenEvent =
                         "close(): sesión USB cerrada y driver re-acoplado | $lastUsbCloseReport"
