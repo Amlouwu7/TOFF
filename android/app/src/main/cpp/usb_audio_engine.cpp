@@ -184,6 +184,63 @@ static void free_urbs(Engine *e) {
     atomic_store(&e->urbActive, 0);
 }
 
+/* Descarta y reapea todos los URBs pendientes antes de cambiar a alt=0 o
+ * liberar buffers. Es crucial porque e->fd es un dup() del fd de
+ * UsbDeviceConnection: close(e->fd) NO mata los URBs mientras Java mantenga
+ * la conexión abierta. Solo debe llamarse desde iso_thread (dueño de URBs). */
+static void drain_discarded_urbs(Engine *e) {
+    if (!e || e->fd < 0) return;
+    for (int i = 0; i < e->numUrbs; i++) {
+        Urb &u = e->urbs[i];
+        if (u.active && u.urb) {
+            ioctl(e->fd, USBDEVFS_DISCARDURB, u.urb);
+        }
+    }
+    int remaining = atomic_load(&e->urbActive);
+    if (remaining < 0) remaining = 0;
+    struct pollfd pfd;
+    pfd.fd = e->fd;
+    pfd.events = POLLIN;
+    for (int guard = 0; guard < 50 && remaining > 0; guard++) {
+        int progressed = 0;
+        int fatalErr = 0;
+        for (int k = 0; k < e->numUrbs; k++) {
+            struct usbdevfs_urb *reaped = nullptr;
+            int rr = ioctl(e->fd, USBDEVFS_REAPURBNDELAY, &reaped);
+            if (rr != 0 || !reaped) {
+                int err = errno;
+                if (rr != 0 && err != EAGAIN && err != EINTR) {
+                    fatalErr = err;
+                }
+                break;
+            }
+            progressed = 1;
+            atomic_fetch_add(&e->reaped, 1);
+            remaining--;
+            for (int i = 0; i < e->numUrbs; i++) {
+                if (e->urbs[i].urb == reaped) {
+                    e->urbs[i].active = 0;
+                    break;
+                }
+            }
+        }
+        if (fatalErr != 0) {
+            LOGW("drain_discarded_urbs: REAP errno=%d (%s) con %d pendiente(s)",
+                 fatalErr, strerror(fatalErr), remaining);
+            break;
+        }
+        if (remaining <= 0) break;
+        if (!progressed) {
+            int pr = poll(&pfd, 1, 2);
+            if (pr < 0 && errno != EINTR) break;
+        }
+    }
+    for (int i = 0; i < e->numUrbs; i++) {
+        e->urbs[i].active = 0;
+    }
+    atomic_store(&e->urbActive, remaining > 0 ? remaining : 0);
+}
+
 /* ---- Ring buffer SPSC lock-free (todo en SAMPLES int32, no en frames) ----
  * Un frame = channels muestras interleaved. ringCap es potencia de 2 y
  * ring_used/ring_free/ring_push/ring_pull cuentan MUESTRAS. */
@@ -652,19 +709,10 @@ static void *iso_thread(void *arg) {
         }
     }
     if (!setupOk) {
-        /* No se liberan aquí los URBs: nativeStart verá urbActive==0 y tras
-         * join+close(fd) llama a free_urbs, de modo que nunca se libera
-         * memoria que el kernel aún referencia. IMPORTANTE: initDone se marca
-         * DESPUÉS del discard/urbActive=0; si se marcara antes, nativeStart
-         * podría leer urbActive>0 y devolver un handle ya muerto. */
-        for (int i = 0; i < e->numUrbs; i++) {
-            Urb &u = e->urbs[i];
-            if (u.active && u.urb) {
-                ioctl(e->fd, USBDEVFS_DISCARDURB, u.urb);
-                u.active = 0;
-            }
-        }
-        atomic_store(&e->urbActive, 0);
+        /* Descarta y reapea aquí para que nativeStart pueda pasar a alt=0 y
+         * liberar URBs sin UAF. initDone se marca DESPUÉS de stopRequested=1
+         * para que nativeStart aborte siempre (incluso si quedara algún URB). */
+        drain_discarded_urbs(e);
         atomic_store(&e->running, 0);
         atomic_store(&e->stopRequested, 1);
         atomic_store(&e->initDone, 1);
@@ -706,8 +754,8 @@ static void *iso_thread(void *arg) {
                 atomic_fetch_add(&e->urbErrors, 1);
                 e->errUrb = reaped->status;
             }
-            if (atomic_load(&e->stopRequested)) break;
-            /* Identifica el URB del pool por su buffer. */
+            /* Identifica el URB del pool por su buffer y limpia active antes
+             * de comprobar stopRequested para no descartar un URB ya reapeado. */
             Urb *match = nullptr;
             for (int i = 0; i < e->numUrbs; i++) {
                 if (e->urbs[i].active && e->urbs[i].buffer == reaped->buffer) {
@@ -715,6 +763,8 @@ static void *iso_thread(void *arg) {
                     break;
                 }
             }
+            if (match) match->active = 0;
+            if (atomic_load(&e->stopRequested)) break;
             if (match && nDone < MAX_URBS) done[nDone++] = match;
         }
         if (nDone == 0) {
@@ -749,17 +799,10 @@ static void *iso_thread(void *arg) {
         }
     }
 
-    /* Stop/error: discard de URBs pendientes (nunca bloquear indefinidamente).
-     * La memoria de los URBs la libera nativeStop/nativeStart DESPUÉS de
-     * close(fd) (free_urbs): el kernel ya no puede tocar buffers liberados. */
-    for (int i = 0; i < e->numUrbs; i++) {
-        Urb &u = e->urbs[i];
-        if (u.active && u.urb) {
-            ioctl(e->fd, USBDEVFS_DISCARDURB, u.urb);
-            u.active = 0;
-        }
-    }
-    atomic_store(&e->urbActive, 0);
+    /* Stop/error: discard + reap de URBs pendientes para que SETINTERFACE(alt=0)
+     * no choque con URBs en vuelo y free_urbs() no libere buffers que el kernel
+     * aún use (close(dup_fd) no mata URBs mientras UsbDeviceConnection siga vivo). */
+    drain_discarded_urbs(e);
     atomic_store(&e->running, 0);
     atomic_store(&e->stopRequested, 1);
     free(lastFrame);
@@ -955,6 +998,7 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
         LOGE("nativeStart: pthread_create falló error=%d (%s)", prc, strerror(prc));
         set_start_error("pthread_create falló error=%d (%s)", prc, strerror(prc));
         set_alt_idle(e);
+        usleep(3000);
         fu_set_mute(e, false);
         free(e->ringBuf); close(e->fd); free(e);
         return (jlong)-13;
@@ -965,8 +1009,8 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
      * nativeStart devuelve error para que el caller caiga a otro backend. */
     for (int i = 0; i < 500 && !atomic_load(&e->initDone); i++) usleep(1000);
     int urbActive = atomic_load(&e->urbActive);
-    if (urbActive <= 0) {
-        LOGE("nativeStart: 0/%d URBs activos transmitando (urbErrors=%ld errUrb=%d) — aborta",
+    if (urbActive <= 0 || atomic_load(&e->stopRequested)) {
+        LOGE("nativeStart: 0/%d URBs activos transmitiendo (urbErrors=%ld errUrb=%d) — aborta",
              e->numUrbs, (long)atomic_load(&e->urbErrors), e->errUrb);
         set_start_error(
             "0/%d URBs isocronos activos (urbErrors=%ld errUrb=%d errSetIf=%d "
@@ -978,11 +1022,17 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStart(
         atomic_store(&e->stopRequested, 1);
         atomic_store(&e->running, 0);
         pthread_join(e->isoThread, NULL);
-        fu_set_mute(e, true);
         set_alt_idle(e);
+        usleep(3000);
+        fu_set_mute(e, false);
         close(e->fd);
         e->fd = -1;
-        free_urbs(e); /* ya tras close(fd): el kernel no referencia estos buffers */
+        if (atomic_load(&e->urbActive) == 0) {
+            free_urbs(e);
+        } else {
+            LOGW("nativeStart abort: %d URB(s) sin reapear; se omite free_urbs",
+                 atomic_load(&e->urbActive));
+        }
         free(e->ringBuf);
         free(e);
         return (jlong)-14;
@@ -1152,27 +1202,66 @@ Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativePickAlt(
     return (jint)alt.altSetting;
 }
 
+JNIEXPORT jint JNICALL
+Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeAttachKernelDriver(
+    JNIEnv *env, jobject, jint fd, jint ifaceNumber) {
+    (void)env;
+    if (fd < 0 || ifaceNumber < 0) return -EINVAL;
+    struct usbdevfs_ioctl cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.ifno = (int)ifaceNumber;
+    cmd.ioctl_code = (int)USBDEVFS_CONNECT;
+    cmd.data = nullptr;
+    if (ioctl(fd, USBDEVFS_IOCTL, &cmd) != 0) {
+        int err = errno;
+        /* EBUSY es normal si al re-acoplar AudioControl, snd-usb-audio ya
+         * reclamó también las interfaces AudioStreaming asociadas. */
+        if (err == EBUSY) {
+            LOGI("USBDEVFS_CONNECT(iface=%d): ya reclamada por driver del kernel",
+                 (int)ifaceNumber);
+            return 1;
+        }
+        LOGW("USBDEVFS_CONNECT(iface=%d) falló errno=%d (%s)",
+             (int)ifaceNumber, err, strerror(err));
+        return -err;
+    }
+    LOGI("USBDEVFS_CONNECT(iface=%d): driver del kernel re-acoplado OK", (int)ifaceNumber);
+    return 0;
+}
+
 JNIEXPORT void JNICALL
 Java_com_amlouwu7_toff_audio_UsbDirectBackend_nativeStop(JNIEnv *env, jobject, jlong handle) {
     (void)env;
     Engine *e = (Engine *)(intptr_t)handle;
     if (!e) return;
-    /* Fade-out de software (~8 ms) antes de mutear/cortar en seco: evita el
-     * click al cerrar o cambiar de formato. Luego mute FU + alt 0 idle. */
+    /* 1) Fade-out de software (~8 ms) y mute del FU antes de parar el stream:
+     *    evita el click audible. */
     atomic_store(&e->gainTargetQ16, 0);
     for (int i = 0; i < 16 && atomic_load(&e->gainCurQ16) > 0; i++) {
         usleep(1000);
     }
     fu_set_mute(e, true);
-    set_alt_idle(e);
-    usleep(3000);
+    /* 2) Detener y esperar a iso_thread (descarta y reapea todos los URBs)
+     *    ANTES de SETINTERFACE(alt=0): hacerlo con URBs en vuelo daba EBUSY
+     *    y dejaba la interfaz streaming fuera de idle. */
     atomic_store(&e->stopRequested, 1);
     atomic_store(&e->running, 0);
-    pthread_join(e->isoThread, NULL); /* join total antes de cerrar el fd */
+    pthread_join(e->isoThread, NULL);
+    /* 3) Dejar la interfaz en alt=0 (idle) y quitar el Mute del FU para que
+     *    snd-usb-audio / AudioFlinger no hereden el DAC silenciado al recuperar
+     *    el control del dispositivo. */
+    set_alt_idle(e);
+    usleep(3000);
+    fu_set_mute(e, false);
     if (e->fd >= 0) { close(e->fd); e->fd = -1; }
-    /* Cerrar el fd antes de liberar URBs: usbfs mata/reapea los URBs en vuelo
-     * de forma síncrona; liberar antes era un use-after-free potencial. */
-    free_urbs(e);
+    /* 4) Solo liberar URBs si iso_thread reapeó todos: e->fd es un dup() y
+     *    close(e->fd) NO mata URBs mientras UsbDeviceConnection siga abierto. */
+    if (atomic_load(&e->urbActive) == 0) {
+        free_urbs(e);
+    } else {
+        LOGW("nativeStop: %d URB(s) sin reapear; se omite free_urbs para evitar UAF",
+             atomic_load(&e->urbActive));
+    }
     free(e->ringBuf);
     free(e);
 }

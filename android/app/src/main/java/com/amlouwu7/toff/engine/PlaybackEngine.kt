@@ -1,6 +1,7 @@
 package com.amlouwu7.toff.engine
 
 import android.content.Context
+import android.hardware.usb.UsbManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -16,6 +17,7 @@ import com.amlouwu7.toff.audio.AudioOutputBackend
 import com.amlouwu7.toff.audio.AudioTrackBackend
 import com.amlouwu7.toff.audio.OutputMode
 import com.amlouwu7.toff.audio.PcmFormat
+import com.amlouwu7.toff.audio.UsbAudioDevices
 import com.amlouwu7.toff.audio.UsbDirectBackend
 import com.amlouwu7.toff.library.Track
 import java.nio.ByteBuffer
@@ -168,6 +170,7 @@ class PlaybackEngine(private val context: Context) {
     @Volatile private var positionOverrideMs: Long = -1L
     @Volatile private var positionOverrideGen: Long = -1L
     @Volatile private var autoFadeInArmed: Boolean = false
+    @Volatile private var deferSessionOpenUntilPlay: Boolean = false
     private val seekLock = Any()
 
     // --- Cola PCM acotada (productor=decoder → consumidor=writer) ---
@@ -301,17 +304,65 @@ class PlaybackEngine(private val context: Context) {
 
     /**
      * Activa/desactiva Bit-Perfect (botón [BP]) y persiste
-     * "bit_perfect_enabled" en toff_prefs. Si hay una pista cargada (reproduciendo
-     * o en pausa) fuerza la reapertura limpia de la sesión conservando
-     * [positionMs], de modo que el cambio entre Bit-Perfect (USB Direct /
-     * Android 14) y AudioTrack se aplique de inmediato sin perder la posición.
+     * "bit_perfect_enabled" en toff_prefs.
+     *
+     * - Al desactivar ([enabled] == false) con una pista cargada: pausa la
+     *   reproducción, invalida la sesión para que ToffWriter cierre y libere
+     *   limpiamente UsbDirectBackend (devolviendo el DAC al sistema) y deja
+     *   pendiente la apertura de AudioTrack hasta que el usuario vuelva a
+     *   pulsar Play/Reanudar.
+     * - Al activar ([enabled] == true): si estaba pausado esperando Play tras
+     *   apagar [BP], mantiene la pausa (al pulsar Play abrirá con Bit-Perfect);
+     *   en otro caso reabre la sesión conservando [positionMs].
      */
     fun setBitPerfectEnabled(enabled: Boolean) {
         if (bitPerfectEnabled == enabled) return
         bitPerfectEnabled = enabled
         prefs.edit().putBoolean(KEY_BIT_PERFECT, enabled).apply()
-        reopenCurrentSession()
+        if (!enabled) {
+            pauseAndReleaseCurrentSession()
+        } else if (!(deferSessionOpenUntilPlay && state == State.PAUSED)) {
+            reopenCurrentSession()
+        }
         notifyStateChanged()
+    }
+
+    /**
+     * Pausa la reproducción actual e invalida la sesión vigente para que
+     * ToffWriter cierre y libere de inmediato el backend activo (p. ej.
+     * UsbDirectBackend + re-acople de snd-usb-audio), sin abrir AudioTrack
+     * todavía. La posición se conserva para reanudar al pulsar Play.
+     */
+    private fun pauseAndReleaseCurrentSession() {
+        if (currentTrack == null || state == State.STOPPED || state == State.IDLE) {
+            deferSessionOpenUntilPlay = false
+            return
+        }
+        val keepPos = positionMs
+        val prevBackend = activeBackend
+        state = State.PAUSED
+        deferSessionOpenUntilPlay = true
+        autoFadeInArmed = false
+        epoch++
+        synchronized(seekLock) {
+            val next = seekGeneration + 1
+            if (prevBackend is UsbDirectBackend) {
+                // Aborta de inmediato cualquier nativeWrite en vuelo (<=1 ms).
+                try {
+                    prevBackend.flushForSeek(next)
+                } catch (_: Throwable) {
+                }
+            }
+            seekGeneration = next
+            seekRequestMs = keepPos
+            positionMs = keepPos
+            positionOverrideMs = -1L
+            positionOverrideGen = -1L
+        }
+        pcmQueue.clear()
+        backendFlushPending = false
+        notifyPosition()
+        pcmQueue.offer(seekWakeChunk)
     }
 
     /**
@@ -320,21 +371,34 @@ class PlaybackEngine(private val context: Context) {
      * sesión vigente del writer: cierra el backend anterior y createSession()
      * abre una nueva con el backend que corresponda al flag Bit-Perfect vigente
      * (p. ej. pasar de AudioTrack a UsbDirectBackend en cuanto se concede el
-     * permiso USB). La petición de seek pendiente la consume el decoder NUEVO
-     * (el viejo comprueba epoch antes de takeSeekRequest), así que la
-     * reproducción continúa en keepPos sin perder la posición.
+     * permiso USB o al reactivar [BP]). La petición de seek pendiente la
+     * consume el decoder NUEVO (el viejo comprueba epoch antes de
+     * takeSeekRequest), así que la reproducción continúa en keepPos sin perder
+     * la posición.
      */
     fun reopenCurrentSession() {
-        if (currentTrack == null || state == State.STOPPED) return
+        if (currentTrack == null || state == State.STOPPED || state == State.IDLE) return
         val keepPos = positionMs
+        val prevBackend = activeBackend
+        deferSessionOpenUntilPlay = false
         epoch++
         synchronized(seekLock) {
-            seekGeneration++
+            val next = seekGeneration + 1
+            if (prevBackend is UsbDirectBackend) {
+                try {
+                    prevBackend.flushForSeek(next)
+                } catch (_: Throwable) {
+                }
+            }
+            seekGeneration = next
             seekRequestMs = keepPos
             positionMs = keepPos
+            positionOverrideMs = -1L
+            positionOverrideGen = -1L
         }
         pcmQueue.clear()
         backendFlushPending = false
+        pcmQueue.offer(seekWakeChunk)
     }
 
     /** Alterna Bit-Perfect y devuelve el nuevo estado (para el Toast de UI). */
@@ -372,6 +436,7 @@ class PlaybackEngine(private val context: Context) {
         val size = queueSize()
         if (index < 0 || index >= size) return
         autoFadeInArmed = false
+        deferSessionOpenUntilPlay = false
         // epoch++ invalida los chunks PCM de la pista anterior (mismo mecanismo
         // que el auto-avance): el consumidor los descarta al cambiar de epoch.
         epoch++
@@ -399,7 +464,12 @@ class PlaybackEngine(private val context: Context) {
                 playFirst()
                 return
             }
-            else -> state = State.PLAYING
+            else -> {
+                deferSessionOpenUntilPlay = false
+                state = State.PLAYING
+                ensureThreads()
+                pcmQueue.offer(seekWakeChunk)
+            }
         }
         notifyStateChanged()
     }
@@ -564,6 +634,7 @@ class PlaybackEngine(private val context: Context) {
     fun stopPlayback() {
         state = State.STOPPED
         autoFadeInArmed = false
+        deferSessionOpenUntilPlay = false
         epoch++
         targetIndex = -1
         currentIndex = -1
@@ -634,11 +705,13 @@ class PlaybackEngine(private val context: Context) {
                     current!!.track !== trackAt(desired)
 
                 if (needNew) {
+                    val openEpoch = epoch
                     val wantAutoFadeIn = autoFadeInArmed
                     autoFadeInArmed = false
                     val old = current
+                    val deferOpen = state == State.PAUSED && deferSessionOpenUntilPlay
                     val newTrack = if (state != State.STOPPED && state != State.IDLE &&
-                        desired >= 0
+                        !deferOpen && desired >= 0
                     ) trackAt(desired) else null
                     var newSession: Session? = null
                     // Reutiliza el backend USB abierto si el DAC sigue conectado
@@ -647,7 +720,7 @@ class PlaybackEngine(private val context: Context) {
                     if (old != null && newTrack != null) {
                         val usb = old.backend as? UsbDirectBackend
                         if (usb != null && usb.isSessionActive()) {
-                            newSession = createReusedUsbSession(epoch, newTrack, usb)
+                            newSession = createReusedUsbSession(openEpoch, newTrack, usb)
                         }
                     }
                     if (newSession == null) {
@@ -660,7 +733,10 @@ class PlaybackEngine(private val context: Context) {
                             pcmQueue.clear()
                         }
                         backendFlushPending = false
-                        if (state == State.STOPPED || state == State.IDLE || desired < 0) {
+                        if (state == State.STOPPED || state == State.IDLE || desired < 0 ||
+                            (state == State.PAUSED && deferSessionOpenUntilPlay)
+                        ) {
+                            if (old != null) notifyStateChanged()
                             sleepQuiet(50)
                             continue
                         }
@@ -669,7 +745,14 @@ class PlaybackEngine(private val context: Context) {
                             sleepQuiet(50)
                             continue
                         }
-                        newSession = createSession(epoch, track)
+                        newSession = createSession(openEpoch, track)
+                        if (openEpoch != epoch || stopRequested) {
+                            newSession?.let {
+                                closeBackendQuietly(it.backend)
+                                releaseDecoderQuietly(it.decoder)
+                            }
+                            continue
+                        }
                     } else {
                         // Sesión USB reutilizada: descarta audio viejo (cola +
                         // ring ya flusheado por createReusedUsbSession).
@@ -697,7 +780,10 @@ class PlaybackEngine(private val context: Context) {
                     activeBackend = newSession.backend
                     currentTrack = newSession.track
                     durationMs = newSession.track.durationMs.coerceAtLeast(0L)
-                    positionMs = 0L
+                    // Con seek pendiente (reapertura por [BP] o permiso USB),
+                    // conserva positionMs en lugar de reiniciarlo a 0:00.
+                    val preservePos = synchronized(seekLock) { seekRequestMs >= 0L }
+                    if (!preservePos) positionMs = 0L
                     consecutiveErrors = 0
                     session = newSession // publica
                     requestFocus()
@@ -1258,6 +1344,14 @@ class PlaybackEngine(private val context: Context) {
             dec.release()
             return null
         }
+        // Si acabamos de liberar UsbDirectBackend (USBDEVFS_CONNECT), esperar
+        // brevemente a que AudioFlinger vuelva a exponer el DAC USB para no
+        // arrancar AudioTrack por el altavoz si el usuario pulsa Play enseguida.
+        waitBrieflyForReattachedUsbAudio(sessionEpoch)
+        if (sessionEpoch != epoch || stopRequested) {
+            dec.release()
+            return null
+        }
         // Selección de backend en tiempo de ejecución, con fallback. Con [BP]
         // desactivado el selector omite Android14BitPerfect y usa AudioTrack.
         var be = AudioBackendSelector.select(context, bitPerfectEnabled)
@@ -1272,6 +1366,27 @@ class PlaybackEngine(private val context: Context) {
             be = fallback
         }
         return Session(sessionEpoch, track, dec, be, fmt, dec.sourceFormat)
+    }
+
+    /**
+     * Tras cerrar UsbDirectBackend y re-acoplar snd-usb-audio con
+     * USBDEVFS_CONNECT, AudioFlinger puede tardar unos cientos de ms en volver
+     * a listar el DAC en AudioManager. Si no hay DAC USB conectado o ya pasó
+     * la ventana de 600 ms, retorna al instante.
+     */
+    private fun waitBrieflyForReattachedUsbAudio(openEpoch: Int) {
+        val releasedAt = UsbDirectBackend.lastReleaseElapsedMs
+        if (releasedAt <= 0L) return
+        val elapsed = SystemClock.elapsedRealtime() - releasedAt
+        if (elapsed < 0L || elapsed >= 600L) return
+        val usbMgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+        if (UsbDirectBackend.findAudioDevice(usbMgr) == null) return
+        var waited = elapsed
+        while (waited < 600L && openEpoch == epoch && !stopRequested && state == State.PLAYING) {
+            if (UsbAudioDevices.findUsbOutput(context) != null) return
+            sleepQuiet(50)
+            waited = SystemClock.elapsedRealtime() - releasedAt
+        }
     }
 
     private fun onTrackFinished() {

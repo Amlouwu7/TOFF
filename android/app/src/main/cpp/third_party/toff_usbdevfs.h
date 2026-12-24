@@ -62,6 +62,12 @@ struct usbdevfs_setinterface {
     unsigned int altsetting;
 };
 
+struct usbdevfs_ioctl {
+    int ifno;
+    int ioctl_code;
+    void *data;
+};
+
 #define USBDEVFS_CONTROL _IOWR('U', 0, struct usbdevfs_ctrltransfer)
 #define USBDEVFS_SETINTERFACE _IOR('U', 4, struct usbdevfs_setinterface)
 #define USBDEVFS_SUBMITURB _IOR('U', 10, struct usbdevfs_urb)
@@ -69,6 +75,9 @@ struct usbdevfs_setinterface {
 #define USBDEVFS_REAPURBNDELAY _IOW('U', 13, void *)
 #define USBDEVFS_CLAIMINTERFACE _IOR('U', 15, unsigned int)
 #define USBDEVFS_RELEASEINTERFACE _IOR('U', 16, unsigned int)
+#define USBDEVFS_IOCTL _IOWR('U', 18, struct usbdevfs_ioctl)
+#define USBDEVFS_DISCONNECT _IO('U', 22)
+#define USBDEVFS_CONNECT _IO('U', 23)
 
 #define USBDEVFS_URB_TYPE_ISO 0
 #define USBDEVFS_URB_ISO_ASAP 0x02
@@ -80,15 +89,20 @@ struct usbdevfs_setinterface {
  * Red de seguridad: el número de ioctl USBDEVFS_SUBMITURB codifica
  * sizeof(struct usbdevfs_urb). Si el layout no coincide con el UAPI del kernel
  * del dispositivo (56 bytes en 64-bit por el campo usercontext; 44 en 32-bit),
- * el ioctl fallaría con EINVAL. Este static_assert lo detecta en compilación.
+ * el ioctl fallaría con EINVAL. Lo mismo aplica a struct usbdevfs_ioctl
+ * (16 bytes en 64-bit; 12 en 32-bit). Estos static_assert lo detectan al compilar.
  */
 #if defined(__cplusplus) && (__cplusplus >= 201103L)
 #if __SIZEOF_POINTER__ == 8
 static_assert(sizeof(struct usbdevfs_urb) == 56,
               "usbdevfs_urb debe medir 56 bytes en 64-bit (UAPI kernel con usercontext)");
+static_assert(sizeof(struct usbdevfs_ioctl) == 16,
+              "usbdevfs_ioctl debe medir 16 bytes en 64-bit (UAPI kernel)");
 #else
 static_assert(sizeof(struct usbdevfs_urb) == 44,
               "usbdevfs_urb debe medir 44 bytes en 32-bit (UAPI kernel con usercontext)");
+static_assert(sizeof(struct usbdevfs_ioctl) == 12,
+              "usbdevfs_ioctl debe medir 12 bytes en 32-bit (UAPI kernel)");
 #endif
 #endif /* __cplusplus */
 

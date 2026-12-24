@@ -486,12 +486,16 @@ class MainActivity : AppCompatActivity() {
                     }
                 } else {
                     // Sin DAC, ya con permiso o sin librería nativa: toggle normal.
+                    val hadTrack = eng.currentTrack != null &&
+                        eng.state != PlaybackEngine.State.STOPPED &&
+                        eng.state != PlaybackEngine.State.IDLE
                     val enabled = eng.toggleBitPerfect()
-                    Toast.makeText(
-                        this,
-                        if (enabled) "Bit-Perfect: ON" else "Bit-Perfect: OFF",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    val msg = when {
+                        enabled -> "Bit-Perfect: ON"
+                        hadTrack -> "Bit-Perfect: OFF — en pausa (Play para AudioTrack)"
+                        else -> "Bit-Perfect: OFF"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     refreshStatus()
                 }
             }

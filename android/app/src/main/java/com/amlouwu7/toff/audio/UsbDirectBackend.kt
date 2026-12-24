@@ -11,6 +11,7 @@ import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 
 /**
@@ -100,6 +101,7 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
     private external fun nativePickAlt(
         descBlob: ByteArray, sampleRate: Int, channels: Int, bitDepthSrc: Int
     ): Int
+    private external fun nativeAttachKernelDriver(fd: Int, ifaceNumber: Int): Int
 
     companion object {
         private const val TAG = "UsbDirectBackend"
@@ -108,6 +110,13 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         /** ¿Está cargada la librería nativa? (false -> nunca se elige USB). */
         @Volatile
         var nativeAvailable: Boolean = false
+            private set
+
+        /** Instante (SystemClock.elapsedRealtime) de la última liberación/re-acople
+         *  del DAC USB; permite a PlaybackEngine esperar brevemente si AudioFlinger
+         *  aún está re-enumerando el dispositivo al pasar a AudioTrack. */
+        @Volatile
+        var lastReleaseElapsedMs: Long = 0L
             private set
 
         // --- Telemetría GLOBAL (companion): sobrevive a la instancia. El motor
@@ -308,17 +317,55 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
         }
         val conn = connection
         connection = null
+        val ifaces = ArrayList(claimedIfaces)
+        claimedIfaces.clear()
         if (conn != null) {
-            for (intf in claimedIfaces) {
+            // 1) Liberar TODAS las interfaces (AS OUT primero, luego AC) antes
+            //    de pedir USBDEVFS_CONNECT: si AS siguiera reclamada cuando
+            //    snd-usb-audio haga probe en AC, fallaría con EBUSY.
+            for (intf in ifaces.asReversed()) {
                 try {
-                    conn.releaseInterface(intf)
-                } catch (_: Throwable) {
+                    val relOk = conn.releaseInterface(intf)
+                    Log.i(
+                        TAG,
+                        "USB: releaseInterface(id=${intf.id} sub=${intf.interfaceSubclass}) ok=$relOk"
+                    )
+                } catch (t: Throwable) {
+                    Log.w(TAG, "releaseInterface(id=${intf.id}) error", t)
                 }
             }
-            claimedIfaces.clear()
+            // 2) Re-acoplar el driver del kernel (snd-usb-audio) antes de
+            //    cerrar conn.fileDescriptor para que Android/AudioFlinger
+            //    recupere el DAC sin desconectarlo físicamente. Orden original
+            //    (AudioControl primero) para enlazar todo el card de una vez.
+            val fd = try {
+                conn.fileDescriptor
+            } catch (_: Throwable) {
+                -1
+            }
+            if (nativeAvailable && fd >= 0 && ifaces.isNotEmpty()) {
+                val reattachedIds = HashSet<Int>()
+                for (intf in ifaces) {
+                    if (!reattachedIds.add(intf.id)) continue
+                    try {
+                        val rc = nativeAttachKernelDriver(fd, intf.id)
+                        if (rc < 0) {
+                            Log.w(TAG, "USB: attachKernelDriver(id=${intf.id}) rc=$rc")
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "attachKernelDriver(id=${intf.id}) error", t)
+                    }
+                }
+            }
             try {
                 conn.close()
             } catch (_: Throwable) {
+            }
+            if (ifaces.isNotEmpty()) {
+                lastReleaseElapsedMs = SystemClock.elapsedRealtime()
+                if (markClosed && h != 0L) {
+                    lastOpenEvent = "close(): sesión USB cerrada y driver re-acoplado"
+                }
             }
         }
         device = null
@@ -738,7 +785,9 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
      * para no saltarse alt 1/2/3 y dejar la interfaz AS OUT sin reclamar.
      */
     private fun claimAudioInterfaces(conn: UsbDeviceConnection, dev: UsbDevice): Boolean {
-        var any = false
+        var claimedAc = false
+        var sawAsOut = false
+        var claimedAsOut = false
         val seenIds = HashSet<Int>()
         for (i in 0 until dev.interfaceCount) {
             try {
@@ -756,12 +805,28 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                 // Si este alt no sirve (p.ej. alt 0 sin EP OUT), NO se marca el
                 // id: el siguiente alt de la misma interfaz sí podrá reclamarse.
                 seenIds.add(id)
+                if (sub == 0x02) sawAsOut = true
                 // force=true: desacopla snd-usb-audio y deja la interfaz en
-                // exclusive para usbdevfs (ioctls isócronos).
-                val ok = conn.claimInterface(intf, true)
+                // exclusive para usbdevfs (ioctls isócronos). Reintentos breves
+                // por si snd-usb-audio/AudioFlinger aún está soltando el DAC
+                // (p. ej. al reactivar [BP] justo tras usar AudioTrack).
+                var ok = false
+                for (attempt in 0 until 4) {
+                    ok = conn.claimInterface(intf, true)
+                    if (ok) break
+                    if (attempt < 3) {
+                        try {
+                            Thread.sleep(50)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
+                    }
+                }
                 if (ok) {
                     claimedIfaces.add(intf)
-                    any = true
+                    if (sub == 0x01) claimedAc = true
+                    if (sub == 0x02) claimedAsOut = true
                     Log.i(TAG, "USB: claimed iface id=$id sub=$sub alt=${intf.alternateSetting}")
                 } else {
                     Log.w(TAG, "claimInterface(id=$id sub=$sub alt=${intf.alternateSetting}) falló")
@@ -772,7 +837,7 @@ class UsbDirectBackend(private val context: Context) : AudioOutputBackend {
                 Log.w(TAG, "claimInterface i=$i", t)
             }
         }
-        return any
+        return if (sawAsOut) claimedAsOut else claimedAc
     }
 
     /** ¿Tiene la interfaz algún endpoint OUT (dirección con bit7=0)? */
