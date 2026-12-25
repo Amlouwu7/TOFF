@@ -1564,7 +1564,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            .setNegativeButton("Cancelar", null) { _, _ ->
+            .setNegativeButton("Cancelar") { _, _ ->
                 sleepTimer?.cancel(); sleepTimer = null
                 showBatchLine("Temporizador [Zzz] cancelado", 3000L)
             }
