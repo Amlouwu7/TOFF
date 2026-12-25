@@ -548,36 +548,36 @@ class MainActivity : AppCompatActivity() {
     // Gestos directos sobre la carátula:
     //  deslizar L/R = pista anterior/siguiente, doble toque = play/pausa,
     //  deslizar arriba/abajo = ciclo Carátula → Letras → Cola.
-    coverGestureDetector = GestureDetector(
-        this,
-        object : GestureDetector.SimpleOnGestureListener() {
-            override fun onFling(
-                e1: MotionEvent, e2: MotionEvent,
-                velocityX: Float, velocityY: Float
-            ): Boolean {
-                val dx = e2.x - e1.x
-                val dy = e2.y - e1.y
-                if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
-                    if (kotlin.math.abs(dx) > 60f) {
-                        if (dx > 0f) service?.playbackEngine()?.next()
-                        else service?.playbackEngine()?.previous()
-                        return true
-                    }
-                } else {
-                    if (kotlin.math.abs(dy) > 60f) {
-                        cycleContent(dy > 0f)
-                        return true
-                    }
+    val coverListener = object : GestureDetector.SimpleOnGestureListener() {
+        override fun onFling(
+            e1: MotionEvent, e2: MotionEvent,
+            velocityX: Float, velocityY: Float
+        ): Boolean {
+            val dx = e2.x - e1.x
+            val dy = e2.y - e1.y
+            if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                if (kotlin.math.abs(dx) > 60f) {
+                    if (dx > 0f) service?.playbackEngine()?.next()
+                    else service?.playbackEngine()?.previous()
+                    return true
                 }
-                return false
+            } else {
+                if (kotlin.math.abs(dy) > 60f) {
+                    cycleContent(dy > 0f)
+                    return true
+                }
             }
-
-            override fun onDoubleTap(e: MotionEvent): Boolean {
-                service?.playPause()
-                return true
-            }
+            return false
         }
-    )
+
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            service?.playPause()
+            return true
+        }
+    }
+    coverGestureDetector = GestureDetector(this, coverListener).also {
+        it.setOnDoubleTapListener(coverListener)
+    }
     coverFrame.isClickable = true
     coverFrame.setOnTouchListener { _, event ->
         coverGestureDetector?.onTouchEvent(event)
@@ -1833,13 +1833,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Restaura la última pista y posición guardadas (una sola vez) si la pista
-     *  sigue en la biblioteca/cola actual. */
+     *  sigue en la biblioteca/cola actual. No consume la reserva si la pista
+     *  aún no está cargada (se reintentará en el próximo escaneo). */
     private fun tryResumeSaved() {
         val eng = service?.playbackEngine() ?: return
-        val saved = eng.popResume() ?: return
+        val saved = eng.peekResume() ?: return
         val (uri, pos) = saved
         val idx = tracks.indexOfFirst { it.uri.toString() == uri }
         if (idx < 0) return
+        eng.popResume() // consume: se usará esta única vez
         service?.playFrom(tracks, idx)
         eng.seekTo(pos)
     }
@@ -2127,7 +2129,8 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 currentLyricsOffsetMs = (currentLyricsOffsetMs + delta).coerceIn(-5000, 5000)
                 lyricsManager.setLyricsOffsetMs(lyricsForUri, currentLyricsOffsetMs)
-                updateLyricsPosition(positionMs, forceScroll = true)
+                val pos = service?.playbackEngine()?.positionMs ?: 0L
+                updateLyricsPosition(pos, forceScroll = true)
                 showBatchLine("Desfase letra ${currentLyricsOffsetMs / 1000.0f} s", 2000L)
             }
         }

@@ -527,6 +527,14 @@ class PlaybackEngine(private val context: Context) {
         return uri to pos
     }
 
+    /** Lee (sin consumir) la sesión guardada para reintentar la restauración
+     *  cuando la biblioteca termine de cargarse. */
+    fun peekResume(): Pair<String, Long>? {
+        val uri = prefs.getString(KEY_RESUME_URI, null) ?: return null
+        val pos = prefs.getLong(KEY_RESUME_POS, 0L)
+        return uri to pos
+    }
+
     /** Salto directo (toque en biblioteca/cola). Reancla el orden aleatorio si aplica. */
     fun playAt(index: Int) {
         val size = queueSize()
