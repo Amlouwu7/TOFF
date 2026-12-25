@@ -570,7 +570,8 @@ class MainActivity : AppCompatActivity() {
                 if (dt < 300L && dist < 50f) {
                     // Doble toque: toque corto, poca distancia, cerca del toque previo
                     if (upTime - lastCoverTapTime < 300L &&
-                        kotlin.math.sqrt((event.x - lastCoverTapX).pow(2) + (event.y - lastCoverTapY).pow(2)) < 50f
+                        kotlin.math.sqrt((event.x - lastCoverTapX) * (event.x - lastCoverTapX) +
+                            (event.y - lastCoverTapY) * (event.y - lastCoverTapY)) < 50f
                     ) {
                         service?.playPause()
                         lastCoverTapTime = 0L
