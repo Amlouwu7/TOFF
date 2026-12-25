@@ -540,7 +540,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-    }
 
     // Micro-badge de ruta de audio: clic abre el diálogo Info USB / diagnóstico.
     tvAudioBadge.setOnClickListener { onUsbInfoClicked() }
