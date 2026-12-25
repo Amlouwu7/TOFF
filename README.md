@@ -12,7 +12,7 @@ Por defecto, Android remuestrea y mezcla todo el audio en el `audioserver` antes
 enviarlo a tus audífonos o DAC, degradando los archivos sin pérdida incluso con un
 DAC USB externo.
 
-**TOFF v1.0** es un reproductor de música **100 % nativo y sin root** (Kotlin +
+**TOFF v1.1-preview** es un reproductor de música **100 % nativo y sin root** (Kotlin +
 C++/JNI) para Android con salida **Bit-Perfect real**: decodifica FLAC de forma
 bit-exacta y vuelca el PCM intacto directamente al DAC USB vía **usbdevfs isócrono**
 (UAC1/UAC2), sin chroot, sin Alpine, sin Python, sin Termux y sin privilegios de
@@ -79,7 +79,7 @@ rutas bit-perfect (USB Direct y Android 14):
 ### Instalación del APK
 
 1. Descarga el APK de la última versión desde
-   [Releases](https://github.com/Amlouwu7/TOFF/releases) (p. ej. `TOFF-v1.0.apk`).
+   [Releases](https://github.com/PonyoHams/TOFF/releases) (p. ej. `TOFF-v1.1-preview.apk`).
 2. Transfiérelo al teléfono y ábrelo (habilita «Instalar apps desconocidas» si se
    te pide).
 3. Conecta el DAC USB, concede el permiso de audio y escanea tu biblioteca desde
@@ -89,7 +89,9 @@ rutas bit-perfect (USB Direct y Android 14):
 
 El repositorio **no** necesita Android Studio ni NDK local: el workflow
 `.github/workflows/build-apk-private.yml` compila el APK en cada push a `main`
-(y en tags `v*`, donde además publica un GitHub Release con el APK).
+o `test/v1.1-preview` (y en tags `v*`, donde además publica un GitHub Release con
+el APK). En la rama `test/v1.1-preview` el APK se sube solo como
+**Artifact** privado (no hay Release público).
 
 - JDK 17 (Temurin), Gradle 8.7, NDK 26.1.10909125, CMake 3.22.1.
 - Artefacto `TOFF-apk` disponible 14 días en cada ejecución del workflow.
@@ -107,7 +109,7 @@ Para compilar manualmente: `cd android && gradle wrapper --gradle-version 8.7 &&
 By default Android resamples and mixes all audio through `audioserver`, degrading
 lossless files even with an external USB DAC.
 
-**TOFF v1.0** is a **fully native, root-free** music player (Kotlin + C++/JNI) for
+**TOFF v1.1-preview** is a **fully native, root-free** music player (Kotlin + C++/JNI) for
 Android with **true Bit-Perfect output**: it decodes FLAC bit-exactly and streams
 untouched PCM straight to your USB DAC over **isochronous usbdevfs** (UAC1/UAC2) —
 no chroot, no Alpine, no Python, no Termux, no root. It ships a built-in **TIDAL
@@ -167,8 +169,8 @@ The main screen has a centered **`[BP]`** button that toggles the bit-perfect pa
 
 ### Installing the APK
 
-1. Download the APK from [Releases](https://github.com/Amlouwu7/TOFF/releases)
-   (e.g. `TOFF-v1.0.apk`).
+1. Download the APK from [Releases](https://github.com/PonyoHams/TOFF/releases)
+   (e.g. `TOFF-v1.1-preview.apk`).
 2. Transfer it to your phone and open it (allow «Install unknown apps» if prompted).
 3. Plug in the DAC, grant the audio permission and scan your library from the ≡
    menu (📁 SAF folder or ↻ rescan).
@@ -176,8 +178,10 @@ The main screen has a centered **`[BP]`** button that toggles the bit-perfect pa
 ### Building (GitHub Actions)
 
 No local Android Studio/NDK needed: `.github/workflows/build-apk-private.yml`
-builds the APK on every push to `main` (and on `v*` tags, where it also publishes a
-GitHub Release with the APK).
+builds the APK on every push to `main` or `test/v1.1-preview` (and on `v*` tags,
+where it also publishes a GitHub Release with the APK). On the
+`test/v1.1-preview` branch the APK is uploaded only as a private
+**Artifact** (no public Release).
 
 - JDK 17 (Temurin), Gradle 8.7, NDK 26.1.10909125, CMake 3.22.1.
 - `TOFF-apk` artifact kept for 14 days per workflow run.

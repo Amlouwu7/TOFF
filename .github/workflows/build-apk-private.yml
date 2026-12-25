@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - test/v1.1-preview
     tags:
       - 'v*'
   workflow_dispatch:

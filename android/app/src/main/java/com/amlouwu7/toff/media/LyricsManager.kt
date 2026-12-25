@@ -88,7 +88,7 @@ class LyricsManager(private val context: Context) {
 
     companion object {
         private const val TAG = "LyricsManager"
-        private const val USER_AGENT = "TOFF/1.3 (https://github.com/Amlouwu7/TOFF)"
+        private const val USER_AGENT = "TOFF/1.1-preview (https://github.com/PonyoHams/TOFF)"
 
         /** Máximo de intentos HTTP por petición (inicial + 2 reintentos). */
         private const val MAX_HTTP_ATTEMPTS = 3
