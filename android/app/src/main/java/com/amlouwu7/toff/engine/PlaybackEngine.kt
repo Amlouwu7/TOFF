@@ -632,7 +632,7 @@ class PlaybackEngine(private val context: Context) {
             val steps = 12
             val stepMs = (durationMs / steps).coerceAtLeast(40L)
             try {
-                for (i in steps down to 0) {
+                for (i in steps downTo 0) {
                     if (stopRequested || state != State.PLAYING || epochAtArm != epoch) break
                     be.setVolume((startVol * i / steps).coerceIn(0, 100))
                     Thread.sleep(stepMs)
