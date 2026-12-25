@@ -547,36 +547,27 @@ class MainActivity : AppCompatActivity() {
     // Gestos directos sobre la carátula:
     //  deslizar L/R = pista anterior/siguiente, doble toque = play/pausa,
     //  deslizar arriba/abajo = ciclo Carátula → Letras → Cola.
-    val coverListener = object : GestureDetector.SimpleOnGestureListener() {
-        override fun onFling(
-            e1: MotionEvent, e2: MotionEvent,
-            velocityX: Float, velocityY: Float
-        ): Boolean {
-            val dx = e2.x - e1.x
-            val dy = e2.y - e1.y
-            if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
-                if (kotlin.math.abs(dx) > 60f) {
-                    if (dx > 0f) service?.playbackEngine()?.next()
-                    else service?.playbackEngine()?.previous()
-                    return true
+    coverGestureDetector = GestureDetector(
+        this,
+        CoverGestureListener.create(
+            onFling = { dx, dy ->
+                if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                    if (kotlin.math.abs(dx) > 60f) {
+                        if (dx > 0f) service?.playbackEngine()?.next()
+                        else service?.playbackEngine()?.previous()
+                        return true
+                    }
+                } else {
+                    if (kotlin.math.abs(dy) > 60f) {
+                        cycleContent(dy > 0f)
+                        return true
+                    }
                 }
-            } else {
-                if (kotlin.math.abs(dy) > 60f) {
-                    cycleContent(dy > 0f)
-                    return true
-                }
-            }
-            return false
-        }
-
-        override fun onDoubleTap(e: MotionEvent): Boolean {
-            service?.playPause()
-            return true
-        }
-    }
-    coverGestureDetector = GestureDetector(this, coverListener).also {
-        it.setOnDoubleTapListener(coverListener)
-    }
+                false
+            },
+            onDoubleTap = { service?.playPause() }
+        )
+    )
     coverFrame.isClickable = true
     coverFrame.setOnTouchListener { _, event ->
         coverGestureDetector?.onTouchEvent(event)
