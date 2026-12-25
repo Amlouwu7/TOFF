@@ -40,6 +40,7 @@ import android.os.CountDownTimer
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Editable
 import android.text.Spannable
 import android.text.SpannableStringBuilder
@@ -159,8 +160,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvAudioBadge: TextView
     /** Modo "Solo Carátula / Bolsillo": oculta controles y menús. */
     private var pocketMode = false
-    private var coverGestureDetector: GestureDetector? = null
-    private var lastCoverTap = 0L
+    private var coverDownTime = 0L
+    private var coverDownX = 0f
+    private var coverDownY = 0f
+    private var lastCoverTapTime = 0L
+    private var lastCoverTapX = 0f
+    private var lastCoverTapY = 0f
     private var sleepTimer: CountDownTimer? = null
 
     // --- Vistas de contenido ---
@@ -547,31 +552,50 @@ class MainActivity : AppCompatActivity() {
     // Gestos directos sobre la carátula:
     //  deslizar L/R = pista anterior/siguiente, doble toque = play/pausa,
     //  deslizar arriba/abajo = ciclo Carátula → Letras → Cola.
-    coverGestureDetector = GestureDetector(
-        this,
-        CoverGestureListener.create(
-            onFling = { dx, dy ->
-                if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
-                    if (kotlin.math.abs(dx) > 60f) {
-                        if (dx > 0f) service?.playbackEngine()?.next()
-                        else service?.playbackEngine()?.previous()
-                        return true
-                    }
-                } else {
-                    if (kotlin.math.abs(dy) > 60f) {
-                        cycleContent(dy > 0f)
-                        return true
-                    }
-                }
-                false
-            },
-            onDoubleTap = { service?.playPause() }
-        )
-    )
     coverFrame.isClickable = true
     coverFrame.setOnTouchListener { _, event ->
-        coverGestureDetector?.onTouchEvent(event)
-        true
+        when (event.action) {
+            MotionEvent.ACTION_DOWN -> {
+                coverDownTime = SystemClock.uptimeMillis()
+                coverDownX = event.x
+                coverDownY = event.y
+                true
+            }
+            MotionEvent.ACTION_UP -> {
+                val upTime = SystemClock.uptimeMillis()
+                val dx = event.x - coverDownX
+                val dy = event.y - coverDownY
+                val dist = kotlin.math.sqrt(dx * dx + dy * dy)
+                val dt = upTime - coverDownTime
+                if (dt < 300L && dist < 50f) {
+                    // Doble toque: toque corto, poca distancia, cerca del toque previo
+                    if (upTime - lastCoverTapTime < 300L &&
+                        kotlin.math.sqrt((event.x - lastCoverTapX).pow(2) + (event.y - lastCoverTapY).pow(2)) < 50f
+                    ) {
+                        service?.playPause()
+                        lastCoverTapTime = 0L
+                    } else {
+                        lastCoverTapTime = upTime
+                        lastCoverTapX = event.x
+                        lastCoverTapY = event.y
+                    }
+                    true
+                } else if (dist > 60f) {
+                    // Swipe: horizontal = pista anterior/siguiente, vertical = ciclo de contenido
+                    if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                        if (dx > 0f) service?.playbackEngine()?.next()
+                        else service?.playbackEngine()?.previous()
+                    } else {
+                        cycleContent(dy > 0f)
+                    }
+                    lastCoverTapTime = 0L
+                    true
+                } else {
+                    false
+                }
+            }
+            else -> false
+        }
     }
     coverFrame.setOnLongClickListener {
         togglePocketMode()
