@@ -196,6 +196,7 @@ class MainActivity : AppCompatActivity() {
     private var lyricsForUri = ""
     private val lyricViews = ArrayList<TextView>()
     private var activeLyricIndex = -1
+    private var currentLyricsOffsetMs: Long = 0
 
     // --- Carátulas ---
     private lateinit var coverManager: CoverArtManager
@@ -231,6 +232,8 @@ class MainActivity : AppCompatActivity() {
     private val tidalQualityValues = listOf(
         TidalDownloader.Q_HIRESS, TidalDownloader.Q_LOSSLESS, TidalDownloader.Q_LOW
     )
+    /** Enlace TIDAL recibido vía "Compartir → TOFF" (procesado al abrir ≡ → TIDAL). */
+    private var sharedTidalLink: String? = null
     private var tvTidalSession: TextView? = null
     private var tvTidalProgress: TextView? = null
     private var llTidalResults: LinearLayout? = null
@@ -702,6 +705,26 @@ class MainActivity : AppCompatActivity() {
             return true
         }
         return super.onKeyUp(keyCode, event)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        intent ?: return
+        val text = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_VIEW -> intent.data?.toString()
+            else -> null
+        }
+        if (text != null &&
+            (TidalParsers.extractTrackId(text) != null ||
+                TidalParsers.extractPlaylistUuid(text) != null)
+        ) {
+            sharedTidalLink = text
+            Toast.makeText(
+                this, "Enlace TIDAL recibido — ábrelo en ≡ → TIDAL",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
     }
 
     private fun isMediaControlKey(keyCode: Int): Boolean = when (keyCode) {
@@ -2058,6 +2081,7 @@ class MainActivity : AppCompatActivity() {
         lyricViews.clear()
         lyricsContainer.removeAllViews()
         activeLyricIndex = -1
+        currentLyricsOffsetMs = lyricsManager.lyricsOffsetMs(lyricsForUri)
 
         if (lyr.status != LyricsManager.Status.READY) {
             tvLyricsHeader.text = if (lyr.status == LyricsManager.Status.LOADING) {
@@ -2085,6 +2109,39 @@ class MainActivity : AppCompatActivity() {
             (if (lyr.source.isNotBlank()) " • ${lyr.source}" else "")
         lyricsScroll.visibility = View.VISIBLE
         tvLyricsEmpty.visibility = View.GONE
+
+        // Desfase de letras (±0.5 s), persistido por pista en el caché local.
+        val d = resources.displayMetrics.density
+        val pad = (8 * d).toInt()
+        val offsetRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(pad, 0, pad, (4 * d).toInt())
+        }
+        fun offBtn(text: String, delta: Long) = TextView(this).apply {
+            this.text = text
+            typeface = Typeface.MONOSPACE
+            textSize = 10f
+            setTextColor(0xFFEEEEEE.toInt())
+            setBackgroundColor(0xFF2A2A2A.toInt())
+            setPadding(6, 3, 6, 3)
+            setOnClickListener {
+                currentLyricsOffsetMs = (currentLyricsOffsetMs + delta).coerceIn(-5000, 5000)
+                lyricsManager.setLyricsOffsetMs(lyricsForUri, currentLyricsOffsetMs)
+                updateLyricsPosition(positionMs, forceScroll = true)
+                showBatchLine("Desfase letra ${currentLyricsOffsetMs / 1000.0f} s", 2000L)
+            }
+        }
+        offsetRow.addView(offBtn("[-0.5 s]", -500))
+        offsetRow.addView(offBtn("[+0.5 s]", 500))
+        val tvOff = TextView(this).apply {
+            text = "Desfase: ${currentLyricsOffsetMs / 1000.0f} s"
+            typeface = Typeface.MONOSPACE
+            textSize = 10f
+            setTextColor(0xFF888888.toInt())
+            setPadding(pad, 0, pad, 0)
+        }
+        offsetRow.addView(tvOff)
+        lyricsContainer.addView(offsetRow)
 
         val density = resources.displayMetrics.density
         for ((idx, line) in lyr.lines.withIndex()) {
@@ -2125,7 +2182,7 @@ class MainActivity : AppCompatActivity() {
         val lyr = currentLyrics ?: return
         if (lyr.status != LyricsManager.Status.READY || lyr.lines.isEmpty()) return
         val synced = lyr.mode == LyricsManager.Mode.SYNCED
-        val newActive = if (synced) LyricsManager.activeIndex(lyr, positionMs) else -1
+        val newActive = if (synced) LyricsManager.activeIndex(lyr, positionMs, currentLyricsOffsetMs) else -1
         if (!forceScroll && newActive == activeLyricIndex) return
         activeLyricIndex = newActive
         for (i in lyricViews.indices) {
@@ -2466,6 +2523,28 @@ class MainActivity : AppCompatActivity() {
         themeTidalProgressBars()
         val etClientId = view.findViewById<EditText>(R.id.et_tidal_client_id)
         val etSearch = view.findViewById<EditText>(R.id.et_tidal_search)
+        // Enlace recibido vía "Compartir → TOFF": precargar en el buscador TIDAL.
+        if (sharedTidalLink != null) {
+            etSearch.setText(sharedTidalLink)
+            sharedTidalLink = null
+        }
+        // Detección opcional del portapapeles al abrir ≡ → TIDAL.
+        if (sharedTidalLink == null) {
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val txt = cm?.primaryClip?.getItemAt(0)?.text?.toString()
+                if (txt != null &&
+                    (TidalParsers.extractTrackId(txt) != null ||
+                        TidalParsers.extractPlaylistUuid(txt) != null)
+                ) {
+                    etSearch.setText(txt)
+                    Toast.makeText(
+                        this, "Enlace TIDAL detectado en el portapapeles",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } catch (_: Throwable) {}
+        }
         val btnLogin = view.findViewById<Button>(R.id.btn_tidal_login)
         val btnImport = view.findViewById<Button>(R.id.btn_tidal_import)
         val btnLogout = view.findViewById<Button>(R.id.btn_tidal_logout)

@@ -20,6 +20,7 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import kotlin.text.Regex
 
 /**
  * Letras sincronizadas nativo:
@@ -121,10 +122,10 @@ class LyricsManager(private val context: Context) {
             return Lyrics(Status.READY, Mode.PLAIN, plain)
         }
 
-        /** Índice de la línea activa (última con timeMs <= positionMs + 250 ms). */
-        fun activeIndex(lyrics: Lyrics, positionMs: Long): Int {
+        /** Índice de la línea activa, aplicando el [offsetMs] de desfase del usuario. */
+        fun activeIndex(lyrics: Lyrics, positionMs: Long, offsetMs: Long = 0): Int {
             if (lyrics.mode != Mode.SYNCED || lyrics.lines.isEmpty()) return -1
-            val target = positionMs + 250L
+            val target = positionMs + offsetMs + 250L
             var lo = 0
             var hi = lyrics.lines.size - 1
             var ans = -1
@@ -157,6 +158,12 @@ class LyricsManager(private val context: Context) {
 
     private val pending = ConcurrentHashMap<String, CopyOnWriteArrayList<(Track, Lyrics) -> Unit>>()
     private val lock = Any()
+
+    /** Desfase de letras persistido por pista (clave segura para SharedPreferences). */
+    private val prefs by lazy { context.getSharedPreferences("toff_lyrics_offset", Context.MODE_PRIVATE) }
+    private fun offsetKey(uri: String) = "off_" + uri.replace(Regex("[^a-zA-Z0-9]"), "_")
+    fun lyricsOffsetMs(uri: String): Long = prefs.getLong(offsetKey(uri), 0)
+    fun setLyricsOffsetMs(uri: String, ms: Long) { prefs.edit().putLong(offsetKey(uri), ms).apply() }
 
     @Volatile var batchState: BatchState = BatchState()
         private set
