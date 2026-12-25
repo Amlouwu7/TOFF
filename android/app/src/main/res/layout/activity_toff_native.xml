@@ -293,6 +293,7 @@
 
     <!-- Botones estilo terminal con corchetes (10 en una fila, sin scroll) -->
     <LinearLayout
+        android:id="@+id/row_terminal_controls"
         android:layout_width="match_parent"
         android:layout_height="38dp"
         android:background="#000000"
@@ -474,9 +475,9 @@
     </LinearLayout>
 
     <!-- Bit-Perfect ([BP]) centrado: alterna USB Direct / Android 14 bit-perfect
-         frente a AudioTrack estándar. Las descargas en lote de letras/carátulas
-         siguen en el menú ≡ de Utilidades. -->
+         frente a AudioTrack estándar. -->
     <LinearLayout
+        android:id="@+id/row_bit_perfect_bar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="#000000"

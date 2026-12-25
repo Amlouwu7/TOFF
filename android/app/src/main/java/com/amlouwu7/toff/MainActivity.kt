@@ -47,8 +47,10 @@ import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.util.Log
 import android.view.Gravity
+import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
@@ -146,6 +148,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSearch: TextView
     private lateinit var btnBitPerfect: TextView
     private lateinit var tvBatchLine: TextView
+
+    // --- Controles de volumen hardware y modo bolsillo (fase 2) ---
+    private lateinit var btnVolDown: TextView
+    private lateinit var btnVolUp: TextView
+    private lateinit var rowTerminalControls: View
+    private lateinit var rowBitPerfectBar: View
+    /** Micro-badge de ruta de audio (clicable → Info USB). */
+    private lateinit var tvAudioBadge: TextView
+    /** Modo "Solo Carátula / Bolsillo": oculta controles y menús. */
+    private var pocketMode = false
+    private var coverGestureDetector: GestureDetector? = null
+    private var lastCoverTap = 0L
 
     // --- Vistas de contenido ---
     private lateinit var libraryView: View
@@ -408,6 +422,12 @@ class MainActivity : AppCompatActivity() {
         btnBitPerfect = findViewById(R.id.btn_bit_perfect)
         tvBatchLine = findViewById(R.id.tv_batch_line)
 
+        btnVolDown = findViewById(R.id.btn_vol_down)
+        btnVolUp = findViewById(R.id.btn_vol_up)
+        rowTerminalControls = findViewById(R.id.row_terminal_controls)
+        rowBitPerfectBar = findViewById(R.id.row_bit_perfect_bar)
+        tvAudioBadge = findViewById(R.id.tv_audio_spec)
+
         libraryView = findViewById(R.id.library_view)
         lyricsView = findViewById(R.id.lyrics_view)
         upcomingView = findViewById(R.id.upcoming_view)
@@ -500,8 +520,55 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
 
-        listTracks.setOnItemClickListener { _, _, position, _ ->
+    // Micro-badge de ruta de audio: clic abre el diálogo Info USB / diagnóstico.
+    tvAudioBadge.setOnClickListener { onUsbInfoClicked() }
+
+    // Gestos directos sobre la carátula:
+    //  deslizar L/R = pista anterior/siguiente, doble toque = play/pausa,
+    //  deslizar arriba/abajo = ciclo Carátula → Letras → Cola.
+    coverGestureDetector = GestureDetector(
+        this,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onFling(
+                e1: MotionEvent, e2: MotionEvent,
+                velocityX: Float, velocityY: Float
+            ): Boolean {
+                val dx = e2.x - e1.x
+                val dy = e2.y - e1.y
+                if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                    if (kotlin.math.abs(dx) > 60f) {
+                        if (dx > 0f) service?.playbackEngine()?.next()
+                        else service?.playbackEngine()?.previous()
+                        return true
+                    }
+                } else {
+                    if (kotlin.math.abs(dy) > 60f) {
+                        cycleContent(dy > 0f)
+                        return true
+                    }
+                }
+                return false
+            }
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                service?.playPause()
+                return true
+            }
+        }
+    )
+    coverFrame.isClickable = true
+    coverFrame.setOnTouchListener { _, event ->
+        coverGestureDetector?.onTouchEvent(event)
+        true
+    }
+    coverFrame.setOnLongClickListener {
+        togglePocketMode()
+        true
+    }
+
+    listTracks.setOnItemClickListener { _, _, position, _ ->
             val tr = filteredTracks.getOrNull(position) ?: return@setOnItemClickListener
             service?.playFrom(tracks, tracks.indexOf(tr))
         }
@@ -1741,6 +1808,14 @@ class MainActivity : AppCompatActivity() {
             "Loop:$loopTxt"
 
         updateButtonStates()
+        // [V-]/[V+] solo visibles con [BP] ON; con [BP] OFF los botones físicos
+        // del teléfono controlan el volumen y se ocultan estos controles.
+        val volVisible = eng.bitPerfectEnabled
+        btnVolDown.visibility = if (volVisible) View.VISIBLE else View.GONE
+        btnVolUp.visibility = if (volVisible) View.VISIBLE else View.GONE
+        // Modo "Solo Carátula / Bolsillo": oculta filas de controles y [BP].
+        rowTerminalControls.visibility = if (pocketMode) View.GONE else View.VISIBLE
+        rowBitPerfectBar.visibility = if (pocketMode) View.GONE else View.VISIBLE
         updatePositionUi(eng.positionMs, eng.durationMs)
         handleTrackChanged(track)
         if (contentMode == ContentMode.UPCOMING) updateUpcoming(eng)
@@ -1780,25 +1855,17 @@ class MainActivity : AppCompatActivity() {
         val src = eng.currentSourceFormat ?: eng.currentFormat
         val bits = src?.bitsPerSample ?: 0
         val rate = src?.sampleRate ?: 0
-        val ext = track?.displayName?.substringAfterLast('.', "")?.uppercase().orEmpty()
-        val codec = when (ext) {
-            "FLAC" -> "FLAC"
-            "MP3" -> "MP3"
-            "M4A", "MP4", "AAC" -> "AAC"
-            "WAV" -> "WAV"
-            "OGG", "OPUS" -> "OGG"
-            "" -> if (track == null) "FLAC" else ext.ifBlank { "AUDIO" }
-            else -> ext
-        }
-        val bitStr = if (bits > 0) "$bits-bit" else "—"
-        val rateStr = if (rate > 0) formatRate(rate) else "—"
         val backend = when (eng.activeBackend?.mode) {
-            OutputMode.USB_BIT_PERFECT -> "USB Direct"
-            OutputMode.ANDROID14_BIT_PERFECT -> "Android 14"
-            OutputMode.STANDARD -> "AudioTrack"
+            OutputMode.USB_BIT_PERFECT -> "USB DIRECT"
+            OutputMode.ANDROID14_BIT_PERFECT -> "A14 BP"
+            OutputMode.STANDARD -> "AUDIOTRACK"
             null -> "—"
         }
-        return "$codec • $bitStr / $rateStr • $backend"
+        val rateStr = if (rate > 0) {
+            if (rate % 1000 == 0) "${rate / 1000}" else String.format("%.1f", rate / 1000.0)
+        } else "—"
+        val bitStr = if (bits > 0) "$bits" else "—"
+        return "$bitStr/$rateStr k · $backend"
     }
 
     private fun formatRate(rate: Int): String {
@@ -2037,9 +2104,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun setContentMode(mode: ContentMode) {
         contentMode = mode
-        libraryView.visibility = if (mode == ContentMode.LIBRARY) View.VISIBLE else View.GONE
-        lyricsView.visibility = if (mode == ContentMode.LYRICS) View.VISIBLE else View.GONE
-        upcomingView.visibility = if (mode == ContentMode.UPCOMING) View.VISIBLE else View.GONE
+        libraryView.visibility = if (pocketMode || mode != ContentMode.LIBRARY) View.GONE else View.VISIBLE
+        lyricsView.visibility = if (pocketMode || mode != ContentMode.LYRICS) View.GONE else View.VISIBLE
+        upcomingView.visibility = if (pocketMode || mode != ContentMode.UPCOMING) View.GONE else View.VISIBLE
         if (mode == ContentMode.LYRICS) {
             val track = service?.playbackEngine()?.currentTrack
             if (track != null) loadLyricsOrRetry(track) else renderLyrics(
@@ -2049,6 +2116,33 @@ class MainActivity : AppCompatActivity() {
             updateUpcomingIfVisible()
         }
         updateButtonStates()
+    }
+
+    private fun cycleContent(down: Boolean) {
+        val next = when {
+            down -> when (contentMode) {
+                ContentMode.LIBRARY -> ContentMode.UPCOMING
+                ContentMode.LYRICS -> ContentMode.LIBRARY
+                ContentMode.UPCOMING -> ContentMode.LYRICS
+            }
+            else -> when (contentMode) {
+                ContentMode.LIBRARY -> ContentMode.LYRICS
+                ContentMode.LYRICS -> ContentMode.UPCOMING
+                ContentMode.UPCOMING -> ContentMode.LIBRARY
+            }
+        }
+        setContentMode(next)
+    }
+
+    private fun togglePocketMode() {
+        pocketMode = !pocketMode
+        setContentMode(contentMode)
+        refreshStatus()
+        Toast.makeText(
+            this,
+            if (pocketMode) "Bolsillo ON" else "Bolsillo OFF",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun loadLyricsOrRetry(track: Track) {
