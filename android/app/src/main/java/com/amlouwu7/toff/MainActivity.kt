@@ -36,6 +36,7 @@ import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.CountDownTimer
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -160,6 +161,7 @@ class MainActivity : AppCompatActivity() {
     private var pocketMode = false
     private var coverGestureDetector: GestureDetector? = null
     private var lastCoverTap = 0L
+    private var sleepTimer: CountDownTimer? = null
 
     // --- Vistas de contenido ---
     private lateinit var libraryView: View
@@ -297,6 +299,15 @@ class MainActivity : AppCompatActivity() {
                     val dev = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
                     if (dev != null && hasAudioClass(dev)) {
                         runOnUiThread {
+                            val eng = service?.playbackEngine()
+                            if (eng != null) {
+                                // Guarda el perfil del DAC (volumen seguro, [BP], UAC2)
+                                // para restaurarlo al volver a conectar este VID:PID.
+                                eng.saveDacProfile(
+                                    dev.vendorId, dev.productId,
+                                    eng.hardwareVolumePercent, eng.bitPerfectEnabled, false
+                                )
+                            }
                             Toast.makeText(
                                 this@MainActivity,
                                 "DAC USB conectado — toca «USB Direct» si aún no tiene permiso",
@@ -307,7 +318,13 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    runOnUiThread { refreshStatus() }
+                    runOnUiThread {
+                        // Auto-pausa inmediata sin enviar audio al altavoz del teléfono.
+                        service?.playbackEngine()?.let { eng ->
+                            if (eng.state == PlaybackEngine.State.PLAYING) eng.playPause()
+                        }
+                        refreshStatus()
+                    }
                 }
             }
         }
@@ -709,7 +726,8 @@ class MainActivity : AppCompatActivity() {
             "↓ Letras (lote)",
             "↓ Carátulas (lote)",
             "Animación de color",
-            "Crossfade"
+            "Crossfade",
+            "Temporizador [Zzz]"
         )
         showOledDialog(
             oledDialogBuilder()
@@ -726,6 +744,7 @@ class MainActivity : AppCompatActivity() {
                         7 -> toggleBatchCovers()
                         8 -> showAccentAnimationDialog()
                         9 -> showCrossfadeDialog()
+                        10 -> showSleepTimerDialog()
                     }
                 }
                 .setNegativeButton("Cerrar", null)
@@ -1477,6 +1496,60 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun showSleepTimerDialog() {
+        sleepTimer?.cancel()
+        sleepTimer = null
+        val options = arrayOf("15 m", "30 m", "60 m", "Fin de pista")
+        val eng = service?.playbackEngine()
+        oledDialogBuilder()
+            .setTitle("Apagado [Zzz]")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0, 1, 2 -> {
+                        val mins = (which + 1) * 15
+                        startSleepTimer(mins.toLong() * 60 * 1000)
+                    }
+                    3 -> {
+                        if (eng != null && eng.currentTrack != null &&
+                            eng.state == PlaybackEngine.State.PLAYING
+                        ) {
+                            val remaining = eng.currentTrack!!.durationMs - eng.positionMs
+                            if (remaining > 1000L) startSleepTimer(remaining)
+                            else Toast.makeText(
+                                this@MainActivity, "Pista a punto de terminar", Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                this@MainActivity, "Sin pista reproduciéndose", Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancelar", null) { _, _ ->
+                sleepTimer?.cancel(); sleepTimer = null
+                showBatchLine("Temporizador [Zzz] cancelado", 3000L)
+            }
+            .show()
+    }
+
+    private fun startSleepTimer(ms: Long) {
+        sleepTimer?.cancel()
+        sleepTimer = object : CountDownTimer(ms, 1000) {
+            override fun onTick(millisUntilFinished: Long) {
+                showBatchLine("Apagado en ${millisUntilFinished / 1000} s", null)
+            }
+            override fun onFinish() {
+                sleepTimer = null
+                showBatchLine("Apagado: pausa", 3000L)
+                service?.playbackEngine()?.let {
+                    if (it.state == PlaybackEngine.State.PLAYING) it.playPause()
+                }
+            }
+        }.start()
+        showBatchLine("Temporizador [Zzz]: ${ms / 1000 / 60} min", null)
+    }
+
     private fun showAudioStatusDialog() {
         val svc = service
         if (svc == null) {
@@ -1733,6 +1806,19 @@ class MainActivity : AppCompatActivity() {
         updateFilteredTracks()
         updateScanStatus()
         refreshStatus()
+        tryResumeSaved()
+    }
+
+    /** Restaura la última pista y posición guardadas (una sola vez) si la pista
+     *  sigue en la biblioteca/cola actual. */
+    private fun tryResumeSaved() {
+        val eng = service?.playbackEngine() ?: return
+        val saved = eng.popResume() ?: return
+        val (uri, pos) = saved
+        val idx = tracks.indexOfFirst { it.uri.toString() == uri }
+        if (idx < 0) return
+        service?.playFrom(tracks, idx)
+        eng.seekTo(pos)
     }
 
     private fun updateScanStatus() {

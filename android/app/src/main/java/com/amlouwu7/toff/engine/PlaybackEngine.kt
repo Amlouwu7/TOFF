@@ -92,7 +92,21 @@ class PlaybackEngine(private val context: Context) {
         private const val KEY_CROSSFADE_DURATION = "crossfade_duration_ms"
         private const val KEY_CROSSFADE_ALLOW_USB = "crossfade_allow_usb"
         private const val KEY_BIT_PERFECT = "bit_perfect_enabled"
+        /** Claves del perfil de DAC por VID:PID (volumen seguro, [BP], UAC2). */
+        private const val KEY_DAC_VOL = "dac_vol_"
+        private const val KEY_DAC_BP = "dac_bp_"
+        private const val KEY_DAC_UAC2 = "dac_uac2_"
+        /** Última sesión para reanudar tras reiniciar la app. */
+        private const val KEY_RESUME_URI = "resume_uri"
+        private const val KEY_RESUME_POS = "resume_pos"
     }
+
+    /** Perfil guardado por DAC USB (VID:PID): volumen seguro, [BP] y UAC2. */
+    data class DacProfile(
+        val volumePercent: Int,
+        val bitPerfect: Boolean,
+        val uac2Prefered: Boolean
+    )
 
     // --- Estado público (lo leen UI/servicio desde su hilo) ---
 
@@ -459,6 +473,58 @@ class PlaybackEngine(private val context: Context) {
     fun toggleBitPerfect(): Boolean {
         setBitPerfectEnabled(!bitPerfectEnabled)
         return bitPerfectEnabled
+    }
+
+    // --- Perfil de DAC por VID:PID (fase 3) ---
+
+    /**
+     * Guarda el último perfil seguro de un DAC USB (volumen hardware, [BP],
+     * preferencia UAC2) indexado por VID:PID, para restaurarlo al volver a
+     * conectar el mismo DAC.
+     */
+    fun saveDacProfile(vid: Int, pid: Int, volume: Int, bitPerfect: Boolean, uac2: Boolean) {
+        val p = "dac_${vid}_${pid}_"
+        prefs.edit()
+            .putInt("${p}vol", volume.coerceIn(0, 100))
+            .putBoolean("${p}bp", bitPerfect)
+            .putBoolean("${p}uac2", uac2)
+            .apply()
+    }
+
+    /**
+     * Devuelve el perfil guardado para [vid]:[pid], o null si nunca se guardó.
+     */
+    fun loadDacProfile(vid: Int, pid: Int): DacProfile? {
+        val p = "dac_${vid}_${pid}_"
+        val vol = prefs.getInt("${p}vol", -1)
+        if (vol < 0) return null
+        return DacProfile(
+            volumePercent = vol,
+            bitPerfect = prefs.getBoolean("${p}bp", true),
+            uac2Prefered = prefs.getBoolean("${p}uac2", false)
+        )
+    }
+
+    // --- Persistencia de sesión (última pista y posición) ---
+
+    /** Guarda la pista actual y su posición (llamada al iniciar pista y al notificar posición). */
+    private fun saveResume() {
+        val t = currentTrack ?: return
+        prefs.edit()
+            .putString(KEY_RESUME_URI, t.uri.toString())
+            .putLong(KEY_RESUME_POS, positionMs)
+            .apply()
+    }
+
+    /**
+     * Devuelve (uri, posiciónMs) de la última sesión y la borra para usarla una
+     * sola vez al reiniciar la app. Null si no hay sesión guardada.
+     */
+    fun popResume(): Pair<String, Long>? {
+        val uri = prefs.getString(KEY_RESUME_URI, null) ?: return null
+        val pos = prefs.getLong(KEY_RESUME_POS, 0L)
+        prefs.edit().remove(KEY_RESUME_URI).remove(KEY_RESUME_POS).apply()
+        return uri to pos
     }
 
     /** Salto directo (toque en biblioteca/cola). Reancla el orden aleatorio si aplica. */
@@ -1661,6 +1727,7 @@ class PlaybackEngine(private val context: Context) {
     // --- Notificaciones a listeners (hilo principal) ---
 
     private fun notifyTrackStarted() {
+        saveResume()
         val t = currentTrack ?: return
         val f = currentFormat
         val b = activeBackend
@@ -1673,6 +1740,7 @@ class PlaybackEngine(private val context: Context) {
     }
 
     private fun notifyPosition() {
+        saveResume()
         val pos = positionMs
         val dur = durationMs
         post { listeners.forEach { it.onPosition(pos, dur) } }
