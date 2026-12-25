@@ -94,7 +94,7 @@ el APK). En la rama `test/v1.1-preview` el APK se sube solo como
 **Artifact** privado (no hay Release público).
 
 - JDK 17 (Temurin), Gradle 8.7, NDK 26.1.10909125, CMake 3.22.1.
-- Artefacto `TOFF-apk` disponible 14 días en cada ejecución del workflow.
+- Artefacto `TOFF-v1.1-preview` disponible 14 días en cada ejecución del workflow.
 - Tag `v*` → Release `TOFF <tag>` con `TOFF-<tag>.apk` adjunto.
 
 Para compilar manualmente: `cd android && gradle wrapper --gradle-version 8.7 &&
@@ -184,7 +184,7 @@ where it also publishes a GitHub Release with the APK). On the
 **Artifact** (no public Release).
 
 - JDK 17 (Temurin), Gradle 8.7, NDK 26.1.10909125, CMake 3.22.1.
-- `TOFF-apk` artifact kept for 14 days per workflow run.
+- `TOFF-v1.1-preview` artifact kept for 14 days per workflow run.
 - `v*` tag → `TOFF <tag>` release with `TOFF-<tag>.apk` attached.
 
 Manual build: `cd android && gradle wrapper --gradle-version 8.7 &&

@@ -41,6 +41,10 @@ object TidalParsers {
             RegexOption.IGNORE_CASE
         )
 
+    // tidal.com/(browse/)album/{id} con /u final, slash final y query params.
+    private val ALBUM_URL_RE =
+        Regex("tidal\\.com/(?:browse/)?album/(\\d+)(?:/u)?(?:[?#].*)?", RegexOption.IGNORE_CASE)
+
     /**
      * ID de pista SIEMPRE desde una URL tidal.com/(browse/)track/{id}[/u].
      * Los números sueltos NO se convierten en ID (no romper búsquedas tipo
@@ -60,6 +64,17 @@ object TidalParsers {
         val s = input.trim()
         PLAYLIST_URL_RE.find(s)?.let { return it.groupValues[1] }
         if (UUID_RE.matches(s)) return s
+        return null
+    }
+
+    /**
+     * ID de álbum SIEMPRE desde una URL tidal.com/(browse/)album/{id}[/u].
+     * Los números sueltos NO se convierten en ID (no romper búsquedas tipo
+     * "1999"). null si no es URL de álbum.
+     */
+    fun extractAlbumId(input: String): String? {
+        val s = input.trim()
+        ALBUM_URL_RE.find(s)?.let { return it.groupValues[1] }
         return null
     }
 

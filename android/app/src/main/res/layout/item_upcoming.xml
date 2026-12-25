@@ -39,4 +39,51 @@
         android:text="00:00"
         android:textColor="#888888"
         android:textSize="11sp" />
+
+    <!-- Edición de cola: subir / bajar / quitar (toque largo = más opciones) -->
+    <TextView
+        android:id="@+id/tv_upcoming_up"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="6dp"
+        android:clickable="true"
+        android:focusable="true"
+        android:fontFamily="monospace"
+        android:paddingStart="6dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="6dp"
+        android:text="[↑]"
+        android:textColor="#EB2337"
+        android:textSize="11sp" />
+
+    <TextView
+        android:id="@+id/tv_upcoming_down"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:clickable="true"
+        android:focusable="true"
+        android:fontFamily="monospace"
+        android:paddingStart="6dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="6dp"
+        android:text="[↓]"
+        android:textColor="#EB2337"
+        android:textSize="11sp" />
+
+    <TextView
+        android:id="@+id/tv_upcoming_remove"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:clickable="true"
+        android:focusable="true"
+        android:fontFamily="monospace"
+        android:paddingStart="6dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="6dp"
+        android:text="[✕]"
+        android:textColor="#888888"
+        android:textSize="11sp" />
 </LinearLayout>

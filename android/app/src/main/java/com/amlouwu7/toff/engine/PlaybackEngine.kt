@@ -92,13 +92,18 @@ class PlaybackEngine(private val context: Context) {
         private const val KEY_CROSSFADE_DURATION = "crossfade_duration_ms"
         private const val KEY_CROSSFADE_ALLOW_USB = "crossfade_allow_usb"
         private const val KEY_BIT_PERFECT = "bit_perfect_enabled"
-        /** Claves del perfil de DAC por VID:PID (volumen seguro, [BP], UAC2). */
-        private const val KEY_DAC_VOL = "dac_vol_"
-        private const val KEY_DAC_BP = "dac_bp_"
-        private const val KEY_DAC_UAC2 = "dac_uac2_"
         /** Última sesión para reanudar tras reiniciar la app. */
         private const val KEY_RESUME_URI = "resume_uri"
         private const val KEY_RESUME_POS = "resume_pos"
+        private const val KEY_RESUME_SHUFFLE = "resume_shuffle"
+        /** ReplayGain opcional (sólo con [BP] OFF; ignorado con [BP] ON). */
+        private const val KEY_REPLAY_GAIN = "replay_gain_enabled"
+        /** Throttle mínimo entre guardados de sesión (ms). */
+        private const val RESUME_SAVE_THROTTLE_MS = 4000L
+        /** Ventana de precarga gapless de la siguiente pista FLAC (ms). */
+        private const val PRELOAD_AHEAD_MS = 4000L
+        /** Fade-out del temporizador [Zzz] antes de pausar (ms). */
+        private const val SLEEP_FADE_MS = 1500L
     }
 
     /** Perfil guardado por DAC USB (VID:PID): volumen seguro, [BP] y UAC2. */
@@ -201,6 +206,31 @@ class PlaybackEngine(private val context: Context) {
      *  concluir closeBackendQuietly(). */
     @Volatile private var stateNotifyPendingAfterUsbClose: Boolean = false
 
+    // --- ReplayGain opcional (sólo con [BP] OFF; ignorado con [BP] ON) ---
+
+    /** ReplayGain activo (menú ≡). Con [BP] ON se ignora por completo. */
+    @Volatile var replayGainEnabled: Boolean = false
+        private set
+
+    /** Ganancia lineal por URI (1f = sin tag / procesada). */
+    private val replayGainCache = java.util.concurrent.ConcurrentHashMap<String, Float>()
+
+    // --- Temporizador [Zzz]: fade-out antes de pausar / fin de pista ---
+
+    /** "[Zzz] Fin de pista": pausa en el fin REAL de la pista actual. */
+    @Volatile var sleepPauseAtTrackEnd: Boolean = false
+        private set
+
+    @Volatile private var sleepFadeStartWallMs: Long = 0L
+    @Volatile private var sleepFadeDurationMs: Long = 0L
+    @Volatile private var sleepHardwareFadeArmed: Boolean = false
+
+    // --- Gapless: decodificador FLAC precargado de la siguiente pista ---
+
+    @Volatile private var preloadTrackUri: String? = null
+    @Volatile private var preloadDecoder: FlacNativeDecoder? = null
+    @Volatile private var preloadInFlight: Boolean = false
+
     private val seekLock = Any()
 
     // --- Cola PCM acotada (productor=decoder → consumidor=writer) ---
@@ -240,6 +270,7 @@ class PlaybackEngine(private val context: Context) {
         crossfadeEnabled = prefs.getBoolean(KEY_CROSSFADE_ENABLED, false)
         crossfadeDurationMs = prefs.getInt(KEY_CROSSFADE_DURATION, 3000).coerceIn(1000, 12000)
         crossfadeAllowOnUsb = prefs.getBoolean(KEY_CROSSFADE_ALLOW_USB, false)
+        replayGainEnabled = prefs.getBoolean(KEY_REPLAY_GAIN, false)
     }
 
     // --- API pública (hilo principal) ---
@@ -310,6 +341,8 @@ class PlaybackEngine(private val context: Context) {
             } catch (_: Throwable) {
             }
         }
+        // Cambio de volumen del usuario → guarda el perfil del DAC conectado.
+        persistProfileForConnectedDac()
         notifyStateChanged()
     }
 
@@ -357,6 +390,8 @@ class PlaybackEngine(private val context: Context) {
         }
         bitPerfectEnabled = enabled
         prefs.edit().putBoolean(KEY_BIT_PERFECT, enabled).apply()
+        // Cambio de [BP] por el usuario → guarda el perfil del DAC conectado.
+        persistProfileForConnectedDac()
         if (!enabled) {
             // Al apagar [BP] con una sesión viva NO se notifica desde aquí:
             // el cambio a PAUSED (MediaSession/Toast) no debe adelantar el
@@ -400,6 +435,7 @@ class PlaybackEngine(private val context: Context) {
         state = State.PAUSED
         deferSessionOpenUntilPlay = true
         autoFadeInArmed = false
+        resetSleepFade()
         epoch++
         synchronized(seekLock) {
             val next = seekGeneration + 1
@@ -449,6 +485,7 @@ class PlaybackEngine(private val context: Context) {
         val keepPos = positionMs
         val prevBackend = activeBackend
         deferSessionOpenUntilPlay = false
+        resetSleepFade()
         epoch++
         synchronized(seekLock) {
             val next = seekGeneration + 1
@@ -473,6 +510,304 @@ class PlaybackEngine(private val context: Context) {
     fun toggleBitPerfect(): Boolean {
         setBitPerfectEnabled(!bitPerfectEnabled)
         return bitPerfectEnabled
+    }
+
+    // --- ReplayGain opcional (menú ≡; sólo con [BP] OFF) ---
+
+    fun setReplayGainEnabled(enabled: Boolean) {
+        replayGainEnabled = enabled
+        prefs.edit().putBoolean(KEY_REPLAY_GAIN, enabled).apply()
+        if (enabled) loadReplayGainAsync()
+    }
+
+    /**
+     * Lee en segundo plano los tags ReplayGain de la pista actual
+     * (REPLAYGAIN_TRACK_GAIN / REPLAYGAIN_ALBUM_GAIN, en dB) y cachea la
+     * ganancia lineal. Sólo tiene efecto con [BP] OFF: con [BP] ON la ganancia
+     * se ignora por completo para preservar el bit-perfect.
+     */
+    private fun loadReplayGainAsync() {
+        if (!replayGainEnabled || bitPerfectEnabled) return
+        val t = currentTrack ?: return
+        val key = t.uri.toString()
+        if (replayGainCache.containsKey(key)) return
+        Thread({
+            try {
+                val info = com.amlouwu7.toff.metadata.FlacTags.read(context, t.uri)
+                val raw = info?.comment("REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_ALBUM_GAIN")
+                    ?.removeSuffix("dB")?.trim()
+                val db = raw?.toFloatOrNull()
+                if (db != null) {
+                    val lin = Math.pow(10.0, db.toDouble() / 20.0).coerceIn(0.03, 4.0)
+                    replayGainCache[key] = lin.toFloat()
+                    Log.i(TAG, "ReplayGain $key: ${db} dB -> ${lin}")
+                } else {
+                    replayGainCache[key] = 1f // sin tag: marcada como procesada
+                }
+            } catch (_: Throwable) {
+            }
+        }, "ToffReplayGain").start()
+    }
+
+    // --- Temporizador [Zzz]: fade-out suave antes de pausar ---
+
+    fun setSleepPauseAtTrackEnd(enabled: Boolean) {
+        sleepPauseAtTrackEnd = enabled
+    }
+
+    /**
+     * Pausa suave para el temporizador [Zzz] (opciones 15/30/60 m):
+     *  - [BP] OFF: rampa de ganancia PCM en el writer (ruta AudioTrack; el
+     *    fade software no compromete nada ahí).
+     *  - [BP] ON + USB Direct: rampa de volumen HARDWARE del DAC (no toca el
+     *    PCM → bit-perfect intacto; "fade hardware seguro").
+     *  - [BP] ON sin USB (A14 bit-perfect): pausa directa (no se toca el PCM).
+     */
+    fun sleepFadeOutAndPause(durationMs: Long = SLEEP_FADE_MS) {
+        if (state != State.PLAYING) {
+            // Sin reproducción activa (PAUSED/STOPPED/IDLE): no hay nada que
+            // pausar ni fade que aplicar.
+            return
+        }
+        val dur = durationMs.coerceIn(200L, 5000L)
+        val be = activeBackend
+        if (bitPerfectEnabled && be is UsbDirectBackend) {
+            armSleepHardwareFade(be, dur, pauseWhenDone = true, epochAtArm = epoch)
+        } else if (!bitPerfectEnabled) {
+            val now = SystemClock.elapsedRealtime()
+            sleepFadeStartWallMs = now
+            sleepFadeDurationMs = dur
+        } else {
+            state = State.PAUSED
+            saveResume(force = true)
+            notifyStateChanged()
+        }
+    }
+
+    /**
+     * [Zzz] "Fin de pista": arma el fade-out durante los últimos
+     * [SLEEP_FADE_MS] de la pista actual. La pausa REAL la hace
+     * onTrackFinished() al concluir la pista (vigilia del fin verdadero, sin
+     * CountDownTimer fijo). Con [BP] OFF el fade es una rampa de ganancia PCM
+     * en el writer; con [BP] ON + USB Direct es una rampa de volumen hardware
+     * segura (el PCM bit-perfect no se toca).
+     */
+    private fun maybeSleepTrackEndFade(s: Session) {
+        if (!sleepPauseAtTrackEnd) return
+        val dur = durationMs
+        if (dur <= 0L) return
+        val remaining = dur - positionMs
+        if (remaining <= 0L || remaining > SLEEP_FADE_MS) return
+        val be = s.backend
+        if (bitPerfectEnabled && be is UsbDirectBackend) {
+            if (!sleepHardwareFadeArmed) {
+                sleepHardwareFadeArmed = true
+                armSleepHardwareFade(be, SLEEP_FADE_MS.toLong(), false, epoch)
+            }
+        } else if (!bitPerfectEnabled) {
+            if (sleepFadeDurationMs == 0L) {
+                sleepFadeStartWallMs = SystemClock.elapsedRealtime()
+                sleepFadeDurationMs = SLEEP_FADE_MS.toLong()
+            }
+        }
+        // [BP] ON sin USB (A14 bit-perfect): no se toca el PCM; onTrackFinished
+        // pausa directamente en el fin real de la pista.
+    }
+
+    /**
+     * Rampa de volumen hardware del DAC (Feature Unit) hacia 0 para el fade
+     * [Zzz]: NO toca el PCM (bit-perfect intacto). [pauseWhenDone]=false en
+     * "Fin de pista" (la pausa la pone onTrackFinished en el fin verdadero);
+     * true en las opciones temporizadas. Si el usuario pausa/salta/cambia de
+     * pista durante la rampa (epoch viejo), se restaura el volumen y aborta.
+     */
+    private fun armSleepHardwareFade(
+        be: UsbDirectBackend,
+        durationMs: Long,
+        pauseWhenDone: Boolean,
+        epochAtArm: Int
+    ) {
+        val startVol = hardwareVolumePercent
+        Thread({
+            val steps = 12
+            val stepMs = (durationMs / steps).coerceAtLeast(40L)
+            try {
+                for (i in steps down to 0) {
+                    if (stopRequested || state != State.PLAYING || epochAtArm != epoch) break
+                    be.setVolume((startVol * i / steps).coerceIn(0, 100))
+                    Thread.sleep(stepMs)
+                }
+            } catch (_: InterruptedException) {
+            } catch (_: Throwable) {
+            } finally {
+                sleepHardwareFadeArmed = false
+                try {
+                    be.setVolume(startVol) // restaura para la próxima reproducción
+                } catch (_: Throwable) {
+                }
+                if (pauseWhenDone && state == State.PLAYING &&
+                    !stopRequested && epochAtArm == epoch
+                ) {
+                    state = State.PAUSED
+                    saveResume(force = true)
+                    notifyStateChanged()
+                }
+            }
+        }, "ToffSleepFade").start()
+    }
+
+    /** Cancela un fade software [Zzz] pendiente (cambio de pista/seek/pausa). */
+    private fun resetSleepFade() {
+        sleepFadeStartWallMs = 0L
+        sleepFadeDurationMs = 0L
+    }
+
+    /** Aplica la rampa lineal del fade [Zzz] (1→0) a un chunk PCM in-place. */
+    private fun applySleepFadeGain(pcm: ByteArray, size: Int, format: PcmFormat) {
+        if (size <= 0 || sleepFadeDurationMs <= 0L) return
+        val elapsed = (SystemClock.elapsedRealtime() - sleepFadeStartWallMs).toDouble()
+        val g = (1.0 - elapsed / sleepFadeDurationMs.toDouble()).coerceIn(0.0, 1.0)
+        if (g >= 0.999) return
+        applyScalarGain(pcm, size, format, g)
+    }
+
+    /**
+     * Aplica una ganancia escalar constante in-place a PCM 16/24/32-bit (y
+     * float/8-bit por completitud). Acota al rango de la muestra (no satura).
+     * Compartido por ReplayGain y el fade-out del [Zzz].
+     */
+    private fun applyScalarGain(pcm: ByteArray, size: Int, format: PcmFormat, gain: Double) {
+        if (size <= 0) return
+        val g = gain.coerceIn(0.0, 4.0)
+        when (format.pcmEncoding) {
+            AudioFormat.ENCODING_PCM_16BIT -> {
+                val bb = ByteBuffer.wrap(pcm, 0, size).order(ByteOrder.LITTLE_ENDIAN)
+                var off = 0
+                while (off + 1 < size) {
+                    val v = bb.getShort(off).toDouble() * g
+                    bb.putShort(off, v.roundToInt().coerceIn(-32768, 32767).toShort())
+                    off += 2
+                }
+            }
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                var off = 0
+                while (off + 2 < size) {
+                    val b0 = pcm[off].toInt() and 0xFF
+                    val b1 = pcm[off + 1].toInt() and 0xFF
+                    val b2 = pcm[off + 2].toInt() and 0xFF
+                    var v = b0 or (b1 shl 8) or (b2 shl 16)
+                    if (v and 0x800000 != 0) v = v or -0x1000000
+                    val s = (v.toDouble() * g).roundToInt().coerceIn(-8388608, 8388607)
+                    pcm[off] = (s and 0xFF).toByte()
+                    pcm[off + 1] = ((s shr 8) and 0xFF).toByte()
+                    pcm[off + 2] = ((s shr 16) and 0xFF).toByte()
+                    off += 3
+                }
+            }
+            AudioFormat.ENCODING_PCM_32BIT -> {
+                val bb = ByteBuffer.wrap(pcm, 0, size).order(ByteOrder.LITTLE_ENDIAN)
+                var off = 0
+                while (off + 3 < size) {
+                    val v = bb.getInt(off).toLong()
+                    val s = (v.toDouble() * g).roundToLong()
+                        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+                    bb.putInt(off, s)
+                    off += 4
+                }
+            }
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                val bb = ByteBuffer.wrap(pcm, 0, size).order(ByteOrder.LITTLE_ENDIAN)
+                var off = 0
+                while (off + 3 < size) {
+                    bb.putFloat(off, (bb.getFloat(off) * g).toFloat())
+                    off += 4
+                }
+            }
+            AudioFormat.ENCODING_PCM_8BIT -> {
+                var off = 0
+                while (off < size) {
+                    val v = ((pcm[off].toInt() and 0xFF) - 128).toDouble() * g
+                    pcm[off] = (v.roundToInt().coerceIn(-128, 127) + 128).toByte()
+                    off++
+                }
+            }
+        }
+    }
+
+    // --- Gapless: precarga de la siguiente pista FLAC ---
+
+    /** Libera el decodificador precargado (cambio de pista, stop, release). */
+    private fun releasePreload() {
+        preloadTrackUri = null
+        val d = preloadDecoder
+        preloadDecoder = null
+        try {
+            d?.release()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Si [track] coincide con el precargado, adopta su decodificador (ya
+     * preparado con STREAMINFO leído); si no, lo libera y devuelve null. La
+     * propiedad pasa a la [Session] y ToffDecoder lo libera al cambiar sesión.
+     */
+    private fun takePreloadedDecoder(track: Track): FlacNativeDecoder? {
+        val d = preloadDecoder
+        val uri = preloadTrackUri
+        preloadDecoder = null
+        preloadTrackUri = null
+        if (d != null && uri == track.uri.toString()) return d
+        try {
+            d?.release()
+        } catch (_: Throwable) {
+        }
+        return null
+    }
+
+    /**
+     * Gapless: cuando faltan ~[PRELOAD_AHEAD_MS] de la pista actual, prepara
+     * en segundo plano la siguiente pista FLAC (open + STREAMINFO con dr_flac)
+     * para que el writer no pague ese coste al cambiar de pista. Sólo con
+     * [BP] ON (ruta USB Direct): si sample rate/bit depth coinciden, USB
+     * Direct continúa SIN corte (createReusedUsbSession); si cambian, se
+     * reabre limpio.
+     */
+    private fun maybePreloadNext() {
+        if (state != State.PLAYING) return
+        if (!bitPerfectEnabled || !FlacNativeDecoder.nativeAvailable) return
+        if (preloadInFlight || preloadDecoder != null) return
+        val dur = durationMs
+        if (dur <= 0L) return
+        val remaining = dur - positionMs
+        if (remaining <= 0L || remaining > PRELOAD_AHEAD_MS) return
+        val n = synchronized(tracks) { nextQueueIndexLocked(auto = true) } ?: return
+        val next = trackAt(n) ?: return
+        val nextUri = next.uri.toString()
+        if (nextUri == currentTrack?.uri?.toString()) return // LOOP ONE
+        if (!nextUri.substringAfterLast('.', "").equals("flac", ignoreCase = true)) return
+        preloadInFlight = true
+        val epochAtStart = epoch
+        Thread({
+            var d: FlacNativeDecoder? = null
+            try {
+                val fn = FlacNativeDecoder()
+                d = fn
+                val ready = fn.prepare(context, next.uri) && fn.awaitFormat() && fn.format != null
+                if (ready && epochAtStart == epoch && !stopRequested) {
+                    preloadTrackUri = nextUri
+                    preloadDecoder = fn
+                    d = null // la propiedad pasa a la caché de precarga
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    d?.release()
+                } catch (_: Throwable) {
+                }
+                preloadInFlight = false
+            }
+        }, "ToffPreload").start()
     }
 
     // --- Perfil de DAC por VID:PID (fase 3) ---
@@ -505,34 +840,115 @@ class PlaybackEngine(private val context: Context) {
         )
     }
 
-    // --- Persistencia de sesión (última pista y posición) ---
+    /**
+     * Guarda el perfil (volumen y [BP] actuales) del DAC USB conectado, si
+     * hay alguno, CONSERVANDO su preferencia UAC1/UAC2 ya guardada (nunca se
+     * hardcodea). Lo llaman setHardwareVolume y setBitPerfectEnabled cuando el
+     * usuario cambia alguno de esos valores; al conectar el DAC sólo se
+     * RESTAURA el perfil (loadDacProfile), nunca se sobrescribe.
+     */
+    private fun persistProfileForConnectedDac() {
+        try {
+            val mgr = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
+            val dev = UsbDirectBackend.findAudioDevice(mgr) ?: return
+            val existing = loadDacProfile(dev.vendorId, dev.productId)
+            saveDacProfile(
+                dev.vendorId, dev.productId,
+                hardwareVolumePercent, bitPerfectEnabled,
+                existing?.uac2Prefered ?: false
+            )
+        } catch (_: Throwable) {
+        }
+    }
 
-    /** Guarda la pista actual y su posición (llamada al iniciar pista y al notificar posición). */
-    private fun saveResume() {
+    // --- Persistencia de sesión (última pista, posición y aleatorio) ---
+
+    /** Punto de reanudación guardado: pista, posición y aleatorio. */
+    data class ResumePoint(val uri: String, val positionMs: Long, val shuffle: Boolean)
+
+    @Volatile private var lastResumeSaveMs: Long = 0L
+
+    /**
+     * Guarda la pista actual, su posición y el aleatorio. Con [force]=false
+     * está throttleado a [RESUME_SAVE_THROTTLE_MS] para no escribir prefs en
+     * cada notificación de posición (~500 ms); al iniciar pista y al pausar se
+     * fuerza el guardado.
+     */
+    private fun saveResume(force: Boolean = false) {
         val t = currentTrack ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastResumeSaveMs < RESUME_SAVE_THROTTLE_MS) return
+        lastResumeSaveMs = now
         prefs.edit()
             .putString(KEY_RESUME_URI, t.uri.toString())
             .putLong(KEY_RESUME_POS, positionMs)
+            .putBoolean(KEY_RESUME_SHUFFLE, shuffleEnabled)
             .apply()
     }
 
     /**
-     * Devuelve (uri, posiciónMs) de la última sesión y la borra para usarla una
-     * sola vez al reiniciar la app. Null si no hay sesión guardada.
+     * Devuelve la última sesión guardada y la borra para usarla una sola vez
+     * al reiniciar la app. Null si no hay sesión guardada.
      */
-    fun popResume(): Pair<String, Long>? {
+    fun popResume(): ResumePoint? {
         val uri = prefs.getString(KEY_RESUME_URI, null) ?: return null
         val pos = prefs.getLong(KEY_RESUME_POS, 0L)
-        prefs.edit().remove(KEY_RESUME_URI).remove(KEY_RESUME_POS).apply()
-        return uri to pos
+        val shuf = prefs.getBoolean(KEY_RESUME_SHUFFLE, false)
+        prefs.edit()
+            .remove(KEY_RESUME_URI).remove(KEY_RESUME_POS).remove(KEY_RESUME_SHUFFLE)
+            .apply()
+        return ResumePoint(uri, pos, shuf)
     }
 
     /** Lee (sin consumir) la sesión guardada para reintentar la restauración
      *  cuando la biblioteca termine de cargarse. */
-    fun peekResume(): Pair<String, Long>? {
+    fun peekResume(): ResumePoint? {
         val uri = prefs.getString(KEY_RESUME_URI, null) ?: return null
         val pos = prefs.getLong(KEY_RESUME_POS, 0L)
-        return uri to pos
+        val shuf = prefs.getBoolean(KEY_RESUME_SHUFFLE, false)
+        return ResumePoint(uri, pos, shuf)
+    }
+
+    /**
+     * Carga la pista [index] EN PAUSA en la posición [posMs] (restauración de
+     * sesión en frío): publica pista/duración/posición para la UI pero NO abre
+     * backend ni emite audio hasta que el usuario pulse Play. Al reproducir,
+     * el decoder aplica la posición guardada sin disparar audio inesperado.
+     */
+    fun preparePausedAt(index: Int, posMs: Long) {
+        val size = queueSize()
+        if (index < 0 || index >= size) return
+        val tr = trackAt(index) ?: return
+        autoFadeInArmed = false
+        deferSessionOpenUntilPlay = true
+        releasePreload()
+        epoch++
+        targetIndex = index
+        currentIndex = index
+        currentTrack = tr
+        currentFormat = null
+        currentSourceFormat = null
+        activeBackend = null
+        session = null
+        durationMs = tr.durationMs.coerceAtLeast(0L)
+        positionMs = if (durationMs > 0L) {
+            posMs.coerceIn(0L, durationMs)
+        } else {
+            posMs.coerceAtLeast(0L)
+        }
+        resetSleepFade()
+        synchronized(seekLock) {
+            seekGeneration++
+            // Petición de seek pendiente: el decoder NUEVO la consumirá al
+            // pulsar Play y arrancará en la posición guardada.
+            seekRequestMs = positionMs
+            positionOverrideMs = -1L
+            positionOverrideGen = -1L
+        }
+        pcmQueue.clear()
+        backendFlushPending = false
+        notifyStateChanged()
+        notifyPosition()
     }
 
     /** Salto directo (toque en biblioteca/cola). Reancla el orden aleatorio si aplica. */
@@ -543,6 +959,232 @@ class PlaybackEngine(private val context: Context) {
             if (shuffleEnabled) rebuildShuffleOrderLocked(index)
         }
         startAt(index)
+    }
+
+    // --- Edición de cola ([Sig]): mover, quitar, reproducir a continuación ---
+
+    /**
+     * Mueve la pista en [fromIndex] a [toIndex] (reordenar la cola). No se
+     * permite mover la pista actual. Con aleatorio activo la reordenación se
+     * delega en [moveUpcomingDisplay] (el orden mostrado es shuffleOrder).
+     * Devuelve true si el orden cambió.
+     */
+    fun moveQueueItem(fromIndex: Int, toIndex: Int): Boolean {
+        if (fromIndex == toIndex) return false
+        synchronized(tracks) {
+            if (fromIndex !in tracks.indices || toIndex !in tracks.indices) return false
+            if (fromIndex == targetIndex) return false
+            val t = tracks.removeAt(fromIndex)
+            tracks.add(toIndex, t)
+            // Reajusta el índice actual tras el desplazamiento de la lista.
+            if (targetIndex > fromIndex && targetIndex <= toIndex) {
+                targetIndex--
+            } else if (targetIndex < fromIndex && targetIndex >= toIndex) {
+                targetIndex++
+            }
+            currentIndex = targetIndex
+            if (shuffleEnabled) rebuildShuffleOrderLocked(targetIndex)
+        }
+        notifyStateChanged()
+        return true
+    }
+
+    /**
+     * Mueve la entrada mostrada en [displayFrom] de [getUpcomingQueue]
+     * [displayDelta] posiciones (Subir/Bajar desde [Sig]). Con aleatorio
+     * activo reordena shuffleOrder (respeta el orden mostrado); en orden
+     * normal mueve en la lista base. Devuelve true si cambió.
+     */
+    fun moveUpcomingDisplay(displayFrom: Int, displayDelta: Int): Boolean {
+        if (displayDelta == 0) return false
+        var moved = false
+        synchronized(tracks) {
+            val size = tracks.size
+            if (size == 0) return false
+            val cur = targetIndex
+            if (!shuffleEnabled) {
+                // Orden normal: la vista muestra la cola rotada desde cur+1;
+                // mapear posiciones mostradas a índices de cola y mover.
+                val items = getUpcomingQueueLocked()
+                val to = displayFrom + displayDelta
+                if (displayFrom in items.indices && to in items.indices) {
+                    moveQueueItemLocked(items[displayFrom].queueIndex, items[to].queueIndex)
+                    moved = true
+                }
+            } else {
+                // Aleatorio: reordenar shuffleOrder sin re-mezclar.
+                if (shuffleOrder.size != size) rebuildShuffleOrderLocked(cur)
+                val posCur = shuffleOrder.indexOf(cur)
+                if (posCur >= 0) {
+                    val p1 = (posCur + displayFrom + 1) % size
+                    val p2 = (posCur + displayFrom + displayDelta + 1) % size
+                    if (p1 in shuffleOrder.indices && p2 in shuffleOrder.indices &&
+                        shuffleOrder[p1] != cur && shuffleOrder[p2] != cur
+                    ) {
+                        val qi = shuffleOrder.removeAt(p1)
+                        shuffleOrder.add(p2, qi)
+                        moved = true
+                    }
+                }
+            }
+        }
+        if (moved) notifyStateChanged()
+        return moved
+    }
+
+    /** Variante interna de [moveQueueItem] ya dentro de synchronized(tracks). */
+    private fun moveQueueItemLocked(fromIndex: Int, toIndex: Int) {
+        if (fromIndex == toIndex) return
+        if (fromIndex !in tracks.indices || toIndex !in tracks.indices) return
+        if (fromIndex == targetIndex) return
+        val t = tracks.removeAt(fromIndex)
+        tracks.add(toIndex, t)
+        if (targetIndex > fromIndex && targetIndex <= toIndex) {
+            targetIndex--
+        } else if (targetIndex < fromIndex && targetIndex >= toIndex) {
+            targetIndex++
+        }
+        currentIndex = targetIndex
+        if (shuffleEnabled) rebuildShuffleOrderLocked(targetIndex)
+    }
+
+    /**
+     * Quita la pista [index] de la cola (botón [✕] en [Sig]). No se permite
+     * quitar la pista actual. Con aleatorio activo ajusta shuffleOrder sin
+     * re-mezclar. Devuelve true si se quitó.
+     */
+    fun removeQueueItem(index: Int): Boolean {
+        synchronized(tracks) {
+            if (index !in tracks.indices) return false
+            if (index == targetIndex) return false
+            tracks.removeAt(index)
+            if (index < targetIndex) targetIndex--
+            if (tracks.isEmpty()) {
+                targetIndex = -1
+                currentIndex = -1
+            } else {
+                currentIndex = targetIndex
+            }
+            if (shuffleEnabled) {
+                val adjusted = ArrayList<Int>(shuffleOrder.size - 1)
+                for (qi in shuffleOrder) {
+                    when {
+                        qi == index -> {}
+                        qi > index -> adjusted.add(qi - 1)
+                        else -> adjusted.add(qi)
+                    }
+                }
+                shuffleOrder.clear()
+                shuffleOrder.addAll(adjusted)
+            }
+        }
+        notifyStateChanged()
+        return true
+    }
+
+    /**
+     * Inserta [track] JUSTO DESPUÉS de la actual ("Reproducir a continuación"
+     * desde [/] o [Sig]). Con aleatorio activo se coloca tras la actual en
+     * shuffleOrder. Devuelve true si se insertó.
+     */
+    fun insertNext(track: Track): Boolean {
+        synchronized(tracks) {
+            val existing = tracks.indexOfFirst { it.uri == track.uri }
+            val idx = if (existing >= 0) {
+                if (existing == targetIndex) return false // ya es la actual
+                tracks.removeAt(existing)
+                if (existing < targetIndex) targetIndex--
+                targetIndex + 1
+            } else {
+                if (targetIndex in tracks.indices) targetIndex + 1 else 0
+            }
+            tracks.add(idx.coerceIn(0, tracks.size), track)
+            if (shuffleEnabled) {
+                // El orden aleatorio se re-enlaza (la actual primero) y la
+                // pista insertada se coloca JUSTO detrás de la actual.
+                rebuildShuffleOrderLocked(targetIndex)
+                val newIdx = tracks.indexOfFirst { it.uri == track.uri }
+                val posCur = shuffleOrder.indexOf(targetIndex)
+                if (newIdx >= 0 && posCur >= 0) {
+                    shuffleOrder.remove(newIdx)
+                    shuffleOrder.add((posCur + 1).coerceAtMost(shuffleOrder.size), newIdx)
+                }
+            }
+        }
+        notifyStateChanged()
+        return true
+    }
+
+    /**
+     * Añade [track] al FINAL de la cola ("Añadir a la cola" desde [/]). Con
+     * aleatorio activo se acrescenta a shuffleOrder sin re-mezclar lo demás.
+     */
+    fun addToQueue(track: Track) {
+        synchronized(tracks) {
+            tracks.add(track)
+            if (shuffleEnabled) {
+                if (shuffleOrder.size == tracks.size - 1) {
+                    shuffleOrder.add(tracks.size - 1)
+                } else {
+                    rebuildShuffleOrderLocked(targetIndex)
+                }
+            }
+        }
+        notifyStateChanged()
+    }
+
+    /** Lista de próximas pistas SIN lock (uso interno dentro de synchronized). */
+    private fun getUpcomingQueueLocked(): List<UpcomingItem> =
+        buildUpcomingQueue()
+
+    private fun buildUpcomingQueue(): List<UpcomingItem> {
+        val size = tracks.size
+        if (size == 0) return emptyList()
+        val cur = targetIndex
+        val out = ArrayList<UpcomingItem>()
+        val hasCur = cur in 0 until size
+
+        if (!hasCur) {
+            if (shuffleEnabled) {
+                if (shuffleOrder.size != size) rebuildShuffleOrderLocked(-1)
+                for (qi in shuffleOrder) {
+                    out.add(UpcomingItem(tracks[qi], if (loopMode != LoopMode.OFF) "LOOP" else "RND", qi))
+                }
+            } else {
+                for (i in 0 until size) {
+                    out.add(UpcomingItem(tracks[i], if (loopMode != LoopMode.OFF) "LOOP" else "SIG", i))
+                }
+            }
+            return out
+        }
+
+        if (loopMode == LoopMode.ONE) {
+            out.add(UpcomingItem(tracks[cur], "LOOP", cur))
+            return out
+        }
+
+        if (shuffleEnabled) {
+            if (shuffleOrder.size != size) rebuildShuffleOrderLocked(cur)
+            val pos = shuffleOrder.indexOf(cur).let { if (it >= 0) it else 0 }
+            for (k in 1 until size) {
+                val qi = shuffleOrder[(pos + k) % size]
+                out.add(UpcomingItem(tracks[qi], "RND", qi))
+            }
+            if (loopMode == LoopMode.ALL) {
+                out.add(UpcomingItem(tracks[cur], "LOOP", cur))
+            }
+            return out
+        }
+
+        for (i in cur + 1 until size) {
+            out.add(UpcomingItem(tracks[i], "SIG", i))
+        }
+        if (loopMode != LoopMode.OFF) {
+            for (i in 0..cur) {
+                out.add(UpcomingItem(tracks[i], "LOOP", i))
+            }
+        }
+        return out
     }
 
     /** Arranca desde el primer elemento de la cola (aleatorio si está activo). */
@@ -565,6 +1207,10 @@ class PlaybackEngine(private val context: Context) {
         if (index < 0 || index >= size) return
         autoFadeInArmed = false
         deferSessionOpenUntilPlay = false
+        // Cambio de pista manual: cancela fade [Zzz] pendiente y la precarga
+        // obsoleta (maybePreloadNext la rearma para la nueva siguiente).
+        resetSleepFade()
+        releasePreload()
         // epoch++ invalida los chunks PCM de la pista anterior (mismo mecanismo
         // que el auto-avance): el consumidor los descarta al cambiar de epoch.
         epoch++
@@ -594,7 +1240,12 @@ class PlaybackEngine(private val context: Context) {
             Log.i(TAG, "playPause durante cierre de sesión USB (state=$state); writer convergerá")
         }
         when (state) {
-            State.PLAYING -> state = State.PAUSED
+            State.PLAYING -> {
+                state = State.PAUSED
+                // Guarda la sesión al pausar (además del throttle de posición).
+                saveResume(force = true)
+                resetSleepFade()
+            }
             State.IDLE -> {
                 playFirst()
                 return
@@ -602,6 +1253,7 @@ class PlaybackEngine(private val context: Context) {
             else -> {
                 deferSessionOpenUntilPlay = false
                 state = State.PLAYING
+                resetSleepFade()
                 ensureThreads()
                 pcmQueue.offer(seekWakeChunk)
             }
@@ -635,55 +1287,7 @@ class PlaybackEngine(private val context: Context) {
      * al principio con bucle, [SIG] en orden normal).
      */
     fun getUpcomingQueue(): List<UpcomingItem> = synchronized(tracks) {
-        val size = tracks.size
-        if (size == 0) return@synchronized emptyList()
-        val cur = targetIndex
-        val out = ArrayList<UpcomingItem>()
-        val hasCur = cur in 0 until size
-
-        if (!hasCur) {
-            if (shuffleEnabled) {
-                if (shuffleOrder.size != size) rebuildShuffleOrderLocked(-1)
-                for (qi in shuffleOrder) {
-                    out.add(UpcomingItem(tracks[qi], if (loopMode != LoopMode.OFF) "LOOP" else "RND", qi))
-                }
-            } else {
-                for (i in 0 until size) {
-                    out.add(UpcomingItem(tracks[i], if (loopMode != LoopMode.OFF) "LOOP" else "SIG", i))
-                }
-            }
-            return@synchronized out
-        }
-
-        if (loopMode == LoopMode.ONE) {
-            out.add(UpcomingItem(tracks[cur], "LOOP", cur))
-            return@synchronized out
-        }
-
-        if (shuffleEnabled) {
-            if (shuffleOrder.size != size) rebuildShuffleOrderLocked(cur)
-            val pos = shuffleOrder.indexOf(cur).let { if (it >= 0) it else 0 }
-            for (k in 1 until size) {
-                val qi = shuffleOrder[(pos + k) % size]
-                out.add(UpcomingItem(tracks[qi], "RND", qi))
-            }
-            if (loopMode == LoopMode.ALL) {
-                out.add(UpcomingItem(tracks[cur], "LOOP", cur))
-            }
-            return@synchronized out
-        }
-
-        // Sin aleatorio: primero el resto de la cola y, con bucle, la vuelta
-        // al principio (incluida la pista actual como [LOOP]).
-        for (i in cur + 1 until size) {
-            out.add(UpcomingItem(tracks[i], "SIG", i))
-        }
-        if (loopMode != LoopMode.OFF) {
-            for (i in 0..cur) {
-                out.add(UpcomingItem(tracks[i], "LOOP", i))
-            }
-        }
-        out
+        buildUpcomingQueue()
     }
 
     private fun rebuildShuffleOrderLocked(current: Int) {
@@ -733,6 +1337,8 @@ class PlaybackEngine(private val context: Context) {
 
     fun seekTo(ms: Long) {
         val target = ms.coerceAtLeast(0L)
+        // Un seek cancela cualquier fade [Zzz] en vuelo (la posición cambia).
+        resetSleepFade()
         val be = activeBackend
         // Generación nueva + petición atómica (no se pierde si el decoder
         // estaba tomando un seek anterior): invalida chunks viejos incluso si
@@ -770,6 +1376,9 @@ class PlaybackEngine(private val context: Context) {
         state = State.STOPPED
         autoFadeInArmed = false
         deferSessionOpenUntilPlay = false
+        sleepPauseAtTrackEnd = false
+        resetSleepFade()
+        releasePreload()
         epoch++
         targetIndex = -1
         currentIndex = -1
@@ -793,6 +1402,7 @@ class PlaybackEngine(private val context: Context) {
     fun release() {
         stopRequested = true
         state = State.STOPPED
+        releasePreload()
         try {
             writerThread?.interrupt()
         } catch (_: Throwable) {
@@ -994,6 +1604,23 @@ class PlaybackEngine(private val context: Context) {
                                 positionMs, s.track.durationMs, fadeInEndMs
                             )
                         }
+                        // ReplayGain: sólo con [BP] OFF (con [BP] ON se ignora
+                        // por completo para preservar el bit-perfect). Nunca se
+                        // aplica sobre USB Direct.
+                        if (replayGainEnabled && !bitPerfectEnabled &&
+                            s.backend.mode != OutputMode.USB_BIT_PERFECT
+                        ) {
+                            val rg = replayGainCache[s.track.uri.toString()]
+                            if (rg != null && rg < 0.999f) {
+                                applyScalarGain(chunk.data, chunk.size, s.format, rg.toDouble())
+                            }
+                        }
+                        // [Zzz] fade-out software ([BP] OFF; USB Direct intacto).
+                        if (sleepFadeDurationMs > 0L &&
+                            s.backend.mode != OutputMode.USB_BIT_PERFECT
+                        ) {
+                            applySleepFadeGain(chunk.data, chunk.size, s.format)
+                        }
                         var writeOk = false
                         var writeFailed = false
                         var timeoutRetries = 0
@@ -1094,6 +1721,23 @@ class PlaybackEngine(private val context: Context) {
                 }
                 // Cola vacía sin EOS: el decoder va por detrás; el buffer de
                 // hardware absorbe. Simplemente reintentamos.
+
+                // --- [Zzz]: arma el fade de "Fin de pista" y pausa al concluir
+                // el fade software (el fin REAL de la pista lo vigila
+                // onTrackFinished, no un CountDownTimer fijo).
+                maybeSleepTrackEndFade(s)
+                if (sleepFadeDurationMs > 0L &&
+                    SystemClock.elapsedRealtime() - sleepFadeStartWallMs >= sleepFadeDurationMs
+                ) {
+                    resetSleepFade()
+                    if (state == State.PLAYING) {
+                        state = State.PAUSED
+                        saveResume(force = true)
+                        notifyStateChanged()
+                    }
+                }
+                // --- Gapless: precarga la siguiente FLAC cuando faltan ~4 s ---
+                maybePreloadNext()
 
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastNotifyWall >= 500L) {
@@ -1409,10 +2053,15 @@ class PlaybackEngine(private val context: Context) {
         // cierra la sesión anterior y createSession() abre AudioTrack.
         if (!bitPerfectEnabled) return null
         if (!FlacNativeDecoder.nativeAvailable) return null
-        val fn = FlacNativeDecoder()
+        // Gapless: reutiliza el decodificador precargado (~4 s antes) si
+        // coincide con la pista; si no, prepare() normal.
+        val preloaded = takePreloadedDecoder(track)
+        val fn = preloaded ?: FlacNativeDecoder()
         var keep = false
         try {
-            if (fn.prepare(context, track.uri) && fn.awaitFormat()) {
+            val ready = preloaded != null ||
+                (fn.prepare(context, track.uri) && fn.awaitFormat())
+            if (ready) {
                 val fmt = fn.format
                 if (fmt != null) {
                     val bitDepth = fn.sourceFormat?.bitsPerSample ?: fmt.bitsPerSample
@@ -1450,8 +2099,12 @@ class PlaybackEngine(private val context: Context) {
         if (bitPerfectEnabled && FlacNativeDecoder.nativeAvailable) {
             val usb = UsbDirectBackend(context)
             if (usb.isAvailable()) {
-                val fn = FlacNativeDecoder()
-                if (fn.prepare(context, track.uri) && fn.awaitFormat()) {
+                // Gapless: adopta el decodificador precargado si coincide.
+                val preloaded = takePreloadedDecoder(track)
+                val fn = preloaded ?: FlacNativeDecoder()
+                if (preloaded != null ||
+                    (fn.prepare(context, track.uri) && fn.awaitFormat())
+                ) {
                     val fmt = fn.format
                     if (fmt != null) {
                         usb.sourceBitDepth = fn.sourceFormat?.bitsPerSample ?: fmt.bitsPerSample
@@ -1615,6 +2268,17 @@ class PlaybackEngine(private val context: Context) {
     }
 
     private fun onTrackFinished() {
+        // [Zzz] "Fin de pista": pausa en el fin REAL de la pista actual (el
+        // fade-out ya se armó en los últimos SLEEP_FADE_MS por
+        // maybeSleepTrackEndFade). Consume la bandera y no avanza.
+        if (sleepPauseAtTrackEnd) {
+            sleepPauseAtTrackEnd = false
+            resetSleepFade()
+            state = State.PAUSED
+            saveResume(force = true)
+            notifyStateChanged()
+            return
+        }
         pcmQueue.clear()
         val n = synchronized(tracks) { nextQueueIndexLocked(auto = true) }
         if (n != null && n in 0 until queueSize()) {
@@ -1735,7 +2399,8 @@ class PlaybackEngine(private val context: Context) {
     // --- Notificaciones a listeners (hilo principal) ---
 
     private fun notifyTrackStarted() {
-        saveResume()
+        saveResume(force = true)
+        loadReplayGainAsync()
         val t = currentTrack ?: return
         val f = currentFormat
         val b = activeBackend
@@ -1748,6 +2413,8 @@ class PlaybackEngine(private val context: Context) {
     }
 
     private fun notifyPosition() {
+        // Guardado throttleado (>= 4 s): notifyPosition se llama cada ~500 ms
+        // desde writerLoop y no debe escribir prefs en cada tick.
         saveResume()
         val pos = positionMs
         val dur = durationMs

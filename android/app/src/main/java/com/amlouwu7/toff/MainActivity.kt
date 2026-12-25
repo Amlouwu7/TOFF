@@ -49,12 +49,12 @@ import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.util.Log
 import android.view.Gravity
-import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
@@ -158,15 +158,29 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rowBitPerfectBar: View
     /** Micro-badge de ruta de audio (clicable → Info USB). */
     private lateinit var tvAudioBadge: TextView
-    /** Modo "Solo Carátula / Bolsillo": oculta controles y menús. */
+    /** Botón ≡ del menú de utilidades (oculto en Modo Bolsillo). */
+    private lateinit var btnMenu: View
+    /** Modo "Solo Carátula / Bolsillo": oculta controles y menús (deja [BP]). */
     private var pocketMode = false
+    // Estado de gestos unificados de coverFrame (tap/doble tap, swipe y long-press).
     private var coverDownTime = 0L
     private var coverDownX = 0f
     private var coverDownY = 0f
     private var lastCoverTapTime = 0L
     private var lastCoverTapX = 0f
     private var lastCoverTapY = 0f
+    /** false cuando el movimiento superó el slop (ya no es tap/long-press). */
+    private var coverGestureActive = false
+    /** true cuando el long-press (Modo Bolsillo) ya se disparó. */
+    private var coverLongPressFired = false
+    private var coverLongPressRunnable: Runnable? = null
+    // --- Temporizador [Zzz] ---
     private var sleepTimer: CountDownTimer? = null
+    // --- Reconexión rápida del mismo DAC (< 10 s) tras desconexión ---
+    private var lastDetachVid = -1
+    private var lastDetachPid = -1
+    private var lastDetachAt = 0L
+    private var lastDetachWasPlaying = false
 
     // --- Vistas de contenido ---
     private lateinit var libraryView: View
@@ -309,12 +323,34 @@ class MainActivity : AppCompatActivity() {
                         runOnUiThread {
                             val eng = service?.playbackEngine()
                             if (eng != null) {
-                                // Guarda el perfil del DAC (volumen seguro, [BP], UAC2)
-                                // para restaurarlo al volver a conectar este VID:PID.
-                                eng.saveDacProfile(
-                                    dev.vendorId, dev.productId,
-                                    eng.hardwareVolumePercent, eng.bitPerfectEnabled, false
-                                )
+                                // 1) Restaura el perfil guardado de este VID:PID
+                                //    (volumen seguro y [BP]). NO se sobrescribe el
+                                //    perfil al conectar: el motor lo guarda sólo
+                                //    cuando el usuario cambia volumen/[BP]
+                                //    (persistProfileForConnectedDac).
+                                val profile = eng.loadDacProfile(dev.vendorId, dev.productId)
+                                if (profile != null) {
+                                    eng.setHardwareVolume(profile.volumePercent)
+                                    if (profile.bitPerfect != eng.bitPerfectEnabled) {
+                                        eng.setBitPerfectEnabled(profile.bitPerfect)
+                                    }
+                                }
+                                // 2) Reconexión rápida: mismo DAC en < 10 s y había
+                                //    reproducción activa → ofrecer reanudar limpio.
+                                val quickReconnect =
+                                    dev.vendorId == lastDetachVid &&
+                                    dev.productId == lastDetachPid &&
+                                    lastDetachWasPlaying &&
+                                    SystemClock.elapsedRealtime() - lastDetachAt < 10_000L
+                                lastDetachVid = -1
+                                lastDetachPid = -1
+                                lastDetachWasPlaying = false
+                                if (quickReconnect &&
+                                    eng.currentTrack != null &&
+                                    eng.state == PlaybackEngine.State.PAUSED
+                                ) {
+                                    offerCleanResume()
+                                }
                             }
                             Toast.makeText(
                                 this@MainActivity,
@@ -326,16 +362,46 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    val dev = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
                     runOnUiThread {
-                        // Auto-pausa inmediata sin enviar audio al altavoz del teléfono.
+                        // Pausa limpia inmediata sin enviar audio al altavoz del
+                        // teléfono; recuerda el DAC para ofrecer reanudar si
+                        // vuelve en < 10 s con reproducción activa.
                         service?.playbackEngine()?.let { eng ->
+                            lastDetachWasPlaying =
+                                eng.state == PlaybackEngine.State.PLAYING && eng.currentTrack != null
                             if (eng.state == PlaybackEngine.State.PLAYING) eng.playPause()
+                        }
+                        if (dev != null) {
+                            lastDetachVid = dev.vendorId
+                            lastDetachPid = dev.productId
+                            lastDetachAt = SystemClock.elapsedRealtime()
                         }
                         refreshStatus()
                     }
                 }
             }
         }
+    }
+
+    /** Ofrece reanudar la reproducción tras reconectar el mismo DAC en < 10 s. */
+    private fun offerCleanResume() {
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("DAC reconectado")
+                .setMessage("¿Reanudar la reproducción donde iba?")
+                .setPositiveButton("Reanudar") { _, _ ->
+                    val eng = service?.playbackEngine()
+                    if (eng != null && eng.currentTrack != null) {
+                        // Reapertura limpia: el writer cierra el backend USB viejo
+                        // (muerto con el DAC) y reabre conservando la posición.
+                        eng.reopenCurrentSession()
+                        eng.playPause()
+                    }
+                    refreshStatus()
+                }
+                .setNegativeButton("Ahora no", null)
+        )
     }
 
     private fun hasAudioClass(dev: UsbDevice): Boolean = try {
@@ -413,12 +479,42 @@ class MainActivity : AppCompatActivity() {
         setupListeners()
         requestRuntimePermissions()
         startForegroundService(Intent(this, ToffPlaybackService::class.java))
+        // Enlace TIDAL recibido en frío (Abrir con… / Compartir → TOFF).
+        handleIncomingIntent(intent)
     }
+
+    /**
+     * Extrae un enlace TIDAL (track/playlist/álbum) de un intent SEND/VIEW y
+     * lo deja pendiente para ≡ → TIDAL. Llamado desde onCreate (arranque en
+     * frío) y onNewIntent (Activity ya viva).
+     */
+    private fun handleIncomingIntent(intent: Intent?) {
+        intent ?: return
+        val text = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_VIEW -> intent.data?.toString()
+            else -> null
+        }
+        if (text != null && isTidalLink(text)) {
+            sharedTidalLink = text
+            Toast.makeText(
+                this, "Enlace TIDAL recibido — ábrelo en ≡ → TIDAL",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    /** ¿[text] contiene un enlace TIDAL de track, playlist o álbum? */
+    private fun isTidalLink(text: String): Boolean =
+        TidalParsers.extractTrackId(text) != null ||
+            TidalParsers.extractPlaylistUuid(text) != null ||
+            TidalParsers.extractAlbumId(text) != null
 
     private fun bindViews() {
         tvScanStatus = findViewById(R.id.tv_scan_status)
         tvPlayState = findViewById(R.id.tv_play_state)
         tvVolume = findViewById(R.id.tv_volume)
+        btnMenu = findViewById(R.id.btn_menu)
         tvTitle = findViewById(R.id.tv_title)
         tvArtist = findViewById(R.id.tv_artist)
         tvAlbum = findViewById(R.id.tv_album)
@@ -487,6 +583,11 @@ class MainActivity : AppCompatActivity() {
             service?.playbackEngine()?.adjustHardwareVolume(5)
             refreshStatus()
         }
+        // Tocar el %/dB con [BP] ON → control fino de volumen hardware del DAC.
+        tvVolume.setOnClickListener {
+            val eng = service?.playbackEngine()
+            if (eng != null && eng.bitPerfectEnabled) showFineVolumeDialog()
+        }
         btnShuffle.setOnClickListener {
             service?.playbackEngine()?.toggleShuffle()
             refreshStatus()
@@ -545,33 +646,87 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        // Long-press en [BP] con [BP] ON → control fino de volumen hardware.
+        btnBitPerfect.setOnLongClickListener {
+            val eng = service?.playbackEngine()
+            if (eng != null && eng.bitPerfectEnabled) {
+                showFineVolumeDialog()
+                true
+            } else {
+                // Con [BP] OFF el long-press no hace nada (y no dispara el click).
+                true
+            }
+        }
 
     // Micro-badge de ruta de audio: clic abre el diálogo Info USB / diagnóstico.
     tvAudioBadge.setOnClickListener { onUsbInfoClicked() }
 
-    // Gestos directos sobre la carátula:
-    //  deslizar L/R = pista anterior/siguiente, doble toque = play/pausa,
-    //  deslizar arriba/abajo = ciclo Carátula → Letras → Cola.
+    // Gestos unificados sobre la carátula en UN solo OnTouchListener:
+    //  doble toque = play/pausa, deslizar L/R = pista anterior/siguiente,
+    //  deslizar arriba/abajo = ciclo Carátula → Letras → Cola y
+    //  long-press = Modo Bolsillo. El long-press se detecta aquí con un
+    //  Handler (ViewConfiguration.getLongPressTimeout) porque setOnLong-
+    //  ClickListener nunca se dispara: este listener consume el ACTION_DOWN.
+    //  Umbrales en px escalados por densidad (scaledTouchSlop); el long-press
+    //  se cancela al mover, soltar o recibir ACTION_CANCEL.
     coverFrame.isClickable = true
+    val touchSlop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+    val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+    val coverLongPress = Runnable {
+        coverGestureActive = false
+        coverLongPressFired = true
+        togglePocketMode()
+    }
+    coverLongPressRunnable = coverLongPress
     coverFrame.setOnTouchListener { _, event ->
-        when (event.action) {
+        when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 coverDownTime = SystemClock.uptimeMillis()
                 coverDownX = event.x
                 coverDownY = event.y
+                coverGestureActive = true
+                coverLongPressFired = false
+                mainHandler.postDelayed(coverLongPress, longPressTimeout)
+                true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (coverGestureActive) {
+                    val dx = event.x - coverDownX
+                    val dy = event.y - coverDownY
+                    if (dx * dx + dy * dy > touchSlop * touchSlop) {
+                        // Se movió más allá del slop: ya no es tap ni long-press.
+                        mainHandler.removeCallbacks(coverLongPress)
+                        coverGestureActive = false
+                    }
+                }
                 true
             }
             MotionEvent.ACTION_UP -> {
+                mainHandler.removeCallbacks(coverLongPress)
+                if (coverLongPressFired) {
+                    coverLongPressFired = false
+                    return@setOnTouchListener true
+                }
                 val upTime = SystemClock.uptimeMillis()
                 val dx = event.x - coverDownX
                 val dy = event.y - coverDownY
                 val dist = kotlin.math.sqrt(dx * dx + dy * dy)
-                val dt = upTime - coverDownTime
-                if (dt < 300L && dist < 50f) {
-                    // Doble toque: toque corto, poca distancia, cerca del toque previo
+                if (dist > touchSlop) {
+                    // Swipe confirmado: horizontal = pista, vertical = contenido.
+                    lastCoverTapTime = 0L
+                    if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                        if (dx > 0f) service?.playbackEngine()?.next()
+                        else service?.playbackEngine()?.previous()
+                    } else {
+                        cycleContent(dy > 0f)
+                    }
+                } else if (coverGestureActive && upTime - coverDownTime < 300L) {
+                    // Tap corto: doble toque = play/pausa; simple = ancla.
                     if (upTime - lastCoverTapTime < 300L &&
-                        kotlin.math.sqrt((event.x - lastCoverTapX) * (event.x - lastCoverTapX) +
-                            (event.y - lastCoverTapY) * (event.y - lastCoverTapY)) < 50f
+                        kotlin.math.sqrt(
+                            (event.x - lastCoverTapX) * (event.x - lastCoverTapX) +
+                                (event.y - lastCoverTapY) * (event.y - lastCoverTapY)
+                        ) < touchSlop * 2
                     ) {
                         service?.playPause()
                         lastCoverTapTime = 0L
@@ -580,37 +735,40 @@ class MainActivity : AppCompatActivity() {
                         lastCoverTapX = event.x
                         lastCoverTapY = event.y
                     }
-                    true
-                } else if (dist > 60f) {
-                    // Swipe: horizontal = pista anterior/siguiente, vertical = ciclo de contenido
-                    if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
-                        if (dx > 0f) service?.playbackEngine()?.next()
-                        else service?.playbackEngine()?.previous()
-                    } else {
-                        cycleContent(dy > 0f)
-                    }
-                    lastCoverTapTime = 0L
-                    true
-                } else {
-                    false
                 }
+                coverGestureActive = false
+                true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                mainHandler.removeCallbacks(coverLongPress)
+                coverGestureActive = false
+                true
             }
             else -> false
         }
-    }
-    coverFrame.setOnLongClickListener {
-        togglePocketMode()
-        true
     }
 
     listTracks.setOnItemClickListener { _, _, position, _ ->
             val tr = filteredTracks.getOrNull(position) ?: return@setOnItemClickListener
             service?.playFrom(tracks, tracks.indexOf(tr))
         }
+        // Toque largo en una pista de los resultados [/]: opciones de cola.
+        listTracks.setOnItemLongClickListener { _, _, position, _ ->
+            val tr = filteredTracks.getOrNull(position) ?: return@setOnItemLongClickListener false
+            showTrackQueueOptions(tr)
+            true
+        }
         listUpcoming.setOnItemClickListener { _, _, position, _ ->
             val item = upcomingAdapter.items.getOrNull(position) ?: return@setOnItemClickListener
             service?.playbackEngine()?.playAt(item.queueIndex)
             setContentMode(ContentMode.LIBRARY)
+        }
+        // Toque largo en la cola [Sig]: moverla a continuación / quitarla.
+        listUpcoming.setOnItemLongClickListener { _, _, position, _ ->
+            val item = upcomingAdapter.items.getOrNull(position)
+                ?: return@setOnItemLongClickListener false
+            showUpcomingOptions(item)
+            true
         }
         findViewById<View>(R.id.tv_search_clear).setOnClickListener {
             etSearch.setText("")
@@ -696,6 +854,12 @@ class MainActivity : AppCompatActivity() {
         // El servicio de descargas sigue vivo si hay descargas activas; sólo
         // se despide el listener para no retener esta Activity.
         TidalDownloadService.progressListener = null
+        // El temporizador [Zzz] muere con la Activity (evita pausas fantasma).
+        sleepTimer?.cancel()
+        sleepTimer = null
+        disarmSleepTrackEnd()
+        coverLongPressRunnable?.let { mainHandler.removeCallbacks(it) }
+        batchHideRunnable?.let { mainHandler.removeCallbacks(it) }
         super.onDestroy()
     }
 
@@ -724,22 +888,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        intent ?: return
-        val text = when (intent.action) {
-            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
-            Intent.ACTION_VIEW -> intent.data?.toString()
-            else -> null
-        }
-        if (text != null &&
-            (TidalParsers.extractTrackId(text) != null ||
-                TidalParsers.extractPlaylistUuid(text) != null)
-        ) {
-            sharedTidalLink = text
-            Toast.makeText(
-                this, "Enlace TIDAL recibido — ábrelo en ≡ → TIDAL",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
+        handleIncomingIntent(intent)
     }
 
     private fun isMediaControlKey(keyCode: Int): Boolean = when (keyCode) {
@@ -765,6 +914,7 @@ class MainActivity : AppCompatActivity() {
             "↓ Carátulas (lote)",
             "Animación de color",
             "Crossfade",
+            "ReplayGain (sólo [BP] OFF)",
             "Temporizador [Zzz]"
         )
         showOledDialog(
@@ -782,10 +932,177 @@ class MainActivity : AppCompatActivity() {
                         7 -> toggleBatchCovers()
                         8 -> showAccentAnimationDialog()
                         9 -> showCrossfadeDialog()
-                        10 -> showSleepTimerDialog()
+                        10 -> showReplayGainDialog()
+                        11 -> showSleepTimerDialog()
                     }
                 }
                 .setNegativeButton("Cerrar", null)
+        )
+    }
+
+    // ================= Cola editable y volumen fino =================
+
+    /** Toque largo en resultados [/]: reproducir a continuación / añadir a la cola. */
+    private fun showTrackQueueOptions(tr: Track) {
+        val options = arrayOf("Reproducir a continuación", "Añadir a la cola")
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle(tr.title.ifBlank { "Pista" })
+                .setItems(options) { _, which ->
+                    val eng = service?.playbackEngine() ?: return@setItems
+                    val ok = if (which == 0) eng.insertNext(tr) else {
+                        eng.addToQueue(tr)
+                        true
+                    }
+                    showBatchLine(
+                        if (!ok) "Ya es la pista actual"
+                        else if (which == 0) "Reproducir a continuación: ${tr.title}"
+                        else "Añadida a la cola: ${tr.title}",
+                        2500L
+                    )
+                    if (contentMode == ContentMode.UPCOMING) updateUpcomingIfVisible()
+                }
+                .setNegativeButton("Cerrar", null)
+        )
+    }
+
+    /** Toque largo en [Sig]: reproducir a continuación / quitar de la cola. */
+    private fun showUpcomingOptions(item: PlaybackEngine.UpcomingItem) {
+        val options = arrayOf("Reproducir a continuación", "Quitar de la cola")
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle(item.track.title.ifBlank { "Pista" })
+                .setItems(options) { _, which ->
+                    val eng = service?.playbackEngine() ?: return@setItems
+                    val ok = if (which == 0) {
+                        eng.insertNext(item.track)
+                    } else {
+                        eng.removeQueueItem(item.queueIndex)
+                    }
+                    showBatchLine(
+                        if (!ok) "No se puede sobre la pista actual"
+                        else if (which == 0) "Reproducir a continuación: ${item.track.title}"
+                        else "Quitada de la cola: ${item.track.title}",
+                        2500L
+                    )
+                    if (contentMode == ContentMode.UPCOMING) updateUpcomingIfVisible()
+                }
+                .setNegativeButton("Cerrar", null)
+        )
+    }
+
+    /**
+     * Control fino de volumen hardware del DAC (pasos de 1 %): long-press en
+     * [BP] o toque en el %/dB con [BP] ON. Muestra % y dB equivalentes
+     * (20·log10(v/100); 100 % = 0 dB) y aplica en vivo.
+     */
+    private fun showFineVolumeDialog() {
+        val eng = service?.playbackEngine() ?: return
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpInt(20f), dpInt(8f), dpInt(20f), dpInt(4f))
+        }
+        val tvLabel = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            setTextSize(12f)
+            setTextColor(0xFFEEEEEE.toInt())
+        }
+        val sbVolume = SeekBar(this).apply {
+            max = 100
+            progress = eng.hardwareVolumePercent.coerceIn(0, 100)
+            progressTintList = ColorStateList.valueOf(currentPalette.primary)
+            thumbTintList = ColorStateList.valueOf(currentPalette.primary)
+        }
+        fun dbLabel(v: Int): String {
+            if (v >= 100) return "0.0 dB"
+            val db = 20.0 * kotlin.math.log10(v.coerceAtLeast(1) / 100.0)
+            return String.format("%.1f dB", db)
+        }
+        fun updateLabel() {
+            tvLabel.text = "Vol: ${sbVolume.progress}% · ${dbLabel(sbVolume.progress)}"
+        }
+        updateLabel()
+        sbVolume.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                updateLabel()
+                if (fromUser) {
+                    // setHardwareVolume aplica + persiste el perfil del DAC.
+                    service?.playbackEngine()?.setHardwareVolume(progress)
+                }
+            }
+
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {}
+        })
+        val tvNote = TextView(this).apply {
+            text = "Ajuste fino 1 % (100 % = 0 dB bit-perfect). Se guarda en el " +
+                "perfil del DAC (VID:PID)."
+            typeface = Typeface.MONOSPACE
+            setTextSize(10f)
+            setTextColor(0xFF888888.toInt())
+            setPadding(0, dpInt(6f), 0, 0)
+        }
+        root.addView(tvLabel)
+        root.addView(sbVolume)
+        root.addView(tvNote)
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("Volumen fino del DAC")
+                .setView(root)
+                .setPositiveButton("Cerrar", null)
+        )
+    }
+
+    /** Toggle ReplayGain (menú ≡): sólo activo con [BP] OFF. */
+    private fun showReplayGainDialog() {
+        val eng = service?.playbackEngine()
+        val enabled0 = eng?.replayGainEnabled ?: prefs.getBoolean("replay_gain_enabled", false)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpInt(20f), dpInt(8f), dpInt(20f), dpInt(4f))
+        }
+        val cbEnabled = CheckBox(this).apply {
+            text = "Activar ReplayGain"
+            typeface = Typeface.MONOSPACE
+            setTextColor(0xFFEEEEEE.toInt())
+            buttonTintList = ColorStateList.valueOf(currentPalette.primary)
+            isChecked = enabled0
+        }
+        val tvNote = TextView(this).apply {
+            text = "Sólo se aplica con [BP] OFF (ruta AudioTrack): normaliza la " +
+                "sensación entre pistas usando los tags REPLAYGAIN_TRACK_GAIN / " +
+                "REPLAYGAIN_ALBUM_GAIN del FLAC. Con [BP] ON se ignora por " +
+                "completo para preservar el bit-perfect."
+            typeface = Typeface.MONOSPACE
+            setTextSize(10f)
+            setTextColor(0xFF888888.toInt())
+            setPadding(0, dpInt(6f), 0, 0)
+        }
+        val bpOn = eng?.bitPerfectEnabled == true
+        if (bpOn) {
+            val tvWarn = TextView(this).apply {
+                text = "⚠ [BP] está ON: ReplayGain ignorado hasta que lo apagues."
+                typeface = Typeface.MONOSPACE
+                setTextSize(10f)
+                setTextColor(currentPalette.primary)
+            }
+            root.addView(tvWarn)
+        }
+        root.addView(cbEnabled)
+        root.addView(tvNote)
+        cbEnabled.setOnCheckedChangeListener { _, checked ->
+            service?.playbackEngine()?.setReplayGainEnabled(checked)
+                ?: prefs.edit().putBoolean("replay_gain_enabled", checked).apply()
+            showBatchLine(
+                if (checked) "ReplayGain: ON (sólo con [BP] OFF)" else "ReplayGain: OFF",
+                2500L
+            )
+        }
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("ReplayGain")
+                .setView(root)
+                .setPositiveButton("Cerrar", null)
         )
     }
 
@@ -1535,57 +1852,80 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSleepTimerDialog() {
-        sleepTimer?.cancel()
-        sleepTimer = null
-        val options = arrayOf("15 m", "30 m", "60 m", "Fin de pista")
-        val eng = service?.playbackEngine()
-        oledDialogBuilder()
-            .setTitle("Apagado [Zzz]")
-            .setItems(options) { _, which ->
-                when (which) {
-                    0, 1, 2 -> {
-                        val mins = (which + 1) * 15
-                        startSleepTimer(mins.toLong() * 60 * 1000)
-                    }
-                    3 -> {
-                        if (eng != null && eng.currentTrack != null &&
-                            eng.state == PlaybackEngine.State.PLAYING
-                        ) {
-                            val remaining = eng.currentTrack!!.durationMs - eng.positionMs
-                            if (remaining > 1000L) startSleepTimer(remaining)
-                            else Toast.makeText(
-                                this@MainActivity, "Pista a punto de terminar", Toast.LENGTH_SHORT
-                            ).show()
-                        } else {
-                            Toast.makeText(
-                                this@MainActivity, "Sin pista reproduciéndose", Toast.LENGTH_SHORT
-                            ).show()
+        // Abrir el diálogo NO cancela el temporizador activo: sólo se cancela
+        // al elegir una opción nueva o "Cancelar temporizador".
+        val options = arrayOf("15 m", "30 m", "60 m", "Fin de pista", "Cancelar temporizador")
+        showOledDialog(
+            oledDialogBuilder()
+                .setTitle("Apagado [Zzz]")
+                .setItems(options) { _, which ->
+                    when (which) {
+                        0, 1, 2 -> {
+                            val mins = (which + 1) * 15
+                            startSleepTimer(mins.toLong() * 60 * 1000)
                         }
+                        3 -> startSleepTimerAtTrackEnd()
+                        4 -> cancelSleepTimer("Temporizador [Zzz] cancelado")
                     }
                 }
-            }
-            .setNegativeButton("Cancelar") { _, _ ->
-                sleepTimer?.cancel(); sleepTimer = null
-                showBatchLine("Temporizador [Zzz] cancelado", 3000L)
-            }
-            .show()
+                .setNegativeButton("Cerrar", null)
+        )
     }
 
     private fun startSleepTimer(ms: Long) {
         sleepTimer?.cancel()
+        disarmSleepTrackEnd()
+        val label = if (ms < 60_000L) {
+            "Temporizador [Zzz]: ${ms / 1000} s"
+        } else {
+            "Temporizador [Zzz]: ${ms / 60_000} min"
+        }
+        showBatchLine(label, null)
         sleepTimer = object : CountDownTimer(ms, 1000) {
             override fun onTick(millisUntilFinished: Long) {
-                showBatchLine("Apagado en ${millisUntilFinished / 1000} s", null)
+                // Sin spam en tvBatchLine cada segundo: sólo refresca al
+                // cambiar el minuto o en la cuenta atrás final (<= 10 s).
+                val sec = millisUntilFinished / 1000
+                if (sec % 60 == 0L || sec <= 10L) {
+                    showBatchLine(
+                        if (sec <= 10L) "Apagado en $sec s" else "Apagado en ${sec / 60} min",
+                        null
+                    )
+                }
             }
             override fun onFinish() {
                 sleepTimer = null
                 showBatchLine("Apagado: pausa", 3000L)
-                service?.playbackEngine()?.let {
-                    if (it.state == PlaybackEngine.State.PLAYING) it.playPause()
-                }
+                // Fade-out suave antes de pausar: software con [BP] OFF,
+                // rampa de volumen hardware con [BP] ON + USB Direct (el PCM
+                // bit-perfect nunca se toca).
+                service?.playbackEngine()?.sleepFadeOutAndPause()
             }
         }.start()
-        showBatchLine("Temporizador [Zzz]: ${ms / 1000 / 60} min", null)
+    }
+
+    /** "[Zzz] Fin de pista": el motor pausa en el fin REAL de la pista. */
+    private fun startSleepTimerAtTrackEnd() {
+        val eng = service?.playbackEngine()
+        if (eng == null || eng.currentTrack == null) {
+            Toast.makeText(this, "Sin pista reproduciéndose", Toast.LENGTH_SHORT).show()
+            return
+        }
+        sleepTimer?.cancel()
+        sleepTimer = null
+        eng.setSleepPauseAtTrackEnd(true)
+        showBatchLine("Temporizador [Zzz]: pausa al final de la pista", null)
+    }
+
+    private fun cancelSleepTimer(message: String) {
+        sleepTimer?.cancel()
+        sleepTimer = null
+        disarmSleepTrackEnd()
+        showBatchLine(message, 3000L)
+    }
+
+    private fun disarmSleepTrackEnd() {
+        service?.playbackEngine()?.setSleepPauseAtTrackEnd(false)
     }
 
     private fun showAudioStatusDialog() {
@@ -1847,18 +2187,23 @@ class MainActivity : AppCompatActivity() {
         tryResumeSaved()
     }
 
-    /** Restaura la última pista y posición guardadas (una sola vez) si la pista
-     *  sigue en la biblioteca/cola actual. No consume la reserva si la pista
-     *  aún no está cargada (se reintentará en el próximo escaneo). */
+    /** Restaura la última pista, posición y aleatorio guardados (una sola vez)
+     *  si la pista sigue en la biblioteca y NO hay sesión activa. No consume la
+     *  reserva si la pista aún no está cargada (se reintentará en el próximo
+     *  escaneo). La carga es EN PAUSA (preparePausedAt): no abre backend ni
+     *  dispara audio inesperado al abrir la app en frío — evita la race
+     *  playFrom()+seekTo() inmediata; el seek pendiente lo consume el decoder
+     *  al pulsar Play. */
     private fun tryResumeSaved() {
         val eng = service?.playbackEngine() ?: return
+        if (eng.currentTrack != null) return // no secuestrar una sesión activa
         val saved = eng.peekResume() ?: return
-        val (uri, pos) = saved
-        val idx = tracks.indexOfFirst { it.uri.toString() == uri }
+        val idx = tracks.indexOfFirst { it.uri.toString() == saved.uri }
         if (idx < 0) return
         eng.popResume() // consume: se usará esta única vez
-        service?.playFrom(tracks, idx)
-        eng.seekTo(pos)
+        eng.setShuffleEnabled(saved.shuffle)
+        eng.setQueue(tracks)
+        eng.preparePausedAt(idx, saved.positionMs)
     }
 
     private fun updateScanStatus() {
@@ -1939,9 +2284,11 @@ class MainActivity : AppCompatActivity() {
         val volVisible = eng.bitPerfectEnabled
         btnVolDown.visibility = if (volVisible) View.VISIBLE else View.GONE
         btnVolUp.visibility = if (volVisible) View.VISIBLE else View.GONE
-        // Modo "Solo Carátula / Bolsillo": oculta filas de controles y [BP].
+        // Modo "Solo Carátula / Bolsillo": oculta controles y menú ≡, pero
+        // MANTIENE visible el estado [BP] (junto al título y la barra fina).
         rowTerminalControls.visibility = if (pocketMode) View.GONE else View.VISIBLE
-        rowBitPerfectBar.visibility = if (pocketMode) View.GONE else View.VISIBLE
+        btnMenu.visibility = if (pocketMode) View.GONE else View.VISIBLE
+        rowBitPerfectBar.visibility = View.VISIBLE
         updatePositionUi(eng.positionMs, eng.durationMs)
         handleTrackChanged(track)
         if (contentMode == ContentMode.UPCOMING) updateUpcoming(eng)
@@ -2128,11 +2475,17 @@ class MainActivity : AppCompatActivity() {
         tvLyricsEmpty.visibility = View.GONE
 
         // Desfase de letras (±0.5 s), persistido por pista en el caché local.
-        val d = resources.displayMetrics.density
-        val pad = (8 * d).toInt()
+        // Padding y tamaño táctil en dp; tvOff se actualiza en cada pulsación.
         val offsetRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(pad, 0, pad, (4 * d).toInt())
+            setPadding(dpInt(8f), 0, dpInt(8f), dpInt(4f))
+        }
+        val tvOff = TextView(this).apply {
+            text = "Desfase: ${currentLyricsOffsetMs / 1000.0f} s"
+            typeface = Typeface.MONOSPACE
+            textSize = 10f
+            setTextColor(0xFF888888.toInt())
+            setPadding(dpInt(8f), 0, dpInt(8f), 0)
         }
         fun offBtn(text: String, delta: Long) = TextView(this).apply {
             this.text = text
@@ -2140,10 +2493,13 @@ class MainActivity : AppCompatActivity() {
             textSize = 10f
             setTextColor(0xFFEEEEEE.toInt())
             setBackgroundColor(0xFF2A2A2A.toInt())
-            setPadding(6, 3, 6, 3)
+            gravity = Gravity.CENTER
+            setPadding(dpInt(10f), dpInt(6f), dpInt(10f), dpInt(6f))
+            minWidth = dpInt(44f)
             setOnClickListener {
                 currentLyricsOffsetMs = (currentLyricsOffsetMs + delta).coerceIn(-5000, 5000)
                 lyricsManager.setLyricsOffsetMs(lyricsForUri, currentLyricsOffsetMs)
+                tvOff.text = "Desfase: ${currentLyricsOffsetMs / 1000.0f} s"
                 val pos = service?.playbackEngine()?.positionMs ?: 0L
                 updateLyricsPosition(pos, forceScroll = true)
                 showBatchLine("Desfase letra ${currentLyricsOffsetMs / 1000.0f} s", 2000L)
@@ -2151,13 +2507,6 @@ class MainActivity : AppCompatActivity() {
         }
         offsetRow.addView(offBtn("[-0.5 s]", -500))
         offsetRow.addView(offBtn("[+0.5 s]", 500))
-        val tvOff = TextView(this).apply {
-            text = "Desfase: ${currentLyricsOffsetMs / 1000.0f} s"
-            typeface = Typeface.MONOSPACE
-            textSize = 10f
-            setTextColor(0xFF888888.toInt())
-            setPadding(pad, 0, pad, 0)
-        }
         offsetRow.addView(tvOff)
         lyricsContainer.addView(offsetRow)
 
@@ -2496,8 +2845,48 @@ class MainActivity : AppCompatActivity() {
             title.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
             dur.text = fmtTime(tr.durationMs)
             dur.setTextColor(0xFF888888.toInt())
+            // Edición de cola: subir/bajar/quitar (toque largo = más opciones).
+            view.findViewById<TextView>(R.id.tv_upcoming_up).setOnClickListener {
+                moveUpcomingItem(position, -1)
+            }
+            view.findViewById<TextView>(R.id.tv_upcoming_down).setOnClickListener {
+                moveUpcomingItem(position, 1)
+            }
+            view.findViewById<TextView>(R.id.tv_upcoming_remove).setOnClickListener {
+                removeUpcomingItem(position)
+            }
             return view
         }
+    }
+
+    /** [↑]/[↓] en [Sig]: reordena la cola mostrada (mover a la posición vecina). */
+    private fun moveUpcomingItem(displayPos: Int, delta: Int) {
+        val eng = service?.playbackEngine() ?: return
+        val items = upcomingAdapter.items
+        if (displayPos !in items.indices) return
+        val item = items[displayPos]
+        if (item.queueIndex == eng.currentIndex) {
+            showBatchLine("La pista actual no se mueve", 2000L)
+            return
+        }
+        if (displayPos + delta !in items.indices) return
+        if (eng.moveUpcomingDisplay(displayPos, delta)) {
+            updateUpcomingIfVisible()
+        } else {
+            showBatchLine("No se puede mover más allá de la cola", 2000L)
+        }
+    }
+
+    /** [✕] en [Sig]: quita la pista de la cola (no la actual). */
+    private fun removeUpcomingItem(displayPos: Int) {
+        val eng = service?.playbackEngine() ?: return
+        val item = upcomingAdapter.items.getOrNull(displayPos) ?: return
+        if (!eng.removeQueueItem(item.queueIndex)) {
+            showBatchLine("La pista actual no se puede quitar", 2000L)
+            return
+        }
+        showBatchLine("Quitada de la cola: ${item.track.title}", 2000L)
+        updateUpcomingIfVisible()
     }
 
     private fun fmtTime(ms: Long): String {
@@ -2545,16 +2934,14 @@ class MainActivity : AppCompatActivity() {
         if (sharedTidalLink != null) {
             etSearch.setText(sharedTidalLink)
             sharedTidalLink = null
-        }
-        // Detección opcional del portapapeles al abrir ≡ → TIDAL.
-        if (sharedTidalLink == null) {
+        } else {
+            // Detección opcional del portapapeles al abrir ≡ → TIDAL. Va en
+            // `else` (no en un segundo `if`) para que el portapapeles NO
+            // sobrescriba el enlace compartido recién consumido.
             try {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 val txt = cm?.primaryClip?.getItemAt(0)?.text?.toString()
-                if (txt != null &&
-                    (TidalParsers.extractTrackId(txt) != null ||
-                        TidalParsers.extractPlaylistUuid(txt) != null)
-                ) {
+                if (txt != null && isTidalLink(txt)) {
                     etSearch.setText(txt)
                     Toast.makeText(
                         this, "Enlace TIDAL detectado en el portapapeles",
@@ -2691,9 +3078,13 @@ class MainActivity : AppCompatActivity() {
         }
         val trackId = TidalParsers.extractTrackId(query)
         val playlistUuid = if (trackId == null) TidalParsers.extractPlaylistUuid(query) else null
+        val albumId = if (trackId == null && playlistUuid == null) {
+            TidalParsers.extractAlbumId(query)
+        } else null
         tvTidalProgress?.text = when {
             trackId != null -> "Cargando track $trackId…"
             playlistUuid != null -> "Cargando playlist $playlistUuid…"
+            albumId != null -> "Cargando álbum $albumId…"
             else -> "Buscando…"
         }
         llTidalResults?.removeAllViews()
@@ -2702,11 +3093,13 @@ class MainActivity : AppCompatActivity() {
             val results = when {
                 trackId != null -> api.fetchTrackById(session, trackId.toLong())
                 playlistUuid != null -> api.fetchPlaylistTracks(session, playlistUuid)
+                albumId != null -> api.fetchAlbumTracks(session, albumId)
                 else -> api.searchTracks(session, query)
             }
             val sourceLabel = when {
                 trackId != null -> "Track $trackId"
                 playlistUuid != null -> "Playlist $playlistUuid"
+                albumId != null -> "Álbum $albumId"
                 else -> null
             }
             runOnUiThread { renderTidalResults(results, sourceLabel) }

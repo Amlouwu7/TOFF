@@ -239,6 +239,62 @@ class TidalApiClient {
         return out
     }
 
+    /**
+     * Pistas de un álbum por ID (desde URL tidal.com/(browse/)album/{id}[/u]).
+     * GET /v1/albums/{id}/tracks?countryCode=…&limit=…&offset=… trae los items
+     * envueltos como en playlists ({ "item": {...track...}, "type": "track" })
+     * y se desenvuelven en [TidalParsers.parseTrackItem].
+     */
+    fun fetchAlbumTracks(
+        session: TidalAuthManager.Session,
+        albumId: String,
+        maxItems: Int = 2000
+    ): List<SearchResult> {
+        lastError = null
+        lastHttpCode = 0
+        val out = ArrayList<SearchResult>()
+        var offset = 0
+        var discarded = 0
+        var totalSeen = -1
+        try {
+            while (offset < maxItems) {
+                val url = "$API_BASE/albums/$albumId/tracks" +
+                    "?countryCode=${session.countryCode}&limit=100&offset=$offset"
+                val json = getJson(url, session)
+                if (json == null) break // getJson ya registró lastError/lastHttpCode
+                if (totalSeen < 0) totalSeen = json.optInt("totalNumberOfItems", -1)
+                val items = json.optJSONArray("items") ?: break
+                val batchCount = items.length()
+                if (batchCount == 0) break
+                for (i in 0 until batchCount) {
+                    val raw = items.optJSONObject(i)
+                    if (raw == null) {
+                        discarded++
+                        continue
+                    }
+                    val sr = toSearchResult(TidalParsers.parseTrackItem(raw))
+                    if (sr != null) out.add(sr) else discarded++
+                    if (out.size >= maxItems) break
+                }
+                offset += batchCount
+                if (batchCount < 100) break
+                if (totalSeen > 0 && offset >= totalSeen) break
+            }
+        } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            Log.w(TAG, "fetchAlbumTracks falló", t)
+        }
+        if (out.isEmpty()) {
+            lastError = "Álbum sin pistas parseables: HTTP=$lastHttpCode, " +
+                "descartadas=$discarded" +
+                (lastError?.let { ", ultimoError=($it)" } ?: "")
+            Log.w(TAG, lastError ?: "")
+        } else {
+            Log.i(TAG, "fetchAlbumTracks($albumId): ${out.size} pistas")
+        }
+        return out
+    }
+
     private fun jsonKeys(o: org.json.JSONObject): String {
         return try {
             val it = o.keys()
